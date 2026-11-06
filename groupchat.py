@@ -7,7 +7,9 @@ AI Group Chat — you + GPT + Gemini + Claude in one thread, each running on YOU
   Claude -> Claude Code CLI    (`claude -p`)   signed in with your Claude plan
 
 Every thread has its own lineup: which AIs are in it, which model/version each uses,
-its reasoning effort, and the speaking order.
+its reasoning effort, the speaking order, and the mode:
+  Normal - chat assistants, like the web/desktop apps (coding-agent prompts replaced, no file/shell tools)
+  CLI    - the coding agents as each CLI ships them, with read-only access to a folder you choose
 
 No API keys. The app strips API-key environment variables before launching each CLI so the
 CLI uses the account you signed in with. Python 3.9+, standard library only.
@@ -35,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -90,9 +92,30 @@ STYLES = {
     "detailed": "Give thorough, well-structured answers when the topic benefits from it.",
 }
 
+# Two ways each AI can run in a thread:
+#   normal - general chat assistant, like the web/desktop apps (coding-agent prompt replaced, no file/shell tools)
+#   cli    - the coding agent exactly as the CLI ships it, with read-only access to a folder you choose
+MODES = ("normal", "cli")
+
+NORMAL_BASE = {
+    "gpt": "You are GPT, a helpful and knowledgeable general-purpose AI assistant made by OpenAI.",
+    "gemini": "You are Gemini, a helpful and knowledgeable general-purpose AI assistant made by Google.",
+    "claude": "You are Claude, a helpful and knowledgeable general-purpose AI assistant made by Anthropic.",
+}
+NORMAL_COMMON = (
+    "You are chatting with people in a conversational app, the way the consumer chat apps work. "
+    "You are not a coding agent and you are not working on a codebase. Be clear, direct and friendly, and use "
+    "Markdown only when it helps. Do not run shell commands, read or write files, or plan code changes; if someone "
+    "asks for code, just write it in your reply."
+)
+WEB_ON = "When a question depends on current or fast-changing information, search the web and say what you found."
+WEB_OFF = "You have no web access in this chat; say so when a question needs up-to-date information."
+GEMINI_AGENT_NAME = "groupchat-normal"
+
 DEFAULT_PANEL = {
     "order": ["gpt", "gemini", "claude"],
-    "agents": {a: {"enabled": True, "model": "", "effort": ""} for a in AGENT_IDS},
+    "agents": {a: {"enabled": True, "model": "", "effort": "", "mode": "normal", "web": True} for a in AGENT_IDS},
+    "workdir": "",   # folder the CLI-mode agents can read (blank = empty sandbox folder)
 }
 
 DEFAULT_CONFIG = {
@@ -149,7 +172,33 @@ def clean_panel(p) -> dict:
             out["agents"][a]["enabled"] = bool(src.get("enabled", True))
             out["agents"][a]["model"] = str(src.get("model") or "").strip()[:120]
             out["agents"][a]["effort"] = str(src.get("effort") or "").strip()[:20]
+            out["agents"][a]["mode"] = src.get("mode") if src.get("mode") in MODES else "normal"
+            out["agents"][a]["web"] = bool(src.get("web", True))
+    out["workdir"] = str(p.get("workdir") or "").strip()[:500]
     return out
+
+
+def write_support_files():
+    """Normal-mode instruction files: Codex base instructions and an Antigravity custom agent."""
+    pdir = APP_DIR / "prompts"
+    pdir.mkdir(parents=True, exist_ok=True)
+    for web, line in (("web", WEB_ON), ("noweb", WEB_OFF)):
+        (pdir / f"gpt-normal-{web}.md").write_text(f"{NORMAL_BASE['gpt']}\n{NORMAL_COMMON}\n{line}\n", encoding="utf-8")
+    adir = WORK_DIR / ".agents" / "agents" / GEMINI_AGENT_NAME
+    adir.mkdir(parents=True, exist_ok=True)
+    (adir / "agent.md").write_text(
+        "---\n"
+        f"name: {GEMINI_AGENT_NAME}\n"
+        "description: General-purpose chat assistant used by the AI Group Chat app (not a coding agent).\n"
+        "mainAgent: true\n"
+        "subagent: false\n"
+        "model: inherit\n"
+        "---\n"
+        f"{NORMAL_BASE['gemini']}\n{NORMAL_COMMON}\n", encoding="utf-8")
+
+
+def gpt_instructions_file(web: bool) -> str:
+    return str(APP_DIR / "prompts" / f"gpt-normal-{'web' if web else 'noweb'}.md")
 
 
 class Chat:
@@ -322,18 +371,22 @@ class Runner:
             kill_tree(p)
 
 
-def run_gpt(runner, binp, model, effort, system, convo, timeout):
+def run_gpt(runner, binp, sel, cwd, rules, convo, timeout):
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     fd, last_path = tempfile.mkstemp(dir=str(TMP_DIR), prefix="codex-last-", suffix=".txt")
     os.close(fd)
     cmd = [binp, "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
-           "--color", "never", "-C", str(WORK_DIR), "-o", last_path]
-    if model:
-        cmd += ["-m", model]
-    if effort:
-        cmd += ["-c", f'model_reasoning_effort="{effort}"']
+           "--color", "never", "-C", str(cwd), "-o", last_path]
+    if sel["model"]:
+        cmd += ["-m", sel["model"]]
+    if sel["effort"]:
+        cmd += ["-c", f'model_reasoning_effort="{sel["effort"]}"']
+    cmd += ["-c", 'web_search="live"' if sel["web"] else 'web_search="disabled"']
+    if sel["mode"] == "normal":
+        # replace Codex's built-in coding-agent instructions with a plain chat-assistant prompt
+        cmd += ["-c", "model_instructions_file=" + json.dumps(gpt_instructions_file(sel["web"]))]
     cmd.append("-")  # prompt comes from stdin
-    r = runner.call("gpt", cmd, system + "\n\n" + convo, timeout, WORK_DIR)
+    r = runner.call("gpt", cmd, rules + "\n\n" + convo, timeout, cwd)
     try:
         text = Path(last_path).read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -355,19 +408,32 @@ def run_gpt(runner, binp, model, effort, system, convo, timeout):
     errs = [l.strip() for l in r["err"].splitlines() if l.strip().startswith("ERROR")]
     detail = errs[-1] if errs else tail(r["err"] or r["out"])
     if "Not logged in" in (r["err"] + r["out"]) or "401" in detail:
-        detail += "\n→ Sign in once:  codex login   (choose “Sign in with ChatGPT”)"
+        detail += "\n→ Sign in once:  codex   (choose “Sign in with ChatGPT”)"
     return {"ok": False, "error": detail or f"codex exited with code {r['rc']}", "timed_out": r["timed_out"], "meta": meta}
 
 
-def run_gemini(runner, binp, model, effort, system, convo, timeout):
+def _agy_once(runner, binp, sel, cwd, prompt, timeout, agent):
     cmd = [binp, "--output-format", "json"]
-    if model:
-        cmd += ["--model", model]
-    if effort:
-        cmd += ["--effort", effort]
-    cmd += ["-p", system + "\n\n" + convo]  # agy takes the prompt from -p; stdin stays closed
-    r = runner.call("gemini", cmd, None, timeout, WORK_DIR)
-    meta = {k: v for k, v in (("model", model), ("effort", effort)) if v}
+    if agent:
+        cmd += ["--agent", agent]
+    if sel["model"]:
+        cmd += ["--model", sel["model"]]
+    if sel["effort"]:
+        cmd += ["--effort", sel["effort"]]
+    cmd += ["-p", prompt]  # agy takes the prompt from -p; stdin stays closed
+    return runner.call("gemini", cmd, None, timeout, cwd)
+
+
+def run_gemini(runner, binp, sel, cwd, rules, convo, timeout):
+    prompt = rules + "\n\n" + convo
+    agent = GEMINI_AGENT_NAME if sel["mode"] == "normal" else None
+    meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
+    r = _agy_once(runner, binp, sel, cwd, prompt, timeout, agent)
+    blob = (r["err"] + r["out"]).lower()
+    if agent and r["rc"] not in (0, None) and "agent" in blob and ("not found" in blob or "available agents" in blob):
+        # custom agent not picked up by this agy build: fall back to the default agent (persona stays in the prompt)
+        r = _agy_once(runner, binp, sel, cwd, prompt, timeout, None)
+        meta["note"] = "default agent"
     env = last_json(r["out"])
     if isinstance(env, dict):
         text = (env.get("response") or "").strip()
@@ -384,28 +450,37 @@ def run_gemini(runner, binp, model, effort, system, convo, timeout):
     return {"ok": False, "error": str(detail), "timed_out": r["timed_out"], "meta": meta}
 
 
-def run_claude(runner, binp, model, effort, system, convo, timeout):
-    cmd = [binp, "-p", "--output-format", "json", "--tools", "", "--strict-mcp-config",
-           "--no-session-persistence", "--system-prompt", system]
-    if model:
-        cmd += ["--model", model]
-    if effort:
-        cmd += ["--effort", effort]
-    r = runner.call("claude", cmd, convo, timeout, WORK_DIR)
+def run_claude(runner, binp, sel, cwd, rules, convo, timeout):
+    web_tools = "WebSearch,WebFetch"
+    cmd = [binp, "-p", "--output-format", "json", "--strict-mcp-config", "--no-session-persistence"]
+    if sel["mode"] == "normal":
+        # replace Claude Code's coding-agent system prompt entirely; only web tools (or none)
+        system = f"{NORMAL_BASE['claude']}\n{NORMAL_COMMON}\n{WEB_ON if sel['web'] else WEB_OFF}\n\n{rules}"
+        cmd += ["--system-prompt", system, "--tools", web_tools if sel["web"] else ""]
+    else:
+        # keep Claude Code as shipped; anything that would ask for permission is refused (reads in the folder still work)
+        cmd += ["--append-system-prompt", rules, "--permission-mode", "dontAsk"]
+    if sel["web"]:
+        cmd += ["--allowedTools", web_tools]
+    if sel["model"]:
+        cmd += ["--model", sel["model"]]
+    if sel["effort"]:
+        cmd += ["--effort", sel["effort"]]
+    r = runner.call("claude", cmd, convo, timeout, cwd)
     env = last_json(r["out"])
-    meta = {"effort": effort} if effort else {}
+    meta = {"effort": sel["effort"]} if sel["effort"] else {}
     if isinstance(env, dict):
         text = (env.get("result") or "").strip()
         models = list((env.get("modelUsage") or {}).keys())
         if models:
             meta["model"] = models[0]
-        elif model:
-            meta["model"] = model
+        elif sel["model"]:
+            meta["model"] = sel["model"]
         if not env.get("is_error") and text:
             return {"ok": True, "text": text, "meta": meta}
         detail = text or tail(r["err"]) or "Claude returned an error."
         if any(s in detail.lower() for s in ("authentication", "not logged in", "/login")):
-            detail += "\n→ Sign in once:  claude   then run /login and pick your Claude subscription"
+            detail += "\n→ Sign in once:  claude auth login   (use the Claude account that has your plan)"
         return {"ok": False, "error": detail, "timed_out": r["timed_out"], "meta": meta}
     return {"ok": False, "error": tail(r["err"] or r["out"]) or f"claude exited with code {r['rc']}",
             "timed_out": r["timed_out"], "meta": meta}
@@ -510,10 +585,16 @@ def render_history(messages, user_name, budget):
     return "\n\n".join(reversed(blocks))
 
 
-def build_prompt(aid, cfg, panel, history, kind):
+def build_prompt(aid, cfg, panel, history, kind, cwd=None):
     me = AGENT_META[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [f"{AGENT_META[a]['name']} ({AGENT_META[a]['company']})" for a in panel["order"] if panel["agents"][a]["enabled"]]
+    if panel["agents"][aid]["mode"] == "cli":
+        where = f"the folder {cwd}" if panel.get("workdir") else "an empty working folder"
+        tool_rule = (f"- You are running as a command-line agent with read-only access to {where}. When it helps answer, "
+                     "you may inspect files there with your tools, but never modify anything.")
+    else:
+        tool_rule = "- This is a conversation, not a coding task: do not run commands or touch files."
     system = (
         f"You are {me}, one of the AI assistants in a live group chat.\n"
         f"Participants: {user} (the human who owns this chat) and these AI assistants: {', '.join(active)}.\n"
@@ -522,7 +603,7 @@ def build_prompt(aid, cfg, panel, history, kind):
         "- Talk naturally, like a group chat. Agree, disagree, correct, or build on what the others said and mention them by name "
         "when you do. Don't repeat points someone already made.\n"
         f"- {STYLES.get(cfg['style'], STYLES['concise'])}\n"
-        "- This is a conversation, not a coding task: do not run commands, read files, or use tools.\n"
+        f"{tool_rule}\n"
         "- If you genuinely have nothing to add, reply with exactly: PASS"
     )
     transcript = render_history(history, user, int(cfg.get("history_chars") or 16000))
@@ -552,6 +633,7 @@ class App:
     def __init__(self):
         for d in (APP_DIR, CHATS_DIR, WORK_DIR, TMP_DIR):
             d.mkdir(parents=True, exist_ok=True)
+        write_support_files()
         self.cfg = load_config()
         self.runner = Runner()
         self.state_lock = threading.Lock()
@@ -607,17 +689,24 @@ class App:
         binp = resolve_bin(aid, cfg)
         t0 = time.time()
         sel = panel["agents"][aid]
+        cwd = WORK_DIR
+        folder_err = ""
+        if sel["mode"] == "cli" and panel.get("workdir"):
+            cwd = Path(os.path.expanduser(panel["workdir"]))
+            if not cwd.is_dir():
+                folder_err = f"Folder for CLI mode not found: {cwd}"
         if not binp:
             res = {"ok": False, "error": f"`{AGENT_META[aid]['cli']}` not found on PATH. Install it or set its path in Settings.", "meta": {}}
+        elif folder_err:
+            res = {"ok": False, "error": folder_err, "meta": {}}
         else:
-            system, convo = build_prompt(aid, cfg, panel, history, kind)
-            res = RUNNERS[aid](self.runner, binp, sel["model"], sel["effort"], system, convo,
-                               int(cfg.get("timeout_sec") or 300))
+            rules, convo = build_prompt(aid, cfg, panel, history, kind, cwd)
+            res = RUNNERS[aid](self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300))
         secs = round(time.time() - t0, 1)
         with self.state_lock:
             if aid in self.typing:
                 self.typing.remove(aid)
-            meta = dict(res.get("meta") or {}, secs=secs)
+            meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"])
             if self.runner.cancel.is_set() and not res.get("ok"):
                 return
             if res.get("ok"):
@@ -666,9 +755,11 @@ class App:
             for a in AGENT_IDS:
                 src = (body.get("agents") or {}).get(a)
                 if isinstance(src, dict):
-                    for k in ("enabled", "model", "effort"):
+                    for k in ("enabled", "model", "effort", "mode", "web"):
                         if k in src:
                             p["agents"][a][k] = src[k]
+            if "workdir" in body:
+                p["workdir"] = body["workdir"]
             self.chat.panel = clean_panel(p)
             self.chat.save()
             return self.chat.panel
@@ -791,6 +882,8 @@ class App:
                 continue
             who = user if m["role"] == "user" else AGENT_META.get(m["role"], {}).get("name", m["role"])
             tag = " · ".join(str(m.get("meta", {}).get(k)) for k in ("model", "effort") if m.get("meta", {}).get(k))
+            if m.get("meta", {}).get("mode") == "cli":
+                tag = ("CLI · " + tag) if tag else "CLI"
             who_md = f"{who} ({tag})" if tag else who
             if m["kind"] == "pass":
                 lines += [f"_{who} passed._", ""]
@@ -1055,6 +1148,11 @@ footer{border-top:1px solid var(--line);background:var(--panel);padding:8px 12px
 .chip.gpt.on{border-color:color-mix(in srgb,var(--gpt) 55%,var(--line))}
 .chip.gemini.on{border-color:color-mix(in srgb,var(--gemini) 55%,var(--line))}
 .chip.claude.on{border-color:color-mix(in srgb,var(--claude) 55%,var(--line))}
+.seg{flex:none;display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden;align-self:stretch}
+.seg button{border:0;background:transparent;padding:0 10px;font-size:12.5px;color:var(--muted)}
+@media (max-width:420px){.seg button{padding:0 7px;font-size:12px}}
+.seg button.on{background:var(--accent);color:var(--bg);font-weight:650}
+.badge{font-size:10.5px;font-weight:700;letter-spacing:.03em;border:1px solid currentColor;border-radius:5px;padding:0 4px;margin-left:2px}
 .chip .st{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
 .chip .st.ok{background:var(--ok)} .chip .st.bad{background:var(--err)}
 .composer{display:flex;gap:8px;align-items:flex-end}
@@ -1136,6 +1234,13 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
     </div>
     <div class="content" style="overflow-y:auto;padding:4px 16px 18px">
       <label class="switch" style="margin-top:12px"><input type="checkbox" id="pkOn"> <span id="pkOnLbl">In this thread</span></label>
+      <div class="field"><label for="pkMode">Mode</label>
+        <select id="pkMode"><option value="normal">Normal: chat assistant, like the web/desktop app</option><option value="cli">CLI: coding agent, as the CLI ships it</option></select>
+        <div class="desc" id="pkModeDesc"></div></div>
+      <label class="switch" id="pkWebWrap"><input type="checkbox" id="pkWeb"> <span>Web search</span></label>
+      <div class="field" id="pkDirWrap"><label for="pkDir">Folder the CLI agents can read (this thread)</label>
+        <input type="text" id="pkDir" placeholder="blank = empty sandbox folder · e.g. ~/ai-groupchat">
+        <div class="desc">Read-only. Shared by every AI in CLI mode in this thread.</div></div>
       <div class="field"><label for="pkModel">Model / version</label><select id="pkModel"></select><div class="desc" id="pkModelDesc"></div></div>
       <div class="field" id="pkCustomWrap" style="display:none"><label for="pkCustom">Custom model id</label><input type="text" id="pkCustom" placeholder="exact id the CLI accepts"></div>
       <div class="field"><label for="pkEffort">Reasoning effort</label><select id="pkEffort"></select></div>
@@ -1254,7 +1359,7 @@ function addMsg(m){
   if (!isUser){
     const av = document.createElement("div"); av.className = "av " + m.role; av.textContent = INIT[m.role] || "?"; row.appendChild(av);
     const who = document.createElement("div"); who.className = "who " + m.role;
-    who.innerHTML = esc(NAMES[m.role] || m.role) + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(fmtMeta(m.meta))+'</span>';
+    who.innerHTML = esc(NAMES[m.role] || m.role) + (m.meta && m.meta.mode === "cli" ? ' <span class="badge" title="CLI agent mode">CLI</span>' : "") + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(fmtMeta(m.meta))+'</span>';
     b.appendChild(who);
   }
   const body = document.createElement("div"); body.className = "body";
@@ -1268,7 +1373,7 @@ function addMsg(m){
   row.appendChild(b); list.appendChild(row);
 }
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Pick who is in this thread and which model each one uses: tap a name above the message box.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other.</p></div>';
+  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other.</p></div>';
 }
 function setTyping(arr){
   $("typing").innerHTML = (arr||[]).map(a => '<span class="tchip '+a+'"><b>'+esc(NAMES[a])+'</b> is typing <span class="dots"><span></span><span></span><span></span></span></span>').join("");
@@ -1305,7 +1410,7 @@ function kick(){ clearTimeout(pollTimer); polling = false; poll(); }
 
 /* ---------- lineup (per thread) ---------- */
 function modelLabel(aid, id){
-  if (!id) return "CLI default";
+  if (!id) return "default";
   const list = (MODELS[aid] && MODELS[aid].models) || [];
   const hit = list.find(m => m.id === id);
   return hit ? hit.label : id;
@@ -1319,12 +1424,21 @@ function statusClass(aid){
 function renderLineup(){
   if (!PANEL) return;
   const box = $("lineup"); box.innerHTML = "";
+  const modes = PANEL.order.map(a=>PANEL.agents[a].mode);
+  const allMode = modes.every(m=>m===modes[0]) ? modes[0] : "mixed";
+  const seg = document.createElement("div"); seg.className = "seg"; seg.title = "Normal = chat assistants like the web/desktop apps · CLI = coding agents";
+  for (const [val, lbl] of [["normal","Normal"],["cli","CLI"]]){
+    const b = document.createElement("button"); b.textContent = lbl; if (allMode === val) b.className = "on";
+    b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{mode:val}]))});
+    seg.appendChild(b);
+  }
+  box.appendChild(seg);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
     const btn = document.createElement("button");
     btn.className = "chip " + a + (s.enabled ? " on" : " off");
     btn.title = "Change " + NAMES[a] + " for this thread";
-    const sub = s.enabled ? modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
+    const sub = s.enabled ? (s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
     btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(NAMES[a])+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
     btn.onclick = ()=>openPicker(a);
     box.appendChild(btn);
@@ -1364,17 +1478,27 @@ function renderPicker(){
   $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
   $("pkTitle").textContent = NAMES[a] + " in this thread";
   $("pkOn").checked = !!s.enabled;
+  $("pkMode").value = s.mode || "normal";
+  const MODE_DESC = {
+    gpt:   {normal:"Codex's coding-agent instructions are replaced with a plain chat-assistant prompt.", cli:"Codex as shipped: coding-agent prompt, read-only sandbox in the folder below."},
+    gemini:{normal:"Runs as a custom Antigravity agent whose system prompt is a plain chat assistant.", cli:"Antigravity's default agent in the folder below; it can't change anything without approval."},
+    claude:{normal:"Claude Code's system prompt is fully replaced with a chat-assistant prompt; no file or shell tools.", cli:"Claude Code as shipped, in the folder below; anything that would ask for permission is refused."}};
+  $("pkModeDesc").textContent = MODE_DESC[a][s.mode || "normal"];
+  $("pkWebWrap").style.display = a === "gemini" ? "none" : "";
+  $("pkWeb").checked = s.web !== false;
+  $("pkDirWrap").style.display = s.mode === "cli" ? "" : "none";
+  if (document.activeElement !== $("pkDir")) $("pkDir").value = PANEL.workdir || "";
   const models = cat.models || [];
   const known = models.some(m => m.id === s.model);
   const sel = $("pkModel");
-  sel.innerHTML = '<option value="">CLI default</option>' +
+  sel.innerHTML = '<option value="">Default model</option>' +
     models.map(m => '<option value="'+esc(m.id)+'">'+esc(m.label)+(m.label!==m.id ? '  ('+esc(m.id)+')' : '')+'</option>').join("") +
     '<option value="__custom__">Custom…</option>';
   sel.value = !s.model ? "" : (known ? s.model : "__custom__");
   $("pkCustomWrap").style.display = (s.model && !known) || sel.value === "__custom__" ? "" : "none";
   $("pkCustom").value = known ? "" : (s.model || "");
   const hit = models.find(m => m.id === s.model);
-  $("pkModelDesc").textContent = hit ? (hit.description || "") : (s.model ? "Passed to the CLI as-is." : "Whatever the CLI is configured to use.");
+  $("pkModelDesc").textContent = hit ? (hit.description || "") : (s.model ? "Passed to the CLI as-is." : "Whatever model the CLI is configured to use.");
   const ef = effortsFor(a, s.model);
   $("pkEffort").innerHTML = '<option value="">Default'+(ef.def ? " ("+esc(ef.def)+")" : "")+'</option>' + ef.list.map(e=>'<option value="'+esc(e)+'">'+esc(e)+'</option>').join("");
   $("pkEffort").value = ef.list.includes(s.effort) ? s.effort : "";
@@ -1470,6 +1594,9 @@ async function init(){
   // picker
   $("pkDone").onclick = closePicker; $("pickScrim").onclick = closePicker;
   $("pkOn").onchange = e=>setPanel({agents:{[pickAid]:{enabled:e.target.checked}}});
+  $("pkMode").onchange = e=>setPanel({agents:{[pickAid]:{mode:e.target.value}}});
+  $("pkWeb").onchange = e=>setPanel({agents:{[pickAid]:{web:e.target.checked}}});
+  $("pkDir").onchange = e=>setPanel({workdir:e.target.value.trim()});
   $("pkModel").onchange = e=>{
     const v = e.target.value;
     if (v === "__custom__"){ $("pkCustomWrap").style.display = ""; $("pkCustom").focus(); return; }
