@@ -37,13 +37,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
 WORK_DIR = APP_DIR / "workdir"   # empty folder the CLIs run in (no project files to poke at)
 TMP_DIR = APP_DIR / "tmp"
+UPLOADS_DIR = APP_DIR / "uploads"
 CONFIG_PATH = APP_DIR / "config.json"
+
+MAX_UPLOAD = 25 * 1024 * 1024     # bytes per file
+MAX_ATTACH_PER_MSG = 6
+INLINE_TEXT_MAX = 40000           # characters of a text/PDF attachment pasted into the prompt
+MAX_IMAGES_PER_CALL = 4
 
 AGENT_IDS = ["gpt", "gemini", "claude"]
 AGENT_META = {
@@ -62,7 +68,7 @@ API_KEY_ENV = {
 # Effort levels each CLI documents (Codex levels come per-model from its own catalog).
 EFFORTS = {
     "gpt":    ["low", "medium", "high", "xhigh", "max"],      # fallback if `codex debug models` is unavailable
-    "gemini": ["low", "medium", "high"],                      # agy --effort (Antigravity CLI headless docs)
+    "gemini": ["low", "medium", "high", "xhigh", "max"],      # agy --effort (from `agy --help`, v1.3.0)
     "claude": ["low", "medium", "high", "xhigh", "max"],      # claude --effort (Claude Code model-config docs)
 }
 
@@ -94,7 +100,8 @@ STYLES = {
 
 # Two ways each AI can run in a thread:
 #   normal - general chat assistant, like the web/desktop apps (coding-agent prompt replaced, no file/shell tools)
-#   cli    - the coding agent exactly as the CLI ships it, with read-only access to a folder you choose
+#   cli    - coding agent with READ-ONLY access to a folder you choose
+# Neither mode can change files or run commands; that is enforced per CLI, not just asked for in the prompt.
 MODES = ("normal", "cli")
 
 NORMAL_BASE = {
@@ -105,12 +112,21 @@ NORMAL_BASE = {
 NORMAL_COMMON = (
     "You are chatting with people in a conversational app, the way the consumer chat apps work. "
     "You are not a coding agent and you are not working on a codebase. Be clear, direct and friendly, and use "
-    "Markdown only when it helps. Do not run shell commands, read or write files, or plan code changes; if someone "
-    "asks for code, just write it in your reply."
+    "Markdown only when it helps. Do not run shell commands or change files; only open files the user attached "
+    "to the chat. If someone asks for code, just write it in your reply."
 )
 WEB_ON = "When a question depends on current or fast-changing information, search the web and say what you found."
 WEB_OFF = "You have no web access in this chat; say so when a question needs up-to-date information."
-GEMINI_AGENT_NAME = "groupchat-normal"
+
+# Antigravity custom agents with an explicit tools whitelist. Your own agy settings may auto-approve everything
+# (toolPermission: always-proceed), so the whitelist is what keeps Gemini read-only. Tool names were read from
+# agy 1.3.0's own `init` event; the whitelist was verified on a device with always-proceed settings.
+AGY_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"     # documented global location
+GEMINI_AGENTS = {
+    "normal": ("groupchat-normal", ["search_web", "read_url_content", "view_file"]),
+    "cli":    ("groupchat-cli", ["view_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content"]),
+}
+GEMINI_BENIGN_TOOLS = {"manage_task", "finish", "ask_question", "wait", "wait_5_seconds", "list_permissions"}
 
 DEFAULT_PANEL = {
     "order": ["gpt", "gemini", "claude"],
@@ -179,22 +195,37 @@ def clean_panel(p) -> dict:
 
 
 def write_support_files():
-    """Normal-mode instruction files: Codex base instructions and an Antigravity custom agent."""
+    """Codex normal-mode base instructions and the two read-only Antigravity agents."""
     pdir = APP_DIR / "prompts"
     pdir.mkdir(parents=True, exist_ok=True)
     for web, line in (("web", WEB_ON), ("noweb", WEB_OFF)):
         (pdir / f"gpt-normal-{web}.md").write_text(f"{NORMAL_BASE['gpt']}\n{NORMAL_COMMON}\n{line}\n", encoding="utf-8")
-    adir = WORK_DIR / ".agents" / "agents" / GEMINI_AGENT_NAME
-    adir.mkdir(parents=True, exist_ok=True)
-    (adir / "agent.md").write_text(
-        "---\n"
-        f"name: {GEMINI_AGENT_NAME}\n"
-        "description: General-purpose chat assistant used by the AI Group Chat app (not a coding agent).\n"
-        "mainAgent: true\n"
-        "subagent: false\n"
-        "model: inherit\n"
-        "---\n"
-        f"{NORMAL_BASE['gemini']}\n{NORMAL_COMMON}\n", encoding="utf-8")
+    bodies = {
+        "normal": f"{NORMAL_BASE['gemini']}\n{NORMAL_COMMON}\n{WEB_ON}\n",
+        "cli": ("You are Gemini, an AI coding assistant made by Google, taking part in a group chat. You can inspect the "
+                "user's folder read-only (view_file, list_dir, grep_search, find_by_name) and search the web. You cannot "
+                "change files or run commands.\n"),
+    }
+    for mode, (name, tools) in GEMINI_AGENTS.items():
+        adir = AGY_AGENTS_DIR / name
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "agent.md").write_text(
+            "---\n"
+            f"name: {name}\n"
+            f"description: AI Group Chat {mode}-mode agent (read-only tools only; created by ai-groupchat).\n"
+            f"tools: [{', '.join(tools)}]\n"
+            "mainAgent: true\n"
+            "subagent: false\n"
+            "model: inherit\n"
+            "---\n" + bodies[mode], encoding="utf-8")
+    old = WORK_DIR / ".agents" / "agents" / "groupchat-normal"      # v1.2 put an unrestricted copy here
+    if (old / "agent.md").exists():
+        (old / "agent.md").unlink()
+        for d in (old, old.parent, old.parent.parent):
+            try:
+                d.rmdir()
+            except OSError:
+                break
 
 
 def gpt_instructions_file(web: bool) -> str:
@@ -214,13 +245,14 @@ class Chat:
     def path(self) -> Path:
         return CHATS_DIR / f"{self.id}.json"
 
-    def add(self, role, text, kind="msg", meta=None) -> dict:
+    def add(self, role, text, kind="msg", meta=None, save=True) -> dict:
         self.seq += 1
         m = {"seq": self.seq, "role": role, "kind": kind, "text": text, "ts": time.time(), "meta": meta or {}}
         self.messages.append(m)
         if not self.title and role == "user" and kind == "msg":
             self.title = re.sub(r"\s+", " ", text).strip()[:70]
-        self.save()
+        if save:
+            self.save()
         return m
 
     def save(self) -> None:
@@ -335,17 +367,17 @@ def last_json(text):
 
 
 class Runner:
-    """Runs the CLI calls and lets the UI cancel them."""
+    """Runs the CLI calls, streams their stdout line by line, and lets the UI cancel them."""
 
     def __init__(self):
         self.procs = {}
         self.lock = threading.Lock()
         self.cancel = threading.Event()
 
-    def call(self, aid, cmd, stdin_text, timeout, cwd):
+    def call(self, aid, cmd, stdin_text, timeout, cwd, on_line=None):
         kw = dict(stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(cwd), env=child_env(aid),
-                  text=True, encoding="utf-8", errors="replace")
+                  text=True, encoding="utf-8", errors="replace", bufsize=1)
         if IS_WIN:
             kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
@@ -353,20 +385,54 @@ class Runner:
         try:
             proc = subprocess.Popen(cmd, **kw)
         except OSError as e:
-            return {"rc": None, "out": "", "err": f"Could not start {cmd[0]}: {e}", "timed_out": False}
+            return {"rc": None, "out": "", "err": f"Could not start {cmd[0]}: {e}", "timed_out": False, "aborted": ""}
         with self.lock:
             self.procs[aid] = proc
-        timed_out = False
+        err_buf, out_lines, aborted = [], [], [""]
+        timed_out = threading.Event()
+
+        def read_err():
+            for chunk in iter(lambda: proc.stderr.read(4096), ""):
+                err_buf.append(chunk)
+
+        def feed():
+            try:
+                proc.stdin.write(stdin_text)
+                proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+        te = threading.Thread(target=read_err, daemon=True)
+        te.start()
+        if stdin_text is not None:
+            threading.Thread(target=feed, daemon=True).start()
+        timer = threading.Timer(timeout, lambda: (timed_out.set(), kill_tree(proc)))
+        timer.daemon = True
+        timer.start()
         try:
-            out, err = proc.communicate(stdin_text, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            kill_tree(proc)
-            out, err = proc.communicate()
+            for line in proc.stdout:
+                out_lines.append(line)
+                if on_line:
+                    try:
+                        verdict = on_line(line)
+                    except Exception:          # a bad event line must never kill the run
+                        verdict = None
+                    if verdict:                # handler returned a reason to abort (safety guard)
+                        aborted[0] = str(verdict)
+                        kill_tree(proc)
+                        break
         finally:
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                kill_tree(proc)
+                proc.wait()
+            timer.cancel()
+            te.join(timeout=5)
             with self.lock:
                 self.procs.pop(aid, None)
-        return {"rc": proc.returncode, "out": out or "", "err": err or "", "timed_out": timed_out}
+        return {"rc": proc.returncode, "out": "".join(out_lines), "err": "".join(err_buf),
+                "timed_out": timed_out.is_set(), "aborted": aborted[0]}
 
     def stop_all(self):
         self.cancel.set()
@@ -376,12 +442,54 @@ class Runner:
             kill_tree(p)
 
 
-def run_gpt(runner, binp, sel, cwd, rules, convo, timeout):
+class Draft:
+    """Live text/status of one AI's reply while it streams (read by the UI through /api/state)."""
+
+    def __init__(self, app, aid):
+        self.app, self.aid, self.text = app, aid, ""
+
+    def _set(self, **kw):
+        with self.app.state_lock:
+            d = self.app.drafts.get(self.aid)
+            if d is not None:
+                d.update(kw)
+
+    def append(self, t):
+        self.text += t
+        self._set(text=self.text, status="")
+
+    def replace(self, t):
+        self.text = t
+        self._set(text=t, status="")
+
+    def status(self, s):
+        self._set(status=s)
+
+
+def _json_line(line):
+    line = line.strip()
+    if not line.startswith("{"):
+        return None
+    try:
+        v = json.loads(line)
+        return v if isinstance(v, dict) else None
+    except ValueError:
+        return None
+
+
+CODEX_STATUS = {"reasoning": "thinking", "web_search": "searching the web", "command_execution": "trying a command",
+                "mcp_tool_call": "using a tool", "file_change": "trying to edit a file", "todo_list": "planning"}
+
+
+def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     fd, last_path = tempfile.mkstemp(dir=str(TMP_DIR), prefix="codex-last-", suffix=".txt")
     os.close(fd)
-    cmd = [binp, "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
-           "--color", "never", "-C", str(cwd), "-o", last_path]
+    cmd = [binp, "exec"]
+    for img in att["images"]:
+        cmd += ["-i", img]          # each value is followed by a flag, so `-i`'s multi-value parsing stops there
+    cmd += ["--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
+            "--color", "never", "-C", str(cwd), "-o", last_path]
     if sel["model"]:
         cmd += ["-m", sel["model"]]
     if sel["effort"]:
@@ -391,7 +499,25 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout):
         # replace Codex's built-in coding-agent instructions with a plain chat-assistant prompt
         cmd += ["-c", "model_instructions_file=" + json.dumps(gpt_instructions_file(sel["web"]))]
     cmd.append("-")  # prompt comes from stdin
-    r = runner.call("gpt", cmd, rules + "\n\n" + convo, timeout, cwd)
+    errors = []
+
+    def on_line(line):
+        ev = _json_line(line)
+        if not ev:
+            return None
+        t = ev.get("type", "")
+        item = ev.get("item") or {}
+        if t == "item.started" and item.get("type") in CODEX_STATUS:
+            draft.status(CODEX_STATUS[item["type"]])
+        elif t == "item.completed" and item.get("type") == "agent_message" and item.get("text"):
+            draft.replace(item["text"])     # Codex sends whole messages, not token deltas
+        elif t == "turn.failed":
+            errors.append(str((ev.get("error") or {}).get("message") or ev))
+        elif t == "error":
+            errors.append(str(ev.get("message") or ev))
+        return None
+
+    r = runner.call("gpt", cmd, rules + "\n\n" + convo, timeout, cwd, on_line)
     try:
         text = Path(last_path).read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -401,87 +527,119 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout):
             os.remove(last_path)
         except OSError:
             pass
-    meta = {}
-    m = re.search(r"^model:\s*(\S+)", r["err"], re.M)
-    if m:
-        meta["model"] = m.group(1)
-    m = re.search(r"^reasoning effort:\s*(\S+)", r["err"], re.M)
-    if m and m.group(1) != "none":
-        meta["effort"] = m.group(1)
+    text = text or draft.text.strip()
+    meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
     if r["rc"] == 0 and text:
         return {"ok": True, "text": text, "meta": meta}
-    errs = [l.strip() for l in r["err"].splitlines() if l.strip().startswith("ERROR")]
+    errs = errors or [l.strip() for l in r["err"].splitlines() if "ERROR" in l]
     detail = errs[-1] if errs else tail(r["err"] or r["out"])
     if "Not logged in" in (r["err"] + r["out"]) or "401" in detail:
         detail += "\n→ Sign in once:  codex   (choose “Sign in with ChatGPT”)"
     return {"ok": False, "error": detail or f"codex exited with code {r['rc']}", "timed_out": r["timed_out"], "meta": meta}
 
 
-def _agy_once(runner, binp, sel, cwd, prompt, timeout, agent):
-    cmd = [binp, "--output-format", "json"]
-    if agent:
-        cmd += ["--agent", agent]
+def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+    agent, allowed = GEMINI_AGENTS[sel["mode"]]
+    ok_tools = set(allowed) | GEMINI_BENIGN_TOOLS
+    cmd = [binp, "--output-format", "stream-json", "--agent", agent]
+    for d in att["dirs"]:
+        cmd += ["--add-dir", d]
     if sel["model"]:
         cmd += ["--model", sel["model"]]
     if sel["effort"]:
         cmd += ["--effort", sel["effort"]]
-    cmd += ["-p", prompt]  # agy takes the prompt from -p; stdin stays closed
-    return runner.call("gemini", cmd, None, timeout, cwd)
+    cmd += ["-p", rules + "\n\n" + convo]   # agy takes the prompt from -p; stdin stays closed
+    result = {}
 
+    def on_line(line):
+        ev = _json_line(line)
+        if not ev:
+            return None
+        kind = ev.get("event")
+        if kind == "init":
+            got = (ev.get("init") or {}).get("agent")
+            if got != agent:   # never run Antigravity's unrestricted default agent
+                return f"Antigravity started agent {got!r} instead of the read-only {agent!r}; stopped for safety."
+        elif kind == "step_update":
+            st = ev.get("step_update") or {}
+            tool = st.get("tool_name")
+            if tool and tool not in ok_tools:
+                return f"Gemini tried to use `{tool}`, which isn't on the read-only whitelist; stopped for safety."
+            if tool:
+                draft.status(f"using {tool}")
+            if st.get("step_type") == "agent_response" and st.get("text_delta"):
+                draft.append(st["text_delta"])
+        elif kind == "result":
+            result.update(ev.get("result") or {})
+        return None
 
-def run_gemini(runner, binp, sel, cwd, rules, convo, timeout):
-    prompt = rules + "\n\n" + convo
-    agent = GEMINI_AGENT_NAME if sel["mode"] == "normal" else None
+    r = runner.call("gemini", cmd, None, timeout, cwd, on_line)
     meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
-    r = _agy_once(runner, binp, sel, cwd, prompt, timeout, agent)
-    blob = (r["err"] + r["out"]).lower()
-    if agent and r["rc"] not in (0, None) and "agent" in blob and ("not found" in blob or "available agents" in blob):
-        # custom agent not picked up by this agy build: fall back to the default agent (persona stays in the prompt)
-        r = _agy_once(runner, binp, sel, cwd, prompt, timeout, None)
-        meta["note"] = "default agent"
-    env = last_json(r["out"])
-    if isinstance(env, dict):
-        text = (env.get("response") or "").strip()
-        status = str(env.get("status", ""))
-        if r["rc"] == 0 and status.upper() == "SUCCESS" and text and not env.get("finished_reason"):
-            return {"ok": True, "text": text, "meta": meta}
-        detail = env.get("error") or env.get("finished_reason") or tail(r["err"]) or f"status {status}"
-        if text:
-            detail = f"{detail}\n(partial reply: {text[:300]})"
-    else:
-        detail = tail(r["err"] or r["out"]) or f"agy exited with code {r['rc']}"
-    if "authentication required" in (str(detail) + r["err"]).lower():
+    if r["aborted"]:
+        return {"ok": False, "error": r["aborted"], "timed_out": False, "meta": meta}
+    text = (result.get("response") or "").strip()
+    if r["rc"] == 0 and str(result.get("status", "")).upper() == "SUCCESS" and text and not result.get("finished_reason"):
+        return {"ok": True, "text": text, "meta": meta}
+    detail = result.get("error") or result.get("finished_reason") or tail(r["err"] or r["out"]) or f"agy exited with code {r['rc']}"
+    low = (str(detail) + r["err"]).lower()
+    if "authentication required" in low:
         detail = f"{detail}\n→ Sign in once:  cd {WORK_DIR} && agy   (sign in with your Google AI Pro account)"
+    elif "agent" in low and ("not found" in low or "available agents" in low):
+        detail = f"{detail}\n→ This agy build didn't load {AGY_AGENTS_DIR / agent / 'agent.md'}; update agy (`agy update`)."
+    if text and str(result.get("status", "")).upper() != "SUCCESS":
+        detail = f"{detail}\n(partial reply: {text[:300]})"
     return {"ok": False, "error": str(detail), "timed_out": r["timed_out"], "meta": meta}
 
 
-def run_claude(runner, binp, sel, cwd, rules, convo, timeout):
-    web_tools = "WebSearch,WebFetch"
-    cmd = [binp, "-p", "--output-format", "json", "--strict-mcp-config", "--no-session-persistence"]
+def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+    tools = ["Read", "Grep", "Glob"] if sel["mode"] == "cli" else []
+    if att["dirs"] and "Read" not in tools:
+        tools.append("Read")             # lets Claude open attached images/PDFs (Read shows images, reads PDFs)
+    web = ["WebSearch", "WebFetch"] if sel["web"] else []
+    cmd = [binp, "-p"]
+    for d in att["dirs"]:
+        cmd += ["--add-dir", d]          # variadic flag: always followed by another flag below
+    cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk",
+            "--tools", ",".join(tools + web)]          # explicit whitelist: no Bash/Edit/Write in any mode
+    if web:
+        cmd += ["--allowedTools", ",".join(web)]       # web tools need approval; nothing else is pre-approved
     if sel["mode"] == "normal":
-        # replace Claude Code's coding-agent system prompt entirely; only web tools (or none)
         system = f"{NORMAL_BASE['claude']}\n{NORMAL_COMMON}\n{WEB_ON if sel['web'] else WEB_OFF}\n\n{rules}"
-        cmd += ["--system-prompt", system, "--tools", web_tools if sel["web"] else ""]
+        cmd += ["--system-prompt", system]
     else:
-        # keep Claude Code as shipped; anything that would ask for permission is refused (reads in the folder still work)
-        cmd += ["--append-system-prompt", rules, "--permission-mode", "dontAsk"]
-    if sel["web"]:
-        cmd += ["--allowedTools", web_tools]
+        cmd += ["--append-system-prompt", rules]
     if sel["model"]:
         cmd += ["--model", sel["model"]]
     if sel["effort"]:
         cmd += ["--effort", sel["effort"]]
-    r = runner.call("claude", cmd, convo, timeout, cwd)
-    env = last_json(r["out"])
+    result = {}
+
+    def on_line(line):
+        ev = _json_line(line)
+        if not ev:
+            return None
+        t = ev.get("type")
+        if t == "stream_event":
+            e = ev.get("event") or {}
+            if e.get("type") == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
+                draft.append(e["delta"].get("text", ""))
+            elif e.get("type") == "content_block_start" and (e.get("content_block") or {}).get("type") in ("tool_use", "server_tool_use"):
+                draft.status("using " + str(e["content_block"].get("name", "a tool")))
+        elif t == "result":
+            result.update(ev)
+        return None
+
+    r = runner.call("claude", cmd, convo, timeout, cwd, on_line)
     meta = {"effort": sel["effort"]} if sel["effort"] else {}
-    if isinstance(env, dict):
-        text = (env.get("result") or "").strip()
-        models = list((env.get("modelUsage") or {}).keys())
+    if result:
+        text = (result.get("result") or "").strip()
+        models = list((result.get("modelUsage") or {}).keys())
         if models:
             meta["model"] = models[0]
         elif sel["model"]:
             meta["model"] = sel["model"]
-        if not env.get("is_error") and text:
+        if not result.get("is_error") and text:
             return {"ok": True, "text": text, "meta": meta}
         detail = text or tail(r["err"]) or "Claude returned an error."
         if any(s in detail.lower() for s in ("authentication", "not logged in", "/login")):
@@ -579,14 +737,103 @@ def fetch_models(cfg):
 
 # ----------------------------------------------------------------------------- prompts
 
-def render_history(messages, user_name, budget):
-    blocks = []
+# ----------------------------------------------------------------------------- attachments
+
+IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+               (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif"))
+
+
+def sniff(path: Path):
+    """Return (kind, mime) from the file's first bytes: image | pdf | text | other."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    for magic, mime in IMAGE_MAGIC:
+        if head.startswith(magic):
+            return "image", mime
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image", "image/webp"
+    if head.startswith(b"%PDF"):
+        return "pdf", "application/pdf"
+    if path.stat().st_size <= 2_000_000 and b"\x00" not in head:
+        try:
+            path.read_bytes().decode("utf-8")
+            return "text", "text/plain; charset=utf-8"
+        except UnicodeDecodeError:
+            pass
+    return "other", "application/octet-stream"
+
+
+def chat_upload_dir(chat_id: str) -> Path:
+    return UPLOADS_DIR / chat_id
+
+
+def attachment_path(chat_id: str, a: dict) -> Path:
+    p = (chat_upload_dir(chat_id) / a["file"]).resolve()
+    if chat_upload_dir(chat_id).resolve() not in p.parents:
+        raise ValueError("bad attachment path")
+    return p
+
+
+def extract_pdf_text(path: Path):
+    """PDF → text with poppler's pdftotext when installed (Termux: pkg install poppler). Cached next to the file."""
+    out = path.with_name(path.name + ".txt")
+    if out.exists():
+        return out.read_text(encoding="utf-8", errors="replace")
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-layout", "-q", str(path), "-"], capture_output=True, timeout=90,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = r.stdout.decode("utf-8", errors="replace").strip()
+    if r.returncode != 0 or not text:
+        return None
+    out.write_text(text, encoding="utf-8")
+    return text
+
+
+def describe_attachment(chat_id, a):
+    """Prompt text for one attachment; the text of text files and PDFs is pasted in so every CLI can use it."""
+    try:
+        path = attachment_path(chat_id, a)
+    except ValueError:
+        return f"[attachment {a.get('name')} unavailable]", None
+    name, kind = a.get("name", path.name), a.get("kind")
+    if kind == "image":
+        return f"[attached image: {name} — saved at {path}]", str(path)
+    content = None
+    if kind == "text":
+        content = path.read_text(encoding="utf-8", errors="replace")
+    elif kind == "pdf":
+        content = extract_pdf_text(path)
+    if content:
+        cut = len(content) > INLINE_TEXT_MAX
+        content = content[:INLINE_TEXT_MAX] + ("\n[… truncated …]" if cut else "")
+        label = "PDF (text extracted)" if kind == "pdf" else "file"
+        return f"[attached {label}: {name} — saved at {path}]\n<<<\n{content}\n>>>", None
+    if kind == "pdf":
+        return f"[attached PDF: {name} — saved at {path}; open it with your file-reading tool if you have one]", None
+    return f"[attached file: {name} ({a.get('size', 0)} bytes) — saved at {path}]", None
+
+
+def render_history(messages, user_name, budget, chat_id=None):
+    """Newest-first within the character budget. Returns (transcript, image paths used, any attachments?)."""
+    blocks, images, has_att = [], [], False
     used = 0
     for m in reversed(messages):
         if m["kind"] != "msg":
             continue
         who = user_name if m["role"] == "user" else AGENT_META[m["role"]]["name"]
-        block = f"[{who}]\n{m['text'].strip()}"
+        body = m["text"].strip()
+        for a in m.get("attachments") or []:
+            desc, img = describe_attachment(chat_id, a)
+            body += ("\n" if body else "") + desc
+            has_att = True
+            if img and len(images) < MAX_IMAGES_PER_CALL:
+                images.append(img)
+        block = f"[{who}]\n{body}"
         if used + len(block) > budget and blocks:
             blocks.append("[… earlier messages omitted …]")
             break
@@ -594,10 +841,10 @@ def render_history(messages, user_name, budget):
             block = block[: max(200, budget)] + " …"
         blocks.append(block)
         used += len(block) + 2
-    return "\n\n".join(reversed(blocks))
+    return "\n\n".join(reversed(blocks)), list(reversed(images)), has_att
 
 
-def build_prompt(aid, cfg, panel, history, kind, cwd=None):
+def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None):
     me = AGENT_META[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [f"{AGENT_META[a]['name']} ({AGENT_META[a]['company']})" for a in panel["order"] if panel["agents"][a]["enabled"]]
@@ -606,7 +853,13 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None):
         tool_rule = (f"- You are running as a command-line agent with read-only access to {where}. When it helps answer, "
                      "you may inspect files there with your tools, but never modify anything.")
     else:
-        tool_rule = "- This is a conversation, not a coding task: do not run commands or touch files."
+        tool_rule = "- This is a conversation, not a coding task: do not run commands or change files."
+    transcript, images, has_att = render_history(history, user, int(cfg.get("history_chars") or 16000), chat_id)
+    att_rule = ""
+    if has_att:
+        att_rule = ("- Files the user attached appear in the chat with their saved paths; their text is included where possible. "
+                    + ("The attached images are included with this message." if aid == "gpt" else
+                       "Open attached images or PDFs with your file-reading tool when you need them.") + "\n")
     system = (
         f"You are {me}, one of the AI assistants in a live group chat.\n"
         f"Participants: {user} (the human who owns this chat) and these AI assistants: {', '.join(active)}.\n"
@@ -616,16 +869,17 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None):
         "when you do. Don't repeat points someone already made.\n"
         f"- {STYLES.get(cfg['style'], STYLES['concise'])}\n"
         f"{tool_rule}\n"
+        f"{att_rule}"
         "- If you genuinely have nothing to add, reply with exactly: PASS"
     )
-    transcript = render_history(history, user, int(cfg.get("history_chars") or 16000))
     if kind == "discuss":
         instr = (f"{user} asked the assistants to keep discussing among themselves. As {me}, respond to the other "
                  "assistants' latest points: push back where you disagree, add what's missing, or reply PASS.")
     else:
         instr = f"Write {me}'s reply to {user}'s latest message."
     convo = f"Group chat so far (oldest first):\n\n{transcript}\n\n---\n{instr}"
-    return system, convo
+    att = {"images": images, "dirs": [str(chat_upload_dir(chat_id).resolve())] if (has_att and chat_id) else []}
+    return system, convo, att
 
 
 def parse_targets(text):
@@ -643,7 +897,7 @@ def parse_targets(text):
 
 class App:
     def __init__(self):
-        for d in (APP_DIR, CHATS_DIR, WORK_DIR, TMP_DIR):
+        for d in (APP_DIR, CHATS_DIR, WORK_DIR, TMP_DIR, UPLOADS_DIR):
             d.mkdir(parents=True, exist_ok=True)
         write_support_files()
         self.cfg = load_config()
@@ -651,6 +905,8 @@ class App:
         self.state_lock = threading.Lock()
         self.busy = False
         self.typing = []
+        self.drafts = {}            # aid -> {"text", "status", "since"} while a reply streams
+        self.pending_uploads = {}   # upload id -> attachment meta, until it is sent with a message
         self.health = {}
         self.health_busy = False
         self.models = {}
@@ -667,7 +923,7 @@ class App:
         atomic_write_json(CONFIG_PATH, self.cfg)
 
     # -- conversation turns
-    def start_turn(self, text, kind):
+    def start_turn(self, text, kind, attachment_ids=None):
         with self.state_lock:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
@@ -684,10 +940,23 @@ class App:
                 responders = enabled
             if kind == "discuss" and not any(m["role"] in AGENT_IDS and m["kind"] == "msg" for m in self.chat.messages):
                 return False, "Nothing to discuss yet. Send a message first."
+            atts = []
+            for uid in (attachment_ids or [])[:MAX_ATTACH_PER_MSG]:
+                a = self.pending_uploads.get(str(uid))
+                if not a or a.get("chat") != self.chat.id:
+                    return False, "An attachment is missing or belongs to another thread. Attach it again."
+                atts.append(a)
+            if kind == "reply" and not text.strip() and not atts:
+                return False, "Empty message."
             self.busy = True
             self.runner.cancel.clear()
             if kind == "reply":
-                self.chat.add("user", text.strip())
+                msg = self.chat.add("user", text.strip() or "(attachments)", save=False)
+                if atts:
+                    msg["attachments"] = [{k: a[k] for k in ("id", "name", "kind", "mime", "size", "file")} for a in atts]
+                    for a in atts:
+                        self.pending_uploads.pop(a["id"], None)
+                self.chat.save()
             chat = self.chat
         threading.Thread(target=self._round, args=(chat, responders, kind), daemon=True).start()
         return True, ""
@@ -696,6 +965,7 @@ class App:
         with self.state_lock:
             if aid not in self.typing:
                 self.typing.append(aid)
+            self.drafts[aid] = {"text": "", "status": "starting", "since": time.time()}
             panel = copy.deepcopy(chat.panel)
         cfg = self.cfg
         binp = resolve_bin(aid, cfg)
@@ -712,14 +982,18 @@ class App:
         elif folder_err:
             res = {"ok": False, "error": folder_err, "meta": {}}
         else:
-            rules, convo = build_prompt(aid, cfg, panel, history, kind, cwd)
-            res = RUNNERS[aid](self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300))
+            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id)
+            res = RUNNERS[aid](self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
+                               Draft(self, aid), att)
         secs = round(time.time() - t0, 1)
         with self.state_lock:
             if aid in self.typing:
                 self.typing.remove(aid)
+            partial = (self.drafts.pop(aid, None) or {}).get("text", "").strip()
             meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"])
             if self.runner.cancel.is_set() and not res.get("ok"):
+                if partial:      # Stop pressed mid-reply: keep what had streamed so far
+                    chat.add(aid, partial, meta=dict(meta, stopped=True))
                 return
             if res.get("ok"):
                 txt = res["text"]
@@ -752,6 +1026,7 @@ class App:
                 if self.runner.cancel.is_set():
                     chat.add("system", "Stopped.", kind="system")
                 self.typing = []
+                self.drafts = {}
                 self.busy = False
 
     def stop(self):
@@ -837,7 +1112,41 @@ class App:
             c = self.chat
             msgs = [m for m in c.messages if m["seq"] > since]
             return {"chat_id": c.id, "title": c.title, "seq": c.seq, "messages": msgs,
-                    "busy": self.busy, "typing": list(self.typing), "panel": c.panel}
+                    "busy": self.busy, "typing": list(self.typing), "panel": c.panel,
+                    "drafts": {a: {"text": d["text"], "status": d["status"], "secs": round(time.time() - d["since"])}
+                               for a, d in self.drafts.items()}}
+
+    # -- uploads
+    def save_upload(self, name, data: bytes):
+        with self.state_lock:
+            chat_id = self.chat.id
+        uid = uuid.uuid4().hex[:12]
+        safe = re.sub(r"[^\w.\-]+", "_", os.path.basename(name or "file")).strip("._")[-80:] or "file"
+        d = chat_upload_dir(chat_id)
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{uid}-{safe}"
+        path.write_bytes(data)
+        kind, mime = sniff(path)
+        meta = {"id": uid, "name": (name or safe)[:120], "kind": kind, "mime": mime, "size": len(data),
+                "file": path.name, "chat": chat_id}
+        if kind == "pdf":
+            threading.Thread(target=extract_pdf_text, args=(path,), daemon=True).start()   # warm the text cache
+        with self.state_lock:
+            self.pending_uploads[uid] = meta
+        return {k: meta[k] for k in ("id", "name", "kind", "size")}
+
+    def find_attachment(self, chat_id, uid):
+        with self.state_lock:
+            a = self.pending_uploads.get(uid)
+            if a and a["chat"] == chat_id:
+                return a
+            chat = self.chat if self.chat.id == chat_id else None
+        chat = chat or Chat.load(chat_id)
+        for m in (chat.messages if chat else []):
+            for a in m.get("attachments") or []:
+                if a.get("id") == uid:
+                    return a
+        return None
 
     def public_cfg(self):
         c = {k: v for k, v in self.cfg.items() if k != "token"}
@@ -953,7 +1262,7 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if u.path in ("/", "/index.html"):
             return self._send(200, INDEX_HTML, "text/html; charset=utf-8", {
-                "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:"})
+                "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:"})
         if not u.path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
         if not self._authed(q):
@@ -972,6 +1281,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"models": APP.models, "busy": APP.models_busy})
         if u.path == "/api/chats":
             return self._send(200, {"chats": list_chats(), "current": APP.chat.id})
+        if u.path == "/api/file":
+            chat_id, uid = (q.get("chat") or [""])[0], (q.get("id") or [""])[0]
+            a = APP.find_attachment(chat_id, uid) if re.fullmatch(r"[\w-]+", chat_id or "") else None
+            try:
+                path = attachment_path(chat_id, a) if a else None
+            except ValueError:
+                path = None
+            if not path or not path.exists():
+                return self._send(404, {"error": "file not found"})
+            inline = a.get("kind") in ("image", "pdf")
+            fname = re.sub(r'["\\\r\n]', "_", a.get("name", "file"))
+            return self._send(200, path.read_bytes(), a.get("mime") or "application/octet-stream", {
+                "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{fname}"'})
         if u.path == "/api/export":
             name, md = APP.export_md((q.get("id") or [""])[0])
             if not md:
@@ -985,14 +1307,24 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if not self._authed(q):
             return self._send(401, {"error": "Missing or wrong token."})
+        if u.path == "/api/upload":
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > MAX_UPLOAD:
+                self.close_connection = True
+                return self._send(413, {"error": f"Files must be 1 byte to {MAX_UPLOAD // (1024 * 1024)} MB."})
+            from urllib.parse import unquote
+            name = unquote(self.headers.get("X-Filename") or "file")
+            data = self.rfile.read(n)
+            return self._send(200, APP.save_upload(name, data))
         body = self._body()
         if body is None:
             return self._send(400, {"error": "bad request body"})
         if u.path == "/api/send":
             text = str(body.get("text") or "").strip()
-            if not text:
+            ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
+            if not text and not ids:
                 return self._send(400, {"error": "Empty message."})
-            ok, err = APP.start_turn(text, "reply")
+            ok, err = APP.start_turn(text, "reply", ids)
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/discuss":
             ok, err = APP.start_turn("", "discuss")
@@ -1138,7 +1470,25 @@ main{flex:1;overflow-y:auto;padding:16px 12px 8px}
 .copy{position:absolute;top:6px;right:8px;border:0;background:transparent;color:var(--muted);font-size:12px;opacity:0;padding:2px 4px}
 .bubble:hover .copy,.bubble:focus-within .copy{opacity:1}
 @media (hover:none){.copy{opacity:.6}}
-.typing{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 2px;min-height:22px}
+.typing{display:flex;flex-direction:column;gap:0;margin:6px 0 2px;min-height:22px}
+.typing .chips{display:flex;gap:10px;flex-wrap:wrap}
+.bubble.draft .body::after{content:"";display:inline-block;width:7px;height:1em;margin-left:2px;vertical-align:-2px;background:currentColor;opacity:.55;animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+.atts{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.att{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:10px;padding:3px 8px;font-size:12.5px;color:inherit;text-decoration:none;max-width:100%}
+.row.user .att{border-color:rgba(255,255,255,.25)}
+.att .k{font-size:10px;font-weight:700;letter-spacing:.04em;opacity:.7;text-transform:uppercase}
+.att span.n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
+.thumb{display:block;max-width:220px;max-height:220px;border-radius:10px;border:1px solid var(--line)}
+.pending{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.pending:empty{display:none}
+.pchip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:10px;padding:3px 4px 3px 6px;font-size:12.5px;background:var(--bg)}
+.pchip img{width:28px;height:28px;object-fit:cover;border-radius:6px}
+.pchip button{border:0;background:transparent;color:var(--muted);font-size:15px;line-height:1;padding:2px 6px}
+.pchip.up{opacity:.6}
+.clip{border:1px solid var(--line);background:transparent;border-radius:12px;width:44px;height:44px;font-size:22px;line-height:1;color:var(--muted);flex:none}
+.clip:hover{background:var(--soft)}
+main.drop{outline:2px dashed var(--accent);outline-offset:-8px}
 .tchip{font-size:12.5px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
 .tchip b{font-weight:650}
 .tchip.gpt b{color:var(--gpt)} .tchip.gemini b{color:var(--gemini)} .tchip.claude b{color:var(--claude)}
@@ -1223,7 +1573,10 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 <footer>
   <div class="wrap">
     <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
+    <div class="pending" id="pending"></div>
     <div class="composer">
+      <button class="clip" id="clipBtn" title="Attach images, PDFs or text files (you can also paste or drop them)">+</button>
+      <input type="file" id="fileIn" multiple hidden>
       <textarea id="input" rows="1" placeholder="Message the group…"></textarea>
       <button class="send" id="sendBtn">Send</button>
     </div>
@@ -1358,6 +1711,7 @@ function fmtMeta(m){
   if (m && m.model) b.push(m.model);
   if (m && m.effort) b.push(m.effort);
   if (m && m.secs != null) b.push(m.secs + "s");
+  if (m && m.stopped) b.push("stopped");
   return b.join(" · ");
 }
 function addMsg(m){
@@ -1375,8 +1729,20 @@ function addMsg(m){
     b.appendChild(who);
   }
   const body = document.createElement("div"); body.className = "body";
-  if (m.kind === "error") body.textContent = m.text; else body.innerHTML = md(m.text);
+  if (m.kind === "error") body.textContent = m.text;
+  else if (!(isUser && m.text === "(attachments)" && (m.attachments||[]).length)) body.innerHTML = md(m.text);
   b.appendChild(body);
+  if ((m.attachments||[]).length){
+    const box = document.createElement("div"); box.className = "atts";
+    for (const a of m.attachments){
+      const url = fileUrl(a.id);
+      const link = document.createElement("a"); link.href = url; link.target = "_blank"; link.rel = "noopener";
+      if (a.kind === "image"){ link.innerHTML = '<img class="thumb" loading="lazy" alt="'+esc(a.name)+'" src="'+url+'">'; }
+      else { link.className = "att"; link.innerHTML = '<span class="k">'+esc(a.kind === "other" ? "file" : a.kind)+'</span><span class="n">'+esc(a.name)+'</span><span class="k">'+fmtSize(a.size)+'</span>'; }
+      box.appendChild(link);
+    }
+    b.appendChild(box);
+  }
   if (m.kind !== "error"){
     const c = document.createElement("button"); c.className = "copy"; c.textContent = "copy"; c.title = "Copy message";
     c.onclick = async ()=>{ try{ await navigator.clipboard.writeText(m.text); toast("Copied"); }catch(e){ toast("Copy failed"); } };
@@ -1385,10 +1751,25 @@ function addMsg(m){
   row.appendChild(b); list.appendChild(row);
 }
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other.</p></div>';
+  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with all three.</p></div>';
 }
-function setTyping(arr){
-  $("typing").innerHTML = (arr||[]).map(a => '<span class="tchip '+a+'"><b>'+esc(NAMES[a])+'</b> is typing <span class="dots"><span></span><span></span><span></span></span></span>').join("");
+function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
+function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
+function setDrafts(drafts, typing){
+  drafts = drafts || {};
+  const order = (PANEL && PANEL.order) || ["gpt","gemini","claude"];
+  const ids = order.filter(a => drafts[a] || (typing||[]).includes(a));
+  let chips = "", rows = "";
+  for (const a of ids){
+    const d = drafts[a] || {text:"", status:"", secs:0};
+    const st = (d.status || (d.text ? "writing" : "thinking")) + (d.secs ? " · " + d.secs + "s" : "");
+    if (d.text){
+      rows += '<div class="row ai"><div class="av '+a+'">'+INIT[a]+'</div><div class="bubble draft"><div class="who '+a+'">'+esc(NAMES[a])+' <span class="m">'+esc(st)+'</span></div><div class="body">'+md(d.text)+'</div></div></div>';
+    } else {
+      chips += '<span class="tchip '+a+'"><b>'+esc(NAMES[a])+'</b> '+esc(st)+' <span class="dots"><span></span><span></span><span></span></span></span>';
+    }
+  }
+  $("typing").innerHTML = rows + (chips ? '<div class="chips">'+chips+'</div>' : "");
 }
 function nearBottom(){ const el=$("main"); return el.scrollHeight - el.scrollTop - el.clientHeight < 160; }
 function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
@@ -1409,9 +1790,10 @@ async function poll(){
     since = s.seq;
     $("title").firstChild.nodeValue = s.title || "AI Group Chat";
     if (JSON.stringify(s.panel) !== JSON.stringify(PANEL)){ PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
-    setTyping(s.typing); setBusy(s.busy);
-    if (stick || s.messages.length) toBottom();
-    pollTimer = setTimeout(()=>{ polling=false; poll(); }, s.busy ? 700 : 2500);
+    setDrafts(s.drafts, s.typing); setBusy(s.busy);
+    if (stick) toBottom();
+    const streaming = Object.keys(s.drafts || {}).length > 0;
+    pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : s.busy ? 700 : 2500);
   }catch(e){
     if (e.message !== "auth") pollTimer = setTimeout(()=>{ polling=false; poll(); }, 3000);
     return;
@@ -1524,11 +1906,44 @@ function renderPicker(){
 }
 
 /* ---------- composer ---------- */
+let PENDING = [];   // {local, name, kind, size, id?, preview?, uploading}
+const MAX_MB = 25;
+function renderPending(){
+  const box = $("pending"); box.innerHTML = "";
+  PENDING.forEach((f, i)=>{
+    const c = document.createElement("span"); c.className = "pchip" + (f.uploading ? " up" : "");
+    c.innerHTML = (f.preview ? '<img alt="" src="'+f.preview+'">' : "") + '<span>'+esc(f.name)+(f.uploading ? " · uploading…" : "")+'</span>';
+    const x = document.createElement("button"); x.textContent = "×"; x.title = "Remove";
+    x.onclick = ()=>{ if (f.preview) URL.revokeObjectURL(f.preview); PENDING.splice(i,1); renderPending(); };
+    c.appendChild(x); box.appendChild(c);
+  });
+}
+async function addFiles(list){
+  for (const file of Array.from(list || [])){
+    if (PENDING.length >= 6){ toast("Up to 6 attachments per message."); break; }
+    if (file.size > MAX_MB*1024*1024){ toast(file.name + " is over " + MAX_MB + " MB."); continue; }
+    const f = {name: file.name || "pasted-image.png", size: file.size, uploading: true,
+               preview: (file.type||"").startsWith("image/") ? URL.createObjectURL(file) : ""};
+    PENDING.push(f); renderPending();
+    try{
+      const r = await fetch("/api/upload", {method:"POST", headers:{"X-Token":TOKEN, "X-Filename":encodeURIComponent(f.name)}, body:file});
+      const d = await r.json().catch(()=>({}));
+      if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+      Object.assign(f, d, {uploading:false});
+    }catch(e){ toast("Upload failed: " + e.message); PENDING.splice(PENDING.indexOf(f),1); }
+    renderPending();
+  }
+}
 async function send(){
   const ta = $("input"); const text = ta.value.trim();
-  if (!text || busy) return;
-  try{ await api("POST", "/api/send", {text}); ta.value = ""; autosize(); kick(); }
-  catch(e){ if (e.message!=="auth") toast(e.message); }
+  if (busy || (!text && !PENDING.length)) return;
+  if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
+  try{
+    await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id)});
+    ta.value = ""; autosize();
+    PENDING.forEach(f=>{ if (f.preview) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
+    kick();
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 async function discuss(){
   try{ await api("POST", "/api/discuss", {}); kick(); }catch(e){ if (e.message!=="auth") toast(e.message); }
@@ -1621,6 +2036,13 @@ async function init(){
   $("pkRefresh").onclick = ()=>{ $("pkSrc").textContent = "refreshing…"; loadModels(true); };
   document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closePicker(); closeSheet(); } });
   const ta = $("input");
+  $("clipBtn").onclick = ()=>$("fileIn").click();
+  $("fileIn").onchange = e=>{ addFiles(e.target.files); e.target.value = ""; };
+  ta.addEventListener("paste", e=>{ const fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length){ e.preventDefault(); addFiles(fs); } });
+  const mainEl = $("main");
+  mainEl.addEventListener("dragover", e=>{ e.preventDefault(); mainEl.classList.add("drop"); });
+  mainEl.addEventListener("dragleave", ()=>mainEl.classList.remove("drop"));
+  mainEl.addEventListener("drop", e=>{ e.preventDefault(); mainEl.classList.remove("drop"); addFiles(e.dataTransfer.files); });
   ta.addEventListener("input", autosize);
   ta.addEventListener("keydown", e=>{ if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); } });
   poll();
