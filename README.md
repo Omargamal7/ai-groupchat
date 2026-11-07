@@ -14,15 +14,29 @@ The app is a normal chat page in your browser (phone or laptop). The CLIs are on
 
 Use the **Normal | CLI** switch above the message box to flip the whole thread, or set each AI separately in its picker.
 
-| | **Normal**: chat assistant, like the web/desktop apps | **CLI**: coding agent, as the CLI ships it |
+| | **Normal**: chat assistant, like the web/desktop apps | **CLI**: coding agent with **read-only** access to a folder |
 |---|---|---|
-| GPT (Codex) | Codex's built-in coding-agent instructions are replaced with a chat-assistant prompt (`model_instructions_file`). Optional live web search. | Codex's own prompt. Read-only sandbox in the thread's folder. |
-| Gemini (agy) | Runs as the custom agent `groupchat-normal` (`~/.ai-groupchat/workdir/.agents/agents/`), whose system prompt is a chat assistant. If your `agy` build doesn't pick the agent up, it falls back to the default agent. | Antigravity's default agent in the thread's folder. Tool actions that need approval are refused. |
-| Claude (Claude Code) | `--system-prompt` fully replaces Claude Code's prompt. Tools are limited to `WebSearch`/`WebFetch`, or none. | Claude Code's own prompt with the group-chat rules appended. `--permission-mode dontAsk`, in the thread's folder. |
+| GPT (Codex) | Codex's built-in coding-agent instructions are replaced with a chat-assistant prompt (`model_instructions_file`). Optional live web search. | Codex's own prompt, in its read-only sandbox in the thread's folder. On Termux the sandbox also blocks read commands, so Codex can't inspect the folder there. |
+| Gemini (agy) | Custom agent `groupchat-normal` with only `search_web`, `read_url_content` and `view_file`. | Custom agent `groupchat-cli` with only `view_file`, `list_dir`, `grep_search`, `find_by_name`, `search_web` and `read_url_content`. |
+| Claude (Claude Code) | `--system-prompt` fully replaces Claude Code's prompt. Tools: `WebSearch`/`WebFetch` (or none), plus `Read` when files are attached. | Claude Code's own prompt with the group-chat rules appended. Tools: `Read`, `Grep`, `Glob` (+ web). |
 
 **Folder (CLI mode):** each thread can point CLI-mode agents at a folder, for example a repo you want them to discuss. They can read it but not change it. Blank means an empty sandbox folder.
 
 **Normal is close to the web apps, not identical.** chatgpt.com, the Gemini app and claude.ai add their own hidden system prompts, memory, and tools (image generation, canvases, uploads) that no CLI exposes. Driving those web apps with automation isn't an option. OpenAI's Terms of Use forbid automatically or programmatically extracting Output. Anthropic does not permit third-party apps to route requests through Free/Pro/Max credentials. Both sources are listed below.
+
+## Streaming, Stop, and attachments (v1.3)
+
+- **Streaming:** Claude and Gemini stream their replies word by word. Codex's `--json` output carries only finished messages, so GPT shows its live steps ("thinking", "searching the web") and then its full reply.
+- **Stop** ends the current replies. Whatever had already streamed is kept and marked "stopped".
+- **Attachments:** tap **+**, paste, or drag and drop images, PDFs, or text/code files: up to 6 per message, 25 MB each. They're saved under `~/.ai-groupchat/uploads/<thread>/`, and how each AI gets them:
+
+| | Images | PDFs | Text/code files |
+|---|---|---|---|
+| GPT | passed with `codex exec -i` | extracted text pasted in (needs `pdftotext`) | pasted in |
+| Gemini | opens it with `view_file` (folder added with `--add-dir`) | extracted text pasted in | pasted in |
+| Claude | opens it with `Read`, which shows images (`--add-dir`) | `Read`, plus extracted text | pasted in |
+
+Install `pdftotext` with `pkg install poppler` (Termux) or `sudo pacman -S poppler` (Arch).
 
 ## Per-thread lineup
 
@@ -74,10 +88,11 @@ Settings → **CLIs & sign-in** shows the path, version and sign-in state of eac
 ## How it keeps you on the subscription
 
 - Before launching each CLI, the app removes API-key environment variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, …). That way each CLI uses the account you signed in with. Claude's `--bare` mode is never used, because it ignores subscription logins and requires an API key.
-- Nothing can change your files. Normal mode runs in an empty folder (`~/.ai-groupchat/workdir`). CLI mode runs in the thread's folder, read-only:
-  - Codex always uses its read-only sandbox
-  - Claude in Normal mode gets only the web tools (or none); in CLI mode, `dontAsk` refuses anything that would need permission
-  - `agy` never gets `--dangerously-skip-permissions`
+- **No AI can change your files or run commands, in either mode.** This is enforced per CLI, not just asked for in the prompt:
+  - **Codex:** always `--sandbox read-only`. Tested on Termux: a write attempt got "Permission denied".
+  - **Claude:** an explicit `--tools` whitelist with no `Bash`, `Edit` or `Write`, plus `--permission-mode dontAsk`.
+  - **Gemini:** your own `agy` settings can auto-approve everything (`toolPermission: always-proceed`), so prompts and permission flags aren't enough. The app runs Gemini as one of two custom agents whose frontmatter `tools:` whitelist holds only read and search tools. It writes these agents to `~/.gemini/config/agents/groupchat-normal/` and `groupchat-cli/`. Tested on agy 1.3.0 with always-proceed settings: told to use `write_to_file`, the agent reported it had no such tool and created nothing.
+  - **Gemini stream guard:** the app also watches Gemini's stream and kills the run if it starts a different agent or calls any tool outside the whitelist.
 - `agy` gets its stdin closed. Older builds could hang in print mode with an open stdin pipe (antigravity-cli issue #76).
 - Each AI is the **unmodified official CLI, signed in by you, on your own machine**. Claude Code's legal page says Anthropic does not permit third-party apps to route requests through Free/Pro/Max credentials, and that this does not prevent an end user from signing in to the unmodified Claude Code binary with their own subscription. The same page notes that Pro/Max usage limits assume ordinary, individual use. Keep this app personal: don't host it for other people on your logins. Source: code.claude.com/docs/en/legal-and-compliance
 
