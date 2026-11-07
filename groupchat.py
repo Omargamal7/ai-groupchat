@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -132,6 +132,7 @@ DEFAULT_PANEL = {
     "order": ["gpt", "gemini", "claude"],
     "agents": {a: {"enabled": True, "model": "", "effort": "", "mode": "normal", "web": True} for a in AGENT_IDS},
     "workdir": "",   # folder the CLI-mode agents can read (blank = empty sandbox folder)
+    "full": False,   # Full access: all three may run commands and edit files on this device
 }
 
 DEFAULT_CONFIG = {
@@ -191,6 +192,7 @@ def clean_panel(p) -> dict:
             out["agents"][a]["mode"] = src.get("mode") if src.get("mode") in MODES else "normal"
             out["agents"][a]["web"] = bool(src.get("web", True))
     out["workdir"] = str(p.get("workdir") or "").strip()[:500]
+    out["full"] = bool(p.get("full", False))
     return out
 
 
@@ -488,14 +490,15 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     cmd = [binp, "exec"]
     for img in att["images"]:
         cmd += ["-i", img]          # each value is followed by a flag, so `-i`'s multi-value parsing stops there
-    cmd += ["--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
+    cmd += ["--json", "--skip-git-repo-check", "--ephemeral"] + (
+        ["--dangerously-bypass-approvals-and-sandbox"] if sel.get("full") else ["--sandbox", "read-only"]) + [
             "--color", "never", "-C", str(cwd), "-o", last_path]
     if sel["model"]:
         cmd += ["-m", sel["model"]]
     if sel["effort"]:
         cmd += ["-c", f'model_reasoning_effort="{sel["effort"]}"']
     cmd += ["-c", 'web_search="live"' if sel["web"] else 'web_search="disabled"']
-    if sel["mode"] == "normal":
+    if sel["mode"] == "normal" and not sel.get("full"):
         # replace Codex's built-in coding-agent instructions with a plain chat-assistant prompt
         cmd += ["-c", "model_instructions_file=" + json.dumps(gpt_instructions_file(sel["web"]))]
     cmd.append("-")  # prompt comes from stdin
@@ -541,7 +544,8 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
 def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     agent, allowed = GEMINI_AGENTS[sel["mode"]]
     ok_tools = set(allowed) | GEMINI_BENIGN_TOOLS
-    cmd = [binp, "--output-format", "stream-json", "--agent", agent]
+    full = sel.get("full")
+    cmd = [binp, "--output-format", "stream-json"] + (["--dangerously-skip-permissions"] if full else ["--agent", agent])
     for d in att["dirs"]:
         cmd += ["--add-dir", d]
     if sel["model"]:
@@ -558,12 +562,12 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         kind = ev.get("event")
         if kind == "init":
             got = (ev.get("init") or {}).get("agent")
-            if got != agent:   # never run Antigravity's unrestricted default agent
+            if not full and got != agent:   # never run Antigravity's unrestricted default agent
                 return f"Antigravity started agent {got!r} instead of the read-only {agent!r}; stopped for safety."
         elif kind == "step_update":
             st = ev.get("step_update") or {}
             tool = st.get("tool_name")
-            if tool and tool not in ok_tools:
+            if tool and not full and tool not in ok_tools:
                 return f"Gemini tried to use `{tool}`, which isn't on the read-only whitelist; stopped for safety."
             if tool:
                 draft.status(f"using {tool}")
@@ -600,11 +604,14 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     for d in att["dirs"]:
         cmd += ["--add-dir", d]          # variadic flag: always followed by another flag below
     cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages",
-            "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk",
-            "--tools", ",".join(tools + web)]          # explicit whitelist: no Bash/Edit/Write in any mode
+            "--strict-mcp-config", "--no-session-persistence"]
+    if sel.get("full"):
+        cmd += ["--permission-mode", "bypassPermissions"]
+    else:
+        cmd += ["--permission-mode", "dontAsk", "--tools", ",".join(tools + web)]   # read-only whitelist
     if web:
         cmd += ["--allowedTools", ",".join(web)]       # web tools need approval; nothing else is pre-approved
-    if sel["mode"] == "normal":
+    if sel["mode"] == "normal" and not sel.get("full"):
         system = f"{NORMAL_BASE['claude']}\n{NORMAL_COMMON}\n{WEB_ON if sel['web'] else WEB_OFF}\n\n{rules}"
         cmd += ["--system-prompt", system]
     else:
@@ -848,7 +855,10 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None):
     me = AGENT_META[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [f"{AGENT_META[a]['name']} ({AGENT_META[a]['company']})" for a in panel["order"] if panel["agents"][a]["enabled"]]
-    if panel["agents"][aid]["mode"] == "cli":
+    if panel.get("full"):
+        tool_rule = (f"- FULL ACCESS is on: you run directly on {user}'s device and may run shell commands and create or edit "
+                     f"files when {user} asks you to. Working folder: {cwd}. Only act when asked, and say exactly what you did.")
+    elif panel["agents"][aid]["mode"] == "cli":
         where = f"the folder {cwd}" if panel.get("workdir") else "an empty working folder"
         tool_rule = (f"- You are running as a command-line agent with read-only access to {where}. When it helps answer, "
                      "you may inspect files there with your tools, but never modify anything.")
@@ -970,10 +980,10 @@ class App:
         cfg = self.cfg
         binp = resolve_bin(aid, cfg)
         t0 = time.time()
-        sel = panel["agents"][aid]
+        sel = dict(panel["agents"][aid], full=bool(panel.get("full")))
         cwd = WORK_DIR
         folder_err = ""
-        if sel["mode"] == "cli" and panel.get("workdir"):
+        if (sel["mode"] == "cli" or sel["full"]) and panel.get("workdir"):
             cwd = Path(os.path.expanduser(panel["workdir"]))
             if not cwd.is_dir():
                 folder_err = f"Folder for CLI mode not found: {cwd}"
@@ -1047,6 +1057,8 @@ class App:
                             p["agents"][a][k] = src[k]
             if "workdir" in body:
                 p["workdir"] = body["workdir"]
+            if "full" in body:
+                p["full"] = bool(body["full"])
             self.chat.panel = clean_panel(p)
             self.chat.save()
             return self.chat.panel
@@ -1514,6 +1526,8 @@ footer{border-top:1px solid var(--line);background:var(--panel);padding:8px 12px
 .seg button{border:0;background:transparent;padding:0 10px;font-size:12.5px;color:var(--muted)}
 @media (max-width:420px){.seg button{padding:0 7px;font-size:12px}}
 .seg button.on{background:var(--accent);color:var(--bg);font-weight:650}
+.fullbtn{flex:none;border:1px solid var(--line);background:transparent;border-radius:12px;padding:0 10px;font-size:12.5px;color:var(--muted)}
+.fullbtn.on{border-color:var(--err);color:var(--err);font-weight:650}
 .badge{font-size:10.5px;font-weight:700;letter-spacing:.03em;border:1px solid currentColor;border-radius:5px;padding:0 4px;margin-left:2px}
 .chip .st{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
 .chip .st.ok{background:var(--ok)} .chip .st.bad{background:var(--err)}
@@ -1827,6 +1841,11 @@ function renderLineup(){
     seg.appendChild(b);
   }
   box.appendChild(seg);
+  const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
+  fa.textContent = PANEL.full ? "Full access" : "Read-only";
+  fa.title = "Full access lets all three AIs run commands and edit files on this device, in this thread";
+  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Give all three AIs full access in this thread? They can run commands and edit files on this device without asking.")) return; setPanel({full: !PANEL.full}); };
+  box.appendChild(fa);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
     const btn = document.createElement("button");
