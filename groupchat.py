@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -263,6 +263,11 @@ def resolve_bin(aid: str, cfg: dict):
         p = os.path.expanduser(custom)
         return p if (os.path.isfile(p) or shutil.which(p)) else None
     name = AGENT_META[aid]["cli"]
+    if aid == "gpt":
+        # Termux: prefer the codex-termux wrapper (starts its proxy, sets SSL_CERT_FILE, runs the right binary)
+        wrap = shutil.which("codex-termux") or str(Path.home() / ".local" / "bin" / "codex-termux")
+        if os.path.isfile(wrap):
+            return wrap
     found = shutil.which(name)
     if not found:
         cand = Path.home() / ".local" / "bin" / (name + (".exe" if IS_WIN else ""))
@@ -552,6 +557,13 @@ def fetch_models(cfg):
         try:
             r = quick_run("gemini", [b, "models", "--output-format", "json"], timeout=60)
             entry["models"] = parse_model_list(r.stdout)
+            if not entry["models"]:
+                # older agy builds: plain "slug<TAB>Display name" lines
+                r = quick_run("gemini", [b, "models"], timeout=60)
+                for line in r.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2 and re.fullmatch(r"[\w.\-]+", parts[0].strip()):
+                        entry["models"].append({"id": parts[0].strip(), "label": parts[1].strip(), "description": ""})
             entry["source"] = "agy models"
             if not entry["models"]:
                 entry["error"] = tail(r.stderr) or "agy models returned nothing (sign in first?)"
