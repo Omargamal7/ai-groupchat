@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'com.omargamal7.aigroupchat'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'com.omargamal7.aigroupchat'
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = '1.0'
+    }
+
+    // The CI workflow puts the signing key in these env vars (see .github/workflows/android.yml).
+    signingConfigs {
+        release {
+            def ks = System.getenv('AIGC_KEYSTORE')
+            if (ks) {
+                storeFile = file(ks)
+                storePassword = System.getenv('AIGC_KEYSTORE_PASSWORD')
+                keyAlias = System.getenv('AIGC_KEY_ALIAS')
+                keyPassword = System.getenv('AIGC_KEY_PASSWORD')
+                storeType = 'pkcs12'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            signingConfig = System.getenv('AIGC_KEYSTORE') ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+}

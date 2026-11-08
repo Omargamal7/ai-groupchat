@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI Group Chat</string>
+    <string name="starting">Starting AI Group Chat…</string>
+    <string name="reconnecting">Reconnecting to AI Group Chat…</string>
+    <string name="need_permission">This app starts the chat through Termux. Allow \"Run commands in Termux environment\" when asked, or under App info → Permissions.</string>
+    <string name="termux_unreachable">Couldn\'t reach Termux (%1$s). Open Termux once, then tap Retry.</string>
+    <string name="termux_timeout">Termux didn\'t answer. Open Termux once, then tap Retry.</string>
+    <string name="start_failed">The chat didn\'t start:\n%1$s</string>
+    <string name="cant_connect">Can\'t reach the chat server. Tap Retry, or open Termux and check ~/ai-groupchat.log.</string>
+    <string name="no_result">Termux sent no result.</string>
+    <string name="retry">Retry</string>
+    <string name="open_termux">Open Termux</string>
+    <string name="no_file_picker">No file picker found.</string>
+    <string name="downloading">Downloading %1$s</string>
+</resources>

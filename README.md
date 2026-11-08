@@ -122,3 +122,44 @@ Edit it in Settings > Shared memory.
 - Switch the whole feature off with the checkbox in Settings. File limit: 20,000 characters.
 - The file is plain text on your device and is never uploaded anywhere except inside each AI's prompt.
 - Keep it short: it is resent with every reply, so it counts against your plan limits like any other text.
+
+## On Android: one-tap launcher and the app
+
+Android can stop Termux, and the chat server stops with it. Both of these bring it back by themselves.
+
+**Launcher, `launch.sh`.** If nothing answers on port 8765, it starts the server and waits until it's up. Then it
+opens the chat with its token. It also takes Termux's wake lock: Termux's service only shuts itself down when no
+wake lock, session or task is held ([TermuxService.java](https://github.com/termux/termux-app/blob/master/app/src/main/java/com/termux/app/TermuxService.java)),
+so Android stops clearing Termux as an idle app. Run `launch.sh --print` to get the URL instead of opening it.
+Don't start `groupchat.py` by hand while it's already running: the second copy fails to bind the port and
+overwrites `~/ai-groupchat.log`.
+
+**Home-screen shortcut (Termux:Widget).**
+
+```sh
+mkdir -p ~/.shortcuts/tasks ~/.shortcuts/icons && chmod 700 ~/.shortcuts/tasks ~/.shortcuts/icons
+printf '#!/data/data/com.termux/files/usr/bin/bash\nexec bash /data/data/com.termux/files/home/ai-groupchat/launch.sh\n' > ~/.shortcuts/tasks/"AI Group Chat"
+chmod 700 ~/.shortcuts/tasks/"AI Group Chat"
+python3 ~/ai-groupchat/make_icon.py shortcut ~/.shortcuts/icons/"AI Group Chat.png"
+```
+
+Then add a Termux:Widget shortcut for **AI Group Chat** to the home screen. Scripts in `~/.shortcuts/tasks` run
+in the background, so no terminal opens.
+
+**The app (`android/`).** A full-screen window onto the chat with its own icon, no browser bar. It doesn't run
+the AIs itself, because their CLIs and logins live in Termux. When it can't reach the server (on start, when you
+come back to it, or when a page load fails), it asks Termux to run `launch.sh --print` through Termux's
+[RUN_COMMAND intent](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent) and loads the URL it prints.
+File uploads use Android's picker; exports go to Downloads; links in replies open in your browser.
+
+- Needs `allow-external-apps = true` in `~/.termux/termux.properties`, and the app's
+  "Run commands in Termux environment" permission (it asks on first start).
+- Built and signed by GitHub Actions (`.github/workflows/android.yml`) on every push that touches `android/`.
+  Download it from the run's **ai-groupchat-apk** artifact, or on the phone:
+  `gh run download -R Omargamal7/ai-groupchat -n ai-groupchat-apk -D ~/aigc-apk`.
+- Signing: the first build made a key and the repo secrets `AIGC_KEYSTORE_B64`, `AIGC_KEYSTORE_PASSWORD` and
+  `AIGC_KEY_ALIAS` hold it (a copy is in `~/.ai-groupchat/signing/` on the phone). Keep it: Android only installs
+  an update signed with the same key.
+- Icons: `python3 make_icon.py android android/app/src/main/res`.
+- Don't force-stop Termux:X11 (`am force-stop com.termux.x11`) while the chat runs. It shares Termux's user ID,
+  and force-stopping it took Termux down with it on 8 Nov 2026.
