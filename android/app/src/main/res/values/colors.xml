@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Match the web UI's --bg (light) so there's no flash while it loads. -->
+    <color name="bg">#F6F5F2</color>
+    <color name="fg">#26251F</color>
+    <color name="accent">#4285F4</color>
+    <color name="ic_bg">#181B22</color>
+</resources>
