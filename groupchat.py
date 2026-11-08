@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -45,6 +45,8 @@ WORK_DIR = APP_DIR / "workdir"   # empty folder the CLIs run in (no project file
 TMP_DIR = APP_DIR / "tmp"
 UPLOADS_DIR = APP_DIR / "uploads"
 CONFIG_PATH = APP_DIR / "config.json"
+MEMORY_PATH = APP_DIR / "memory.md"
+MEMORY_MAX = 20000
 
 MAX_UPLOAD = 25 * 1024 * 1024     # bytes per file
 MAX_ATTACH_PER_MSG = 6
@@ -141,6 +143,8 @@ DEFAULT_CONFIG = {
     "mode": "sequential",                 # sequential: each AI sees the replies before it; parallel: independent
     "style": "concise",
     "timeout_sec": 300,
+    "memory_on": True,                    # send the shared memory file with every reply
+    "memory_keywords": ["school", "exam", "homework", "teacher", "lesson", "study", "grade", "kids", "kid", "child", "children", "son", "sons", "murad", "gamal", "autism", "toddle", "mls", "tutor", "learning", "مدرسة", "امتحان", "واجب"],
     "history_chars": 16000,               # newest part of the chat sent to each AI
     "token": "",
     "current_chat": "",
@@ -825,6 +829,52 @@ def describe_attachment(chat_id, a):
     return f"[attached file: {name} ({a.get('size', 0)} bytes) — saved at {path}]", None
 
 
+MEM_STATE = {"kids": "auto"}     # per-message override: auto | on | off
+MEM_ALWAYS_HEAD, MEM_KIDS_HEAD = "## ALWAYS", "## KIDS"
+
+
+def read_memory() -> str:
+    try:
+        return MEMORY_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def split_memory(text):
+    """Return (always, kids) text. Lines before any heading count as ALWAYS."""
+    always, kids = [], []
+    cur = always
+    for line in (text or "").splitlines():
+        h = line.strip().upper()
+        if h == MEM_ALWAYS_HEAD:
+            cur = always
+            continue
+        if h == MEM_KIDS_HEAD:
+            cur = kids
+            continue
+        cur.append(line)
+    return "\n".join(always).strip(), "\n".join(kids).strip()
+
+
+def memory_block(cfg, history, user):
+    if cfg.get("memory_on") is False:
+        return ""
+    always, kids = split_memory(read_memory())
+    last = ""
+    for m in reversed(history or []):
+        if m.get("role") == "user" and m.get("kind") == "msg":
+            last = (m.get("text") or "").lower()
+            break
+    mode = MEM_STATE.get("kids", "auto")
+    use_kids = mode == "on" or (mode == "auto" and any(
+        str(k).strip().lower() in last for k in (cfg.get("memory_keywords") or []) if str(k).strip()))
+    parts = [t for t in (always, kids if use_kids else "") if t]
+    if not parts:
+        return ""
+    return (f"Background notes about {user} (saved by {user}). Use them only when they help the question; "
+            "do not recite them or mention them unless asked.\n" + "\n\n".join(parts))
+
+
 def render_history(messages, user_name, budget, chat_id=None):
     """Newest-first within the character budget. Returns (transcript, image paths used, any attachments?)."""
     blocks, images, has_att = [], [], False
@@ -882,6 +932,9 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None):
         f"{att_rule}"
         "- If you genuinely have nothing to add, reply with exactly: PASS"
     )
+    mem = memory_block(cfg, history, user)
+    if mem:
+        system += "\n\n" + mem
     if kind == "discuss":
         instr = (f"{user} asked the assistants to keep discussing among themselves. As {me}, respond to the other "
                  "assistants' latest points: push back where you disagree, add what's missing, or reply PASS.")
@@ -933,7 +986,7 @@ class App:
         atomic_write_json(CONFIG_PATH, self.cfg)
 
     # -- conversation turns
-    def start_turn(self, text, kind, attachment_ids=None):
+    def start_turn(self, text, kind, attachment_ids=None, kids="auto"):
         with self.state_lock:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
@@ -959,6 +1012,7 @@ class App:
             if kind == "reply" and not text.strip() and not atts:
                 return False, "Empty message."
             self.busy = True
+            MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
             self.runner.cancel.clear()
             if kind == "reply":
                 msg = self.chat.add("user", text.strip() or "(attachments)", save=False)
@@ -1175,6 +1229,10 @@ class App:
                 self.cfg["style"] = body["style"]
             if "timeout_sec" in body:
                 self.cfg["timeout_sec"] = max(30, min(1800, int(body["timeout_sec"])))
+            if "memory_on" in body:
+                self.cfg["memory_on"] = bool(body["memory_on"])
+            if isinstance(body.get("memory_keywords"), list):
+                self.cfg["memory_keywords"] = [str(k).strip()[:40] for k in body["memory_keywords"] if str(k).strip()][:60]
             if isinstance(body.get("bins"), dict):
                 for a in AGENT_IDS:
                     if a in body["bins"]:
@@ -1287,6 +1345,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, APP.state(since))
         if u.path == "/api/config":
             return self._send(200, APP.public_cfg())
+        if u.path == "/api/memory":
+            return self._send(200, {"text": read_memory(), "max": MEMORY_MAX})
         if u.path == "/api/models":
             if not APP.models and not APP.models_busy:
                 APP.refresh_models()
@@ -1336,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
             ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
             if not text and not ids:
                 return self._send(400, {"error": "Empty message."})
-            ok, err = APP.start_turn(text, "reply", ids)
+            ok, err = APP.start_turn(text, "reply", ids, str(body.get("kids") or "auto"))
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/discuss":
             ok, err = APP.start_turn("", "discuss")
@@ -1352,6 +1412,12 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError) as e:
                 return self._send(400, {"error": str(e)})
             return self._send(200, APP.public_cfg())
+        if u.path == "/api/memory":
+            t = str(body.get("text") or "")
+            if len(t) > MEMORY_MAX:
+                return self._send(400, {"error": f"Memory is over {MEMORY_MAX} characters. Shorten it."})
+            MEMORY_PATH.write_text(t, encoding="utf-8")
+            return self._send(200, {"ok": True, "text": t})
         if u.path == "/api/health":
             APP.check_health()
             return self._send(200, {"ok": True})
@@ -1596,6 +1662,7 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
     </div>
     <div class="actions">
       <button class="ghost" id="discussBtn" title="Let the AIs answer each other for one more round">Keep discussing</button>
+      <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
       <button class="ghost stop" id="stopBtn" style="display:none">Stop</button>
       <span class="spacer"></span>
       <span class="hint" id="modeHint"></span>
@@ -1646,6 +1713,14 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
           <select id="style"><option value="concise">Concise</option><option value="normal">Normal</option><option value="detailed">Detailed</option></select></div>
       </div>
       <div class="field"><label for="timeout">Per-reply timeout (seconds)</label><input type="number" id="timeout" min="30" max="1800" step="30"></div>
+
+      <div class="sec">Shared memory</div>
+      <label class="switch"><input type="checkbox" id="memOn"> <span>Send memory to all AIs with every reply</span></label>
+      <div class="field"><label for="memText">Memory file</label>
+        <textarea id="memText" rows="12" style="width:100%" placeholder="## ALWAYS&#10;...&#10;## KIDS&#10;..."></textarea>
+        <div class="hint">Lines under ALWAYS go with every reply. Lines under KIDS go only when your message has a keyword below (or when you set Kids notes to On).</div></div>
+      <div class="field"><label for="memKw">Keywords for KIDS (comma separated)</label><input type="text" id="memKw"></div>
+      <div style="display:flex;gap:8px;align-items:center"><button class="mini" id="memSave">Save memory</button><span class="hint" id="memInfo"></span></div>
 
       <div class="sec">CLIs &amp; sign-in</div>
       <div id="clis"></div>
@@ -1958,7 +2033,7 @@ async function send(){
   if (busy || (!text && !PENDING.length)) return;
   if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
   try{
-    await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id)});
+    await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id), kids: KIDS});
     ta.value = ""; autosize();
     PENDING.forEach(f=>{ if (f.preview) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
     kick();
@@ -1970,7 +2045,23 @@ async function discuss(){
 function autosize(){ const ta=$("input"); ta.style.height="auto"; ta.style.height=Math.min(ta.scrollHeight, innerHeight*0.4)+"px"; }
 
 /* ---------- settings ---------- */
-function openSheet(){ $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); }
+let KIDS = "auto";
+function cycleKids(){
+  KIDS = KIDS === "auto" ? "on" : KIDS === "on" ? "off" : "auto";
+  $("kidsBtn").textContent = "Kids notes: " + KIDS.charAt(0).toUpperCase() + KIDS.slice(1);
+}
+async function loadMemory(){
+  try{ const d = await api("GET", "/api/memory"); $("memText").value = d.text; $("memInfo").textContent = d.text.length + " / " + d.max + " characters"; }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+async function saveMemory(){
+  try{
+    await api("POST", "/api/memory", {text: $("memText").value});
+    await saveCfg({memory_keywords: $("memKw").value.split(",").map(x=>x.trim()).filter(Boolean)});
+    toast("Memory saved."); loadMemory();
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+function openSheet(){ $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
 function statLine(aid){
   const x = (CFG.health||{})[aid];
@@ -1982,6 +2073,7 @@ function statLine(aid){
 }
 function renderSettings(){
   $("userName").value = CFG.user_name; $("mode").value = CFG.mode; $("style").value = CFG.style; $("timeout").value = CFG.timeout_sec;
+  $("memOn").checked = CFG.memory_on !== false; $("memKw").value = (CFG.memory_keywords||[]).join(", ");
   $("ver").textContent = "v" + CFG.version;
   $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
   const box = $("clis"); box.innerHTML = "";
@@ -2034,6 +2126,8 @@ async function init(){
   $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat;
   $("healthBtn").onclick = ()=>{ CFG.health_busy = true; renderSettings(); checkHealth(); };
   $("userName").onchange = e=>saveCfg({user_name:e.target.value});
+  $("memOn").onchange = e=>saveCfg({memory_on:e.target.checked});
+  $("memSave").onclick = saveMemory; $("kidsBtn").onclick = cycleKids;
   $("mode").onchange = e=>saveCfg({mode:e.target.value});
   $("style").onchange = e=>saveCfg({style:e.target.value});
   $("timeout").onchange = e=>saveCfg({timeout_sec:+e.target.value||300});
