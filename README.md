@@ -143,6 +143,19 @@ Edit it in Settings > Shared memory.
   history. It runs in the background, at low effort with no tools, once about 3,000 more characters have dropped
   out. Choose "Just drop the older part" to turn it off.
 
+## Full access: one AI at a time, with a changed-files note (v1.6.1)
+
+- **Only turns addressed to one AI get Full access.** When a message, a Keep discussing round or a retry goes to a
+  single AI (`@claude …`, or a thread with only one AI on), that AI gets Full access as before. Any turn that goes to
+  several AIs runs with the normal read-only setup instead (the same flags as with Full access off), and the AIs are
+  told why. So three AIs can no longer edit the same folder in one round.
+- **Changed-files note.** Before and after every Full access turn the app lists the working folder (`lstat`, up to
+  5,000 entries, `.git` not walked into) and adds a line such as *"Files changed in … during Claude's turn: created
+  notes.md; modified db.py."* The next AIs see that line in their history. It costs no AI call.
+  Limits: only the working folder is checked (changes elsewhere on the device aren't listed); the line says "during
+  the turn", since anything else on the device could have touched the folder; nothing is kept if the app restarts
+  mid-turn.
+
 ## On Android: one-tap launcher and the app
 
 Android can stop Termux, and the chat server stops with it. Both of these bring it back by themselves.
