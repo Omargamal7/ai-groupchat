@@ -28,6 +28,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -949,7 +950,78 @@ def memory_block(cfg, history, user):
             "do not recite them or mention them unless asked.\n" + "\n\n".join(parts))
 
 
-HISTORY_KINDS = ("msg", "summary", "compare")   # message kinds the AIs see (not errors, passes or notes)
+HISTORY_KINDS = ("msg", "summary", "compare", "files")   # kinds the AIs see (not errors, passes or notes)
+
+# Changed-files notes: after a Full access turn, the app compares the working folder before and after (no AI call)
+SNAP_MAX_ENTRIES = 5000
+SNAP_SKIP_DIRS = {".git"}           # listed when created or deleted, but not walked into
+FILES_NOTE_MAX = 30
+
+
+def snapshot_dir(root):
+    """lstat of everything under root (capped). path -> (is_dir, size, mtime_ns, ctime_ns, mode, inode) or None."""
+    root = Path(root)
+    entries, capped, stack = {}, False, [root]
+    while stack and not capped:
+        d = stack.pop()
+        try:
+            items = list(os.scandir(d))
+        except OSError:
+            if d != root:
+                entries[os.path.relpath(d, root)] = None
+            continue
+        for e in items:
+            if len(entries) >= SNAP_MAX_ENTRIES:
+                capped = True
+                break
+            rel = os.path.relpath(e.path, root)
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                entries[rel] = None
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            entries[rel] = (is_dir, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_ino)
+            if is_dir and e.name not in SNAP_SKIP_DIRS:
+                stack.append(Path(e.path))
+    return {"root": str(root), "entries": entries, "capped": capped}
+
+
+def diff_snapshots(before, after):
+    """{'created': [...], 'modified': [...], 'deleted': [...], 'unreadable': [...]} (folders only when created/deleted)."""
+    b, a = before["entries"], after["entries"]
+    out = {"created": [], "modified": [], "deleted": [], "unreadable": []}
+    for p in sorted(set(b) | set(a)):
+        if p not in b:
+            out["unreadable" if a[p] is None else "created"].append(p + ("/" if a[p] and a[p][0] else ""))
+        elif p not in a:
+            out["deleted"].append(p + ("/" if b[p] and b[p][0] else ""))
+        elif a[p] is None:
+            if b[p] is not None:
+                out["unreadable"].append(p)
+        elif b[p] is None or (not a[p][0] and a[p] != b[p]) or (a[p][0] != b[p][0]):
+            out["modified"].append(p)
+    out["capped"] = before["capped"] or after["capped"]
+    return out
+
+
+def files_note(diff, root, who, outcome):
+    """One line for the chat (and for the AIs' history), or "" when nothing changed."""
+    parts, shown = [], 0
+    for key, label in (("created", "created"), ("modified", "modified"), ("deleted", "deleted"), ("unreadable", "unreadable")):
+        names = diff[key]
+        if not names:
+            continue
+        take = names[:max(0, FILES_NOTE_MAX - shown)]
+        shown += len(take)
+        more = len(names) - len(take)
+        parts.append(f"{label} " + ", ".join(take) + (f" (+{more} more)" if more else ""))
+    if not parts:
+        return ""
+    end = {"ok": "", "pass": "", "error": " (the turn ended with an error)", "stopped": " (the turn was stopped)"}.get(outcome, "")
+    cap = " Only the first 5000 entries were checked." if diff.get("capped") else ""
+    return (f"Files changed in {root} during {who}'s turn{end}: " + "; ".join(parts) + "." + cap +
+            " Only this folder is checked; changes elsewhere on the device aren't listed.")
 
 
 def history_text(m):
@@ -966,6 +1038,8 @@ def history_text(m):
 
 def _hist_block(m, user_name, chat_id):
     who = user_name if m["role"] == "user" else AGENT_META.get(m["role"], {}).get("name", m["role"])
+    if m.get("kind") == "files":
+        who = "App note"
     if m.get("kind") == "summary":
         who += " (summary)"
     body = history_text(m).strip()
@@ -1049,7 +1123,12 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
     me = AGENT_META[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [f"{AGENT_META[a]['name']} ({AGENT_META[a]['company']})" for a in panel["order"] if panel["agents"][a]["enabled"]]
-    if panel.get("full"):
+    if panel.get("full_held"):
+        tool_rule = (f"- Full access is on in this thread, but only for turns where {user} addresses one assistant. This turn "
+                     "goes to several of you, so you are read-only: do not run commands or change files (reading files "
+                     "with read-only tools, where you have them, is fine). If something "
+                     f"should be changed, say what, and {user} can ask one of you to do it.")
+    elif panel.get("full"):
         tool_rule = (f"- FULL ACCESS is on: you run directly on {user}'s device and may run shell commands and create or edit "
                      f"files when {user} asks you to. Working folder: {cwd}. Only act when asked, and say exactly what you did.")
     elif panel["agents"][aid]["mode"] == "cli":
@@ -1273,6 +1352,9 @@ class App:
         over = dict(over or {})
         if "full" in over:
             panel["full"] = bool(over.pop("full"))
+        if over.pop("shared", False) and panel.get("full"):
+            # several AIs in this turn: Full access applies only to turns addressed to one AI
+            panel["full"], panel["full_held"] = False, True
         panel["agents"][aid].update({k: v for k, v in over.items() if k in panel["agents"][aid]})
         cfg = self.cfg
         binp = resolve_bin(aid, cfg)
@@ -1290,8 +1372,14 @@ class App:
             res = {"ok": False, "error": folder_err, "meta": {}}
         else:
             rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo)
+            before = snapshot_dir(cwd) if sel["full"] else None
             res = RUNNERS[aid](self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
                                Draft(self, aid), att)
+            if before is not None:
+                try:
+                    res = dict(res, changed=(diff_snapshots(before, snapshot_dir(cwd)), str(cwd)))
+                except Exception:       # the note is a convenience; never fail the turn over it
+                    pass
         secs = round(time.time() - t0, 1)
         with self.state_lock:
             if aid in self.typing:
@@ -1302,31 +1390,45 @@ class App:
             res = dict(res, error=f"Timed out after {cfg.get('timeout_sec')} s.\n{res.get('error') or ''}".strip())
         return res, meta, partial
 
-    def _one(self, chat, aid, history, kind):
+    def _files_note(self, chat, aid, res, outcome):
+        """After a Full access turn: list what changed in the working folder. Needs state_lock."""
+        if not res.get("changed"):
+            return
+        diff, root = res["changed"]
+        text = files_note(diff, root, AGENT_META[aid]["name"], outcome)
+        if text:
+            chat.add("system", text, kind="files", meta={"after": aid})
+
+    def _one(self, chat, aid, history, kind, shared=False):
         """One AI's turn in a round. Returns 'ok', 'pass', 'error' or 'stopped'."""
-        res, meta, partial = self._run_agent(chat, aid, history, kind)
+        res, meta, partial = self._run_agent(chat, aid, history, kind, {"shared": True} if shared else None)
         meta["turn"] = kind
         with self.state_lock:
             if self.runner.cancel.is_set() and not res.get("ok"):
                 if partial:      # Stop pressed mid-reply: keep what had streamed so far
                     chat.add(aid, partial, meta=dict(meta, stopped=True))
-                return "stopped"
-            if res.get("ok"):
+                outcome = "stopped"
+            elif res.get("ok"):
                 if is_pass(res["text"]):
                     chat.add(aid, "", kind="pass", meta=meta)
-                    return "pass"
-                chat.add(aid, res["text"], meta=meta)
-                return "ok"
-            chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
-            return "error"
+                    outcome = "pass"
+                else:
+                    chat.add(aid, res["text"], meta=meta)
+                    outcome = "ok"
+            else:
+                chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
+                outcome = "error"
+            self._files_note(chat, aid, res, outcome)
+            return outcome
 
     def _round_once(self, chat, responders, kind):
+        shared = len(responders) > 1        # several AIs: nobody gets Full access this round
         if self.cfg.get("mode") == "parallel":
             snapshot = list(chat.messages)
             out = {}
 
             def work(a):
-                out[a] = self._one(chat, a, snapshot, kind)
+                out[a] = self._one(chat, a, snapshot, kind, shared)
 
             threads = [threading.Thread(target=work, args=(a,), daemon=True) for a in responders]
             for t in threads:
@@ -1338,7 +1440,7 @@ class App:
         for a in responders:
             if self.runner.cancel.is_set():
                 break
-            outs.append(self._one(chat, a, list(chat.messages), kind))
+            outs.append(self._one(chat, a, list(chat.messages), kind, shared))
         return outs
 
     def _turn(self, chat, responders, kind, rounds):
@@ -1436,6 +1538,7 @@ class App:
             if self.runner.cancel.is_set() and not res.get("ok"):
                 chat.rev += 1          # stopped: keep the old reply
                 chat.save()
+                self._files_note(chat, aid, res, "stopped")
                 return
             prev = {"text": m.get("text", ""), "kind": m.get("kind"), "meta": dict(m.get("meta") or {})}
             versions = m.setdefault("versions", [])
@@ -1451,6 +1554,7 @@ class App:
             m["ts"] = time.time()
             chat.rev += 1
             chat.save()
+            self._files_note(chat, aid, res, "ok" if res.get("ok") else "error")
 
     # Blind A/B test: one AI, two settings, answers shown unlabeled
     def start_compare(self, text, attachment_ids, kids, aid, a, b):
@@ -1765,7 +1869,7 @@ class App:
         user = self.cfg["user_name"]
         lines = [f"# {c.title or 'AI group chat'}", "", f"_Exported {time.strftime('%Y-%m-%d %H:%M')}_", ""]
         for m in c.messages:
-            if m["kind"] == "system":
+            if m["kind"] in ("system", "files"):
                 continue
             who = user if m["role"] == "user" else AGENT_META.get(m["role"], {}).get("name", m["role"])
             tag = " · ".join(str(m.get("meta", {}).get(k)) for k in ("model", "effort") if m.get("meta", {}).get(k))
@@ -2428,7 +2532,7 @@ function addMsg(m){
   const list = $("list");
   const empty = list.querySelector(".empty"); if (empty) empty.remove();
   const meta = m.meta || {};
-  if (m.kind === "system"){ const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq; d.textContent=m.text; list.appendChild(d); return; }
+  if (m.kind === "system" || m.kind === "files"){ const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq; d.textContent=m.text; list.appendChild(d); return; }
   if (m.kind === "pass"){
     const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq;
     d.textContent=(NAMES[m.role]||m.role)+(meta.retrying ? " is answering again…" : " had nothing to add.");
@@ -2605,8 +2709,8 @@ function renderLineup(){
   box.appendChild(seg);
   const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
   fa.textContent = PANEL.full ? "Full access" : "Read-only";
-  fa.title = "Full access lets all three AIs run commands and edit files on this device, in this thread";
-  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Give all three AIs full access in this thread? They can run commands and edit files on this device without asking.")) return; setPanel({full: !PANEL.full}); };
+  fa.title = "Full access lets an AI run commands and edit files on this device when you address it alone (@name). Turns that go to several AIs stay read-only.";
+  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Turn on Full access in this thread? When you address one AI alone (for example @claude), it can run commands and edit files on this device without asking. Messages to several AIs stay read-only.")) return; setPanel({full: !PANEL.full}); };
   box.appendChild(fa);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
