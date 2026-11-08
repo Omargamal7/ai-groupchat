@@ -13,4 +13,14 @@
     <string name="open_termux">Open Termux</string>
     <string name="no_file_picker">No file picker found.</string>
     <string name="downloading">Downloading %1$s</string>
+    <string name="waiting">Waiting for replies…</string>
+    <string name="replies_ready">Replies ready</string>
+    <string name="server_stopped">The chat server stopped. Open the app to restart it.</string>
+    <string name="channel_waiting">While the AIs reply</string>
+    <string name="channel_replies">Replies ready</string>
+    <string name="share_text">Adding the shared text…</string>
+    <string name="share_files">Attaching %1$d shared file(s)…</string>
+    <string name="share_unreadable">can\'t be read</string>
+    <string name="share_too_big">over 25 MB</string>
+    <string name="share_empty">empty file</string>
 </resources>

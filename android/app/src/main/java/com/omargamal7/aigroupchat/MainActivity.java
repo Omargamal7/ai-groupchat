@@ -1,5 +1,6 @@
 package com.omargamal7.aigroupchat;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.app.PendingIntent;
@@ -8,6 +9,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
@@ -15,10 +17,12 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -34,8 +38,18 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -56,11 +70,16 @@ public class MainActivity extends Activity {
     static final String SERVER = "http://127.0.0.1:8765/";
     static final int REQ_PERMISSION = 1;
     static final int REQ_FILES = 2;
+    static final int REQ_NOTIFY = 3;
     static final long LAUNCH_TIMEOUT_MS = 30_000;
     static final int MAX_AUTO_RETRIES = 2;
+    static final int MAX_UPLOAD = 25 * 1024 * 1024;   // same limit as the server
+    static final int MAX_SHARED_FILES = 6;            // same limit as one message
 
     /** The live activity; TermuxResultReceiver hands Termux's reply to it. */
     static MainActivity current;
+    /** The chat is on screen. WaitService only posts "Replies ready" when it isn't. */
+    static volatile boolean visible;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -80,6 +99,7 @@ public class MainActivity extends Activity {
     private int launchSeq;           // id of the latest RUN_COMMAND request
     private int launchInFlight;      // id we're waiting on, 0 = none
     private boolean launchQuiet;     // the request in flight is only a background token check
+    private Intent pendingShare;     // files/text shared into the app, waiting for the chat page
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -89,18 +109,28 @@ public class MainActivity extends Activity {
         buildUi();
         current = this;
         connect();
+        handleShare(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShare(intent);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         current = this;
+        visible = true;
         web.onResume();
         if (pageLoaded) checkStillUp();
     }
 
     @Override
     protected void onPause() {
+        visible = false;
         web.onPause();
         super.onPause();
     }
@@ -282,6 +312,7 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new ChatClient());
         web.setWebChromeClient(new ChatChrome());
         web.setDownloadListener(this::download);
+        web.addJavascriptInterface(new Bridge(), "AIGCApp");   // the page calls AIGCApp.turnStarted()
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -352,6 +383,166 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---- "Replies ready" notification -------------------------------------------------------
+
+    /** Called from the chat page. */
+    private class Bridge {
+        @JavascriptInterface
+        public void turnStarted() {
+            ui.post(MainActivity.this::onTurnStarted);
+        }
+    }
+
+    /** The AIs started replying: keep an eye on the turn so we can say when it's done. */
+    private void onTurnStarted() {
+        if (chatUrl == null || isFinishing()) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                && !prefs.getBoolean("asked_notify", false)) {
+            prefs.edit().putBoolean("asked_notify", true).apply();     // ask once, never nag
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
+        }
+        try {
+            startForegroundService(new Intent(this, WaitService.class).putExtra(WaitService.EXTRA_URL, chatUrl));
+        } catch (RuntimeException ignored) {
+            // no notification this time; the chat itself is unaffected
+        }
+    }
+
+    // ---- sharing files and text into the app ------------------------------------------------
+
+    private void handleShare(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+        pendingShare = intent;
+        setIntent(new Intent(this, MainActivity.class));   // don't handle it twice if the activity is recreated
+        if (pageLoaded) deliverShare();
+    }
+
+    /** Upload the shared files to the chat server and drop them (and any text) into the message box. */
+    private void deliverShare() {
+        final Intent intent = pendingShare;
+        pendingShare = null;
+        if (intent == null || chatUrl == null) return;
+        final String token = Uri.parse(chatUrl).getQueryParameter("t");
+        final List<Uri> uris = sharedUris(intent);
+        final String text = sharedText(intent);
+        if (uris.isEmpty() && text.isEmpty()) return;
+        Toast.makeText(this, uris.isEmpty() ? getString(R.string.share_text)
+                : getString(R.string.share_files, uris.size()), Toast.LENGTH_SHORT).show();
+        io.execute(() -> {
+            JSONArray files = new JSONArray();
+            JSONArray errors = new JSONArray();
+            for (Uri u : uris) {
+                String name = displayName(u);
+                try {
+                    files.put(upload(u, name, token));
+                } catch (Exception e) {
+                    errors.put(name + ": " + e.getMessage());
+                }
+            }
+            JSONObject payload = new JSONObject();
+            try {
+                payload.put("text", text);
+                payload.put("files", files);
+                payload.put("errors", errors);
+            } catch (JSONException ignored) {
+                // only plain strings and arrays go in
+            }
+            ui.post(() -> web.evaluateJavascript("window.aigcShared && window.aigcShared(" + payload + ")", null));
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private static List<Uri> sharedUris(Intent intent) {
+        List<Uri> out = new ArrayList<>();
+        if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+            ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) for (Uri u : list) if (u != null) out.add(u);
+        } else {
+            Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (u != null) out.add(u);
+        }
+        ClipData clip = intent.getClipData();
+        if (out.isEmpty() && clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) out.add(u);
+            }
+        }
+        return out.size() > MAX_SHARED_FILES ? new ArrayList<>(out.subList(0, MAX_SHARED_FILES)) : out;
+    }
+
+    private static String sharedText(Intent intent) {
+        CharSequence t = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        String text = t == null ? "" : t.toString().trim();
+        String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        if (subject != null && !subject.trim().isEmpty() && !text.contains(subject.trim())) {
+            text = subject.trim() + (text.isEmpty() ? "" : "\n" + text);
+        }
+        return text;
+    }
+
+    private String displayName(Uri uri) {
+        String name = null;
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (RuntimeException ignored) {
+            // fall back to the last path segment
+        }
+        if (name == null || name.trim().isEmpty()) name = uri.getLastPathSegment();
+        return name == null || name.trim().isEmpty() ? "shared-file" : name;
+    }
+
+    /** POST one shared file to /api/upload (same as the page's own upload). Returns the server's JSON. */
+    private JSONObject upload(Uri uri, String name, String token) throws IOException, JSONException {
+        byte[] data;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException(getString(R.string.share_unreadable));
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(chunk)) != -1) {
+                buf.write(chunk, 0, n);
+                if (buf.size() > MAX_UPLOAD) throw new IOException(getString(R.string.share_too_big));
+            }
+            data = buf.toByteArray();
+        }
+        if (data.length == 0) throw new IOException(getString(R.string.share_empty));
+        HttpURLConnection c = (HttpURLConnection) new URL(SERVER + "api/upload").openConnection();
+        try {
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(60000);
+            c.setRequestProperty("X-Token", token == null ? "" : token);
+            c.setRequestProperty("X-Filename", Uri.encode(name));
+            c.setRequestProperty("Content-Type", "application/octet-stream");
+            c.setFixedLengthStreamingMode(data.length);
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(data);
+            }
+            int code = c.getResponseCode();
+            String body = readAll(code < 400 ? c.getInputStream() : c.getErrorStream());
+            if (code != 200) throw new IOException("HTTP " + code + " " + body);
+            return new JSONObject(body);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    static String readAll(InputStream in) throws IOException {
+        if (in == null) return "";
+        try (InputStream s = in) {
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            while ((n = s.read(chunk)) != -1) b.write(chunk, 0, n);
+            return b.toString("UTF-8");
+        }
+    }
+
     // ---- file picker ------------------------------------------------------------------------
 
     @Override
@@ -418,6 +609,7 @@ public class MainActivity extends Activity {
                 pageLoaded = true;
                 autoRetries = 0;
                 overlay.setVisibility(View.GONE);
+                if (pendingShare != null) deliverShare();
             }
         }
 

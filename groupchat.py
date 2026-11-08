@@ -22,6 +22,7 @@ import argparse
 import copy
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -37,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -47,6 +48,10 @@ UPLOADS_DIR = APP_DIR / "uploads"
 CONFIG_PATH = APP_DIR / "config.json"
 MEMORY_PATH = APP_DIR / "memory.md"
 MEMORY_MAX = 20000
+BLINDTESTS_PATH = APP_DIR / "blindtests.json"   # votes from blind A/B tests
+
+MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
+MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
 
 MAX_UPLOAD = 25 * 1024 * 1024     # bytes per file
 MAX_ATTACH_PER_MSG = 6
@@ -146,6 +151,9 @@ DEFAULT_CONFIG = {
     "memory_on": True,                    # send the shared memory file with every reply
     "memory_keywords": ["school", "exam", "homework", "teacher", "lesson", "study", "grade", "kids", "kid", "child", "children", "son", "sons", "murad", "gamal", "autism", "toddle", "mls", "tutor", "learning", "مدرسة", "امتحان", "واجب"],
     "history_chars": 16000,               # newest part of the chat sent to each AI
+    "discuss_rounds": 1,                  # Keep discussing: rounds per click (0 = until Stop)
+    "summary_agent": "claude",            # who writes "Sum up"
+    "memo_agent": "claude",               # who summarizes the older part of long threads ("off" = just drop it)
     "token": "",
     "current_chat": "",
 }
@@ -246,6 +254,14 @@ class Chat:
         self.messages = []
         self.seq = 0
         self.panel = clean_panel(panel)
+        self.rev = 0      # bumped when an existing message changes (retry, vote) so the UI redraws the thread
+        self.memo = {}    # {"upto": seq, "text": ...}: summary of older messages that no longer fit the history
+
+    def find(self, seq):
+        for m in self.messages:
+            if m.get("seq") == seq:
+                return m
+        return None
 
     @property
     def path(self) -> Path:
@@ -263,7 +279,8 @@ class Chat:
 
     def save(self) -> None:
         atomic_write_json(self.path, {"id": self.id, "title": self.title, "created": self.created,
-                                      "seq": self.seq, "panel": self.panel, "messages": self.messages})
+                                      "seq": self.seq, "rev": self.rev, "memo": self.memo,
+                                      "panel": self.panel, "messages": self.messages})
 
     @classmethod
     def load(cls, chat_id):
@@ -278,6 +295,8 @@ class Chat:
         c.created = d.get("created", time.time())
         c.messages = d.get("messages", [])
         c.seq = d.get("seq", len(c.messages))
+        c.rev = int(d.get("rev") or 0)
+        c.memo = d.get("memo") if isinstance(d.get("memo"), dict) else {}
         return c
 
 
@@ -291,6 +310,45 @@ def list_chats():
         except (OSError, ValueError, KeyError):
             continue
     return out
+
+
+def _snippet(text, i, n, before=60, after=90):
+    s, e = max(0, i - before), min(len(text), i + n + after)
+    return ("…" if s else "") + re.sub(r"\s+", " ", text[s:e]).strip() + ("…" if e < len(text) else "")
+
+
+def search_chats(query, limit=50):
+    """Case-insensitive text search over every thread: titles, messages, blind-test answers, attachment names."""
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    hits = []
+    for p in sorted(CHATS_DIR.glob("*.json"), reverse=True):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        title = d.get("title") or "(empty chat)"
+        base = {"chat": d.get("id"), "title": title}
+        found = False
+        for m in d.get("messages", []):
+            texts = [m.get("text") or ""]
+            texts += [v.get("text") or "" for v in (m.get("meta") or {}).get("variants") or []]
+            texts += [a.get("name") or "" for a in m.get("attachments") or []]
+            for t in texts:
+                i = t.lower().find(q)
+                if i >= 0:
+                    hits.append(dict(base, seq=m.get("seq"), role=m.get("role"), ts=m.get("ts"),
+                                     snippet=_snippet(t, i, len(q))))
+                    found = True
+                    break
+            if len(hits) >= limit:
+                return hits
+        if not found and q in title.lower():
+            hits.append(dict(base, seq=None, role="title", ts=d.get("created"), snippet=title))
+            if len(hits) >= limit:
+                return hits
+    return hits
 
 
 # ----------------------------------------------------------------------------- CLI plumbing
@@ -470,6 +528,22 @@ class Draft:
 
     def status(self, s):
         self._set(status=s)
+
+
+class QuietDraft:
+    """Draft for background jobs: keeps the text but shows nothing in the UI."""
+
+    def __init__(self):
+        self.text = ""
+
+    def append(self, t):
+        self.text += t
+
+    def replace(self, t):
+        self.text = t
+
+    def status(self, s):
+        pass
 
 
 def _json_line(line):
@@ -875,33 +949,103 @@ def memory_block(cfg, history, user):
             "do not recite them or mention them unless asked.\n" + "\n\n".join(parts))
 
 
-def render_history(messages, user_name, budget, chat_id=None):
-    """Newest-first within the character budget. Returns (transcript, image paths used, any attachments?)."""
-    blocks, images, has_att = [], [], False
-    used = 0
-    for m in reversed(messages):
-        if m["kind"] != "msg":
-            continue
-        who = user_name if m["role"] == "user" else AGENT_META[m["role"]]["name"]
-        body = m["text"].strip()
-        for a in m.get("attachments") or []:
-            desc, img = describe_attachment(chat_id, a)
-            body += ("\n" if body else "") + desc
-            has_att = True
-            if img and len(images) < MAX_IMAGES_PER_CALL:
-                images.append(img)
-        block = f"[{who}]\n{body}"
-        if used + len(block) > budget and blocks:
-            blocks.append("[… earlier messages omitted …]")
+HISTORY_KINDS = ("msg", "summary", "compare")   # message kinds the AIs see (not errors, passes or notes)
+
+
+def history_text(m):
+    """Text of a message as the AIs see it. A blind test counts as the answer you picked (or the first good one)."""
+    if m.get("kind") == "compare":
+        meta = m.get("meta") or {}
+        vs = meta.get("variants") or []
+        vote = meta.get("vote")
+        if isinstance(vote, int) and 0 <= vote < len(vs) and vs[vote].get("ok"):
+            return vs[vote].get("text") or ""
+        return next((v.get("text") or "" for v in vs if v.get("ok")), "")
+    return m.get("text") or ""
+
+
+def _hist_block(m, user_name, chat_id):
+    who = user_name if m["role"] == "user" else AGENT_META.get(m["role"], {}).get("name", m["role"])
+    if m.get("kind") == "summary":
+        who += " (summary)"
+    body = history_text(m).strip()
+    imgs, has_att = [], False
+    for a in m.get("attachments") or []:
+        desc, img = describe_attachment(chat_id, a)
+        body += ("\n" if body else "") + desc
+        has_att = True
+        if img:
+            imgs.append(img)
+    return f"[{who}]\n{body}", imgs, has_att
+
+
+def _hist_window(msgs, user_name, chat_id, limit, stop_seq=0):
+    """Newest-first blocks that fit `limit` characters, never going back past stop_seq.
+    Returns (blocks newest first, images newest first, any attachments?, ran out of room?)."""
+    blocks, imgs, has_att, used = [], [], False, 0
+    for m in reversed(msgs):
+        if m["seq"] <= stop_seq:
             break
-        if used + len(block) > budget:
-            block = block[: max(200, budget)] + " …"
+        block, im, att = _hist_block(m, user_name, chat_id)
+        if used + len(block) > limit and blocks:
+            return blocks, imgs, has_att, True
+        if used + len(block) > limit:
+            block = block[: max(200, limit)] + " …"
         blocks.append(block)
+        imgs.extend(im)
+        has_att = has_att or att
         used += len(block) + 2
-    return "\n\n".join(reversed(blocks)), list(reversed(images)), has_att
+    return blocks, imgs, has_att, False
 
 
-def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None):
+def _memo_head(memo):
+    return "[Summary of the earlier part of this chat]\n" + (memo.get("text") or "").strip()
+
+
+def render_history(messages, user_name, budget, chat_id=None, memo=None):
+    """The newest messages that fit the character budget, oldest first. When older messages don't fit and the
+    thread has a running summary (memo), the summary stands in for them.
+    Returns (transcript, image paths used, any attachments?)."""
+    msgs = [m for m in messages if m.get("kind") in HISTORY_KINDS]
+    blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, budget)
+    memo = memo if isinstance(memo, dict) else {}
+    if cut and memo.get("text"):
+        head = _memo_head(memo)
+        blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, max(budget - len(head), budget // 2),
+                                                  stop_seq=int(memo.get("upto") or 0))
+        if cut:
+            blocks.append("[… some messages omitted …]")
+        blocks.append(head)
+    elif cut:
+        blocks.append("[… earlier messages omitted …]")
+    return "\n\n".join(reversed(blocks)), list(reversed(imgs[:MAX_IMAGES_PER_CALL])), has_att
+
+
+def memo_backlog(messages, user_name, budget, chat_id, memo):
+    """Messages that no longer fit the history window and aren't in the thread summary yet (oldest first)."""
+    msgs = [m for m in messages if m.get("kind") in HISTORY_KINDS]
+    memo = memo if isinstance(memo, dict) else {}
+    upto = int(memo.get("upto") or 0)
+    limit = max(budget - len(_memo_head(memo)), budget // 2) if memo.get("text") else budget
+    blocks, _, _, cut = _hist_window(msgs, user_name, chat_id, limit, stop_seq=upto)
+    if not cut:
+        return []
+    newer = [m for m in msgs if m["seq"] > upto]
+    return newer[: len(newer) - len(blocks)]
+
+
+def memo_prompt(user, old_summary, backlog_text):
+    rules = (f"You keep the running summary of a long group chat between {user} and AI assistants (GPT, Gemini, "
+             "Claude). Older messages are dropped from what the assistants see, so this summary is their only record "
+             "of them. Don't run commands or use tools.")
+    convo = (f"Current summary:\n<<<\n{old_summary or '(none yet)'}\n>>>\n\n"
+             f"Messages to fold in (oldest first):\n<<<\n{backlog_text}\n>>>\n\n"
+             f"Write the updated summary. Keep {user}'s goals, facts, decisions, open questions, and who suggested what "
+             "when it matters. Drop small talk. At most 500 words. Output only the summary.")
+    return rules, convo
+
+
+def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None):
     me = AGENT_META[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [f"{AGENT_META[a]['name']} ({AGENT_META[a]['company']})" for a in panel["order"] if panel["agents"][a]["enabled"]]
@@ -914,7 +1058,7 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None):
                      "you may inspect files there with your tools, but never modify anything.")
     else:
         tool_rule = "- This is a conversation, not a coding task: do not run commands or change files."
-    transcript, images, has_att = render_history(history, user, int(cfg.get("history_chars") or 16000), chat_id)
+    transcript, images, has_att = render_history(history, user, int(cfg.get("history_chars") or 16000), chat_id, memo)
     att_rule = ""
     if has_att:
         att_rule = ("- Files the user attached appear in the chat with their saved paths; their text is included where possible. "
@@ -930,19 +1074,62 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None):
         f"- {STYLES.get(cfg['style'], STYLES['concise'])}\n"
         f"{tool_rule}\n"
         f"{att_rule}"
-        "- If you genuinely have nothing to add, reply with exactly: PASS"
-    )
+        + ("" if kind == "summary" else "- If you genuinely have nothing to add, reply with exactly: PASS")
+    ).rstrip()
     mem = memory_block(cfg, history, user)
     if mem:
         system += "\n\n" + mem
     if kind == "discuss":
         instr = (f"{user} asked the assistants to keep discussing among themselves. As {me}, respond to the other "
                  "assistants' latest points: push back where you disagree, add what's missing, or reply PASS.")
+    elif kind == "summary":
+        instr = (f"{user} tapped Sum up. Sum up the discussion since {user}'s latest message in three short parts:\n"
+                 "**Agree**: what the assistants agree on.\n"
+                 "**Differ**: where they disagree, naming who said what.\n"
+                 "**Answer**: one final answer that combines the best points.\n"
+                 "Stick to what was said in the chat; if you add something of your own, say so.")
     else:
         instr = f"Write {me}'s reply to {user}'s latest message."
     convo = f"Group chat so far (oldest first):\n\n{transcript}\n\n---\n{instr}"
     att = {"images": images, "dirs": [str(chat_upload_dir(chat_id).resolve())] if (has_att and chat_id) else []}
     return system, convo, att
+
+
+SUMMARY_SETTINGS = {"mode": "normal", "web": False, "full": False}   # Sum up never needs tools
+
+
+def is_pass(text):
+    return (text or "").strip().strip(".").upper() == "PASS"
+
+
+def setting_label(v):
+    return f"{v.get('model') or 'default model'} · {v.get('effort') or 'default effort'}"
+
+
+def blindtest_stats():
+    """Tally of blind A/B votes, grouped by AI and the pair of settings compared."""
+    try:
+        rows = json.loads(BLINDTESTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rows = []
+    groups = {}
+    for r in rows if isinstance(rows, list) else []:
+        vs = r.get("variants") or []
+        if len(vs) != 2:
+            continue
+        labels = [setting_label(v) for v in vs]
+        if labels[0] == labels[1]:
+            continue
+        key = (r.get("aid"), tuple(sorted(labels)))
+        g = groups.setdefault(key, {"aid": r.get("aid"), "settings": sorted(labels),
+                                    "wins": {lb: 0 for lb in labels}, "ties": 0, "tests": 0})
+        g["tests"] += 1
+        w = r.get("winner")
+        if w == "tie":
+            g["ties"] += 1
+        elif isinstance(w, int) and 0 <= w < 2:
+            g["wins"][labels[w]] += 1
+    return sorted(groups.values(), key=lambda g: -g["tests"])
 
 
 def parse_targets(text):
@@ -965,8 +1152,12 @@ class App:
         write_support_files()
         self.cfg = load_config()
         self.runner = Runner()
+        self.bg_runner = Runner()   # background jobs (thread summaries); Stop doesn't touch them
         self.state_lock = threading.Lock()
+        self.stats_lock = threading.Lock()
         self.busy = False
+        self.job = ""               # what a multi-step job is doing ("Round 2 of 5", "Summing up · Claude")
+        self.memo_busy = False
         self.typing = []
         self.drafts = {}            # aid -> {"text", "status", "since"} while a reply streams
         self.pending_uploads = {}   # upload id -> attachment meta, until it is sent with a message
@@ -985,8 +1176,61 @@ class App:
     def save_cfg(self):
         atomic_write_json(CONFIG_PATH, self.cfg)
 
-    # -- conversation turns
-    def start_turn(self, text, kind, attachment_ids=None, kids="auto"):
+    # -- conversation turns and jobs (one at a time; `busy` guards them)
+    def _set_job(self, text):
+        with self.state_lock:
+            self.job = text
+
+    def _note(self, chat, text):
+        with self.state_lock:
+            chat.add("system", text, kind="system")
+
+    def _claim(self):
+        """Take the busy flag. Call with state_lock held and after checking `busy`."""
+        self.busy = True
+        self.job = ""
+        self.runner.cancel.clear()
+
+    def _spawn(self, chat, fn, *args):
+        """Run a turn or job in the background and always release the busy flag afterwards."""
+        def run():
+            try:
+                fn(chat, *args)
+            except Exception as e:      # keep the app usable whatever went wrong
+                with self.state_lock:
+                    chat.add("system", f"Something went wrong: {e}", kind="system")
+            finally:
+                with self.state_lock:
+                    if self.runner.cancel.is_set():
+                        chat.add("system", "Stopped.", kind="system")
+                    self.typing = []
+                    self.drafts = {}
+                    self.busy = False
+                    self.job = ""
+                self.update_memo_later(chat)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _take_attachments(self, ids):
+        """Pending uploads for a message, or None if one is missing / from another thread. Needs state_lock."""
+        atts = []
+        for uid in (ids or [])[:MAX_ATTACH_PER_MSG]:
+            a = self.pending_uploads.get(str(uid))
+            if not a or a.get("chat") != self.chat.id:
+                return None
+            atts.append(a)
+        return atts
+
+    def _add_user(self, text, atts, meta=None):
+        msg = self.chat.add("user", text.strip() or "(attachments)", meta=meta, save=False)
+        if atts:
+            msg["attachments"] = [{k: a[k] for k in ("id", "name", "kind", "mime", "size", "file")} for a in atts]
+            for a in atts:
+                self.pending_uploads.pop(a["id"], None)
+        self.chat.save()
+        return msg
+
+    def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1):
         with self.state_lock:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
@@ -1001,36 +1245,35 @@ class App:
                     return False, "The AI you mentioned is switched off in this thread."
             else:
                 responders = enabled
-            if kind == "discuss" and not any(m["role"] in AGENT_IDS and m["kind"] == "msg" for m in self.chat.messages):
+            if kind == "discuss" and not any(m["role"] in AGENT_IDS and m["kind"] in HISTORY_KINDS
+                                             for m in self.chat.messages):
                 return False, "Nothing to discuss yet. Send a message first."
-            atts = []
-            for uid in (attachment_ids or [])[:MAX_ATTACH_PER_MSG]:
-                a = self.pending_uploads.get(str(uid))
-                if not a or a.get("chat") != self.chat.id:
-                    return False, "An attachment is missing or belongs to another thread. Attach it again."
-                atts.append(a)
+            atts = self._take_attachments(attachment_ids)
+            if atts is None:
+                return False, "An attachment is missing or belongs to another thread. Attach it again."
             if kind == "reply" and not text.strip() and not atts:
                 return False, "Empty message."
-            self.busy = True
+            self._claim()
             MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
-            self.runner.cancel.clear()
             if kind == "reply":
-                msg = self.chat.add("user", text.strip() or "(attachments)", save=False)
-                if atts:
-                    msg["attachments"] = [{k: a[k] for k in ("id", "name", "kind", "mime", "size", "file")} for a in atts]
-                    for a in atts:
-                        self.pending_uploads.pop(a["id"], None)
-                self.chat.save()
+                self._add_user(text, atts)
             chat = self.chat
-        threading.Thread(target=self._round, args=(chat, responders, kind), daemon=True).start()
+        self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1)
         return True, ""
 
-    def _one(self, chat, aid, history, kind):
+    def _run_agent(self, chat, aid, history, kind, over=None):
+        """Run one AI on `history`, streaming into its draft. `over` overrides its thread settings
+        (model, effort, mode, web, full). Returns (result, meta, partial text)."""
         with self.state_lock:
             if aid not in self.typing:
                 self.typing.append(aid)
             self.drafts[aid] = {"text": "", "status": "starting", "since": time.time()}
             panel = copy.deepcopy(chat.panel)
+            memo = dict(chat.memo or {})
+        over = dict(over or {})
+        if "full" in over:
+            panel["full"] = bool(over.pop("full"))
+        panel["agents"][aid].update({k: v for k, v in over.items() if k in panel["agents"][aid]})
         cfg = self.cfg
         binp = resolve_bin(aid, cfg)
         t0 = time.time()
@@ -1046,7 +1289,7 @@ class App:
         elif folder_err:
             res = {"ok": False, "error": folder_err, "meta": {}}
         else:
-            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id)
+            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo)
             res = RUNNERS[aid](self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
                                Draft(self, aid), att)
         secs = round(time.time() - t0, 1)
@@ -1054,44 +1297,290 @@ class App:
             if aid in self.typing:
                 self.typing.remove(aid)
             partial = (self.drafts.pop(aid, None) or {}).get("text", "").strip()
-            meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"])
+        meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"])
+        if not res.get("ok") and res.get("timed_out"):
+            res = dict(res, error=f"Timed out after {cfg.get('timeout_sec')} s.\n{res.get('error') or ''}".strip())
+        return res, meta, partial
+
+    def _one(self, chat, aid, history, kind):
+        """One AI's turn in a round. Returns 'ok', 'pass', 'error' or 'stopped'."""
+        res, meta, partial = self._run_agent(chat, aid, history, kind)
+        meta["turn"] = kind
+        with self.state_lock:
             if self.runner.cancel.is_set() and not res.get("ok"):
                 if partial:      # Stop pressed mid-reply: keep what had streamed so far
                     chat.add(aid, partial, meta=dict(meta, stopped=True))
+                return "stopped"
+            if res.get("ok"):
+                if is_pass(res["text"]):
+                    chat.add(aid, "", kind="pass", meta=meta)
+                    return "pass"
+                chat.add(aid, res["text"], meta=meta)
+                return "ok"
+            chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
+            return "error"
+
+    def _round_once(self, chat, responders, kind):
+        if self.cfg.get("mode") == "parallel":
+            snapshot = list(chat.messages)
+            out = {}
+
+            def work(a):
+                out[a] = self._one(chat, a, snapshot, kind)
+
+            threads = [threading.Thread(target=work, args=(a,), daemon=True) for a in responders]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            return [out.get(a) for a in responders]
+        outs = []
+        for a in responders:
+            if self.runner.cancel.is_set():
+                break
+            outs.append(self._one(chat, a, list(chat.messages), kind))
+        return outs
+
+    def _turn(self, chat, responders, kind, rounds):
+        """A reply round, or `rounds` rounds of discussion (0 = until Stop or until nobody has anything new)."""
+        if kind != "discuss":
+            self._round_once(chat, responders, kind)
+            return
+        n = 0
+        while not self.runner.cancel.is_set() and (rounds == 0 or n < rounds):
+            n += 1
+            self._set_job(f"Round {n} of {rounds}" if rounds else f"Round {n} · until you press Stop")
+            outs = self._round_once(chat, responders, "discuss")
+            if self.runner.cancel.is_set():
+                break
+            if not any(o == "ok" for o in outs):
+                if outs and all(o == "pass" for o in outs):
+                    why = "everyone passed"
+                elif outs and all(o == "error" for o in outs):
+                    why = "every AI hit an error"
+                else:
+                    why = "nobody had anything new"
+                self._note(chat, f"Discussion ended after round {n}: {why}.")
+                break
+
+    # Sum up
+    def start_summary(self, aid):
+        if aid not in AGENT_IDS:
+            return False, "Pick GPT, Gemini or Claude."
+        with self.state_lock:
+            if self.busy:
+                return False, "The AIs are still replying. Wait or press Stop."
+            if not any(m["role"] in AGENT_IDS and m["kind"] in ("msg", "compare") for m in self.chat.messages):
+                return False, "Nothing to sum up yet."
+            self._claim()
+            self.cfg["summary_agent"] = aid
+            self.save_cfg()
+            chat = self.chat
+        self._spawn(chat, self._summary, aid)
+        return True, ""
+
+    def _summary(self, chat, aid):
+        self._set_job(f"Summing up · {AGENT_META[aid]['name']}")
+        res, meta, partial = self._run_agent(chat, aid, list(chat.messages), "summary", SUMMARY_SETTINGS)
+        meta["turn"] = "summary"
+        with self.state_lock:
+            if self.runner.cancel.is_set() and not res.get("ok"):
+                if partial:
+                    chat.add(aid, partial, kind="summary", meta=dict(meta, stopped=True))
                 return
             if res.get("ok"):
-                txt = res["text"]
-                if txt.strip().strip(".").upper() == "PASS":
-                    chat.add(aid, "", kind="pass", meta=meta)
-                else:
-                    chat.add(aid, txt, meta=meta)
+                chat.add(aid, res["text"], kind="summary", meta=meta)
             else:
-                err = res.get("error") or "Unknown error"
-                if res.get("timed_out"):
-                    err = f"Timed out after {cfg.get('timeout_sec')} s.\n{err}"
-                chat.add(aid, err, kind="error", meta=meta)
+                chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
 
-    def _round(self, chat, responders, kind):
+    # Retry one AI's message, optionally with another model / effort
+    def start_retry(self, seq, model=None, effort=None):
+        with self.state_lock:
+            if self.busy:
+                return False, "The AIs are still replying. Wait or press Stop."
+            m = self.chat.find(seq)
+            if not m or m.get("role") not in AGENT_IDS or m.get("kind") not in ("msg", "error", "pass", "summary"):
+                return False, "That message can't be retried."
+            self._claim()
+            m.setdefault("meta", {})["retrying"] = True
+            self.chat.rev += 1
+            self.chat.save()
+            chat = self.chat
+        over = {}
+        if model is not None:
+            over["model"] = str(model).strip()[:120]
+        if effort is not None:
+            over["effort"] = str(effort).strip()[:20]
+        self._spawn(chat, self._retry, seq, over)
+        return True, ""
+
+    def _retry(self, chat, seq, over):
+        m = chat.find(seq)
+        aid = m["role"]
+        kind = (m.get("meta") or {}).get("turn") or ("summary" if m["kind"] == "summary" else "reply")
+        if kind == "summary":
+            over = dict(over, **SUMMARY_SETTINGS)
+        history = [x for x in chat.messages if x["seq"] < seq]
+        self._set_job(f"Retrying {AGENT_META[aid]['name']}")
         try:
-            if self.cfg.get("mode") == "parallel":
-                snapshot = list(chat.messages)
-                threads = [threading.Thread(target=self._one, args=(chat, a, snapshot, kind), daemon=True) for a in responders]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join()
-            else:
-                for a in responders:
-                    if self.runner.cancel.is_set():
-                        break
-                    self._one(chat, a, list(chat.messages), kind)
-        finally:
+            res, meta, _partial = self._run_agent(chat, aid, history, kind, over)
+        except Exception:
             with self.state_lock:
-                if self.runner.cancel.is_set():
-                    chat.add("system", "Stopped.", kind="system")
-                self.typing = []
-                self.drafts = {}
-                self.busy = False
+                m.setdefault("meta", {}).pop("retrying", None)
+                chat.rev += 1
+                chat.save()
+            raise
+        meta["turn"] = kind
+        with self.state_lock:
+            m.setdefault("meta", {}).pop("retrying", None)
+            if self.runner.cancel.is_set() and not res.get("ok"):
+                chat.rev += 1          # stopped: keep the old reply
+                chat.save()
+                return
+            prev = {"text": m.get("text", ""), "kind": m.get("kind"), "meta": dict(m.get("meta") or {})}
+            versions = m.setdefault("versions", [])
+            versions.append(prev)
+            if res.get("ok"):
+                if kind != "summary" and is_pass(res["text"]):
+                    m["text"], m["kind"] = "", "pass"
+                else:
+                    m["text"], m["kind"] = res["text"], ("summary" if kind == "summary" else "msg")
+            else:
+                m["text"], m["kind"] = res.get("error") or "Unknown error", "error"
+            m["meta"] = dict(meta, retry=len(versions))
+            m["ts"] = time.time()
+            chat.rev += 1
+            chat.save()
+
+    # Blind A/B test: one AI, two settings, answers shown unlabeled
+    def start_compare(self, text, attachment_ids, kids, aid, a, b):
+        if aid not in AGENT_IDS:
+            return False, "Pick GPT, Gemini or Claude."
+        variants = []
+        for v in (a, b):
+            v = v if isinstance(v, dict) else {}
+            variants.append({"model": str(v.get("model") or "").strip()[:120],
+                             "effort": str(v.get("effort") or "").strip()[:20]})
+        if variants[0] == variants[1]:
+            return False, "Pick two different settings to compare."
+        with self.state_lock:
+            if self.busy:
+                return False, "The AIs are still replying. Wait or press Stop."
+            atts = self._take_attachments(attachment_ids)
+            if atts is None:
+                return False, "An attachment is missing or belongs to another thread. Attach it again."
+            if not text.strip() and not atts:
+                return False, "Write the question to test in the message box first."
+            self._claim()
+            MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
+            self._add_user(text, atts, meta={"blind_test": aid})
+            chat = self.chat
+        self._spawn(chat, self._compare, aid, variants)
+        return True, ""
+
+    def _compare(self, chat, aid, variants):
+        history = list(chat.messages)
+        name = AGENT_META[aid]["name"]
+        results = []
+        for i, v in enumerate(variants):
+            if self.runner.cancel.is_set():
+                break
+            self._set_job(f"Blind test · {name} · answer {i + 1} of 2")
+            # read-only on purpose: running the same request twice with Full access could do things twice
+            res, meta, partial = self._run_agent(chat, aid, history, "reply", dict(v, full=False))
+            ok = bool(res.get("ok"))
+            results.append({"label": "AB"[i], "model": v["model"], "effort": v["effort"], "ok": ok,
+                            "text": (res.get("text") if ok else (partial or res.get("error") or "Unknown error")) or "",
+                            "secs": meta.get("secs"), "used_model": meta.get("model") or ""})
+        if len(results) < 2:
+            return       # stopped part-way; _spawn notes it
+        order = [0, 1]
+        random.SystemRandom().shuffle(order)
+        with self.state_lock:
+            chat.add(aid, "", kind="compare", meta={"variants": results, "order": order, "vote": None,
+                                                     "mode": chat.panel["agents"][aid]["mode"], "turn": "reply"})
+
+    def vote(self, seq, pick):
+        with self.state_lock:
+            m = self.chat.find(seq)
+            if not m or m.get("kind") != "compare":
+                return False, "That isn't a blind test."
+            meta = m.setdefault("meta", {})
+            if meta.get("vote") is not None:
+                return False, "You already picked."
+            order = meta.get("order") or [0, 1]
+            if str(pick) in ("1", "2"):
+                meta["vote"] = order[int(pick) - 1]
+            elif pick == "tie":
+                meta["vote"] = "tie"
+            else:
+                return False, "Pick 1, 2 or tie."
+            self.chat.rev += 1
+            self.chat.save()
+            record = {"ts": time.time(), "chat": self.chat.id, "seq": seq, "aid": m["role"], "winner": meta["vote"],
+                      "variants": [{k: v.get(k) for k in ("model", "effort", "used_model", "secs", "ok")}
+                                   for v in meta.get("variants") or []]}
+        with self.stats_lock:
+            try:
+                rows = json.loads(BLINDTESTS_PATH.read_text(encoding="utf-8"))
+                rows = rows if isinstance(rows, list) else []
+            except (OSError, ValueError):
+                rows = []
+            rows.append(record)
+            atomic_write_json(BLINDTESTS_PATH, rows)
+        return True, ""
+
+    # Long threads: fold messages that no longer fit the history window into a running summary
+    def update_memo_later(self, chat):
+        aid = self.cfg.get("memo_agent") or "off"
+        if aid not in AGENT_IDS or self.memo_busy:
+            return
+        user = self.cfg.get("user_name") or "the user"
+        with self.state_lock:
+            backlog = memo_backlog(chat.messages, user, int(self.cfg.get("history_chars") or 16000), chat.id, chat.memo)
+        take, size = [], 0
+        for m in backlog:                      # oldest first, at most MEMO_MAX_INPUT per update
+            block = _hist_block(m, user, chat.id)[0]
+            if take and size + len(block) > MEMO_MAX_INPUT:
+                break
+            take.append((m["seq"], block))
+            size += len(block) + 2
+        if size < MEMO_MIN_BACKLOG:
+            return
+        self.memo_busy = True
+        threading.Thread(target=self._memo, args=(chat.id, aid, take), daemon=True).start()
+
+    def _memo(self, chat_id, aid, take):
+        try:
+            binp = resolve_bin(aid, self.cfg)
+            if not binp:
+                return
+            user = self.cfg.get("user_name") or "the user"
+            with self.state_lock:
+                src = self.chat if self.chat.id == chat_id else Chat.load(chat_id)
+                if not src:
+                    return
+                panel = copy.deepcopy(src.panel)
+                old = (src.memo or {}).get("text") or ""
+            rules, convo = memo_prompt(user, old, "\n\n".join(b for _, b in take))
+            sel = dict(panel["agents"][aid], mode="normal", web=False, full=False, effort="low")
+            timeout = int(self.cfg.get("timeout_sec") or 300)
+            nothing = {"images": [], "dirs": []}
+            r = RUNNERS[aid](self.bg_runner, binp, sel, WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
+            if not r.get("ok"):                # this model may not take "low": try its default effort
+                sel["effort"] = ""
+                r = RUNNERS[aid](self.bg_runner, binp, sel, WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
+            text = (r.get("text") or "").strip() if r.get("ok") else ""
+            if not text or is_pass(text):
+                return
+            with self.state_lock:
+                # save into whichever object holds this thread now (it may have been reopened meanwhile)
+                dst = self.chat if self.chat.id == chat_id else Chat.load(chat_id)
+                if dst:
+                    dst.memo = {"upto": take[-1][0], "text": text[:8000], "by": aid, "ts": time.time()}
+                    dst.save()
+        finally:
+            self.memo_busy = False
 
     def stop(self):
         if self.busy:
@@ -1177,8 +1666,9 @@ class App:
         with self.state_lock:
             c = self.chat
             msgs = [m for m in c.messages if m["seq"] > since]
-            return {"chat_id": c.id, "title": c.title, "seq": c.seq, "messages": msgs,
-                    "busy": self.busy, "typing": list(self.typing), "panel": c.panel,
+            return {"chat_id": c.id, "title": c.title, "seq": c.seq, "rev": c.rev, "messages": msgs,
+                    "busy": self.busy, "job": self.job, "typing": list(self.typing), "panel": c.panel,
+                    "memo": bool((c.memo or {}).get("text")),
                     "drafts": {a: {"text": d["text"], "status": d["status"], "secs": round(time.time() - d["since"])}
                                for a, d in self.drafts.items()}}
 
@@ -1233,6 +1723,12 @@ class App:
                 self.cfg["memory_on"] = bool(body["memory_on"])
             if isinstance(body.get("memory_keywords"), list):
                 self.cfg["memory_keywords"] = [str(k).strip()[:40] for k in body["memory_keywords"] if str(k).strip()][:60]
+            if "discuss_rounds" in body:
+                self.cfg["discuss_rounds"] = max(0, min(100, int(body["discuss_rounds"])))
+            if body.get("summary_agent") in AGENT_IDS:
+                self.cfg["summary_agent"] = body["summary_agent"]
+            if body.get("memo_agent") in AGENT_IDS + ["off"]:
+                self.cfg["memo_agent"] = body["memo_agent"]
             if isinstance(body.get("bins"), dict):
                 for a in AGENT_IDS:
                     if a in body["bins"]:
@@ -1280,6 +1776,17 @@ class App:
                 lines += [f"_{who} passed._", ""]
             elif m["kind"] == "error":
                 lines += [f"**{who_md}** (error): {m['text']}", ""]
+            elif m["kind"] == "summary":
+                lines += [f"**{who_md}, summary:**", "", m["text"], ""]
+            elif m["kind"] == "compare":
+                meta = m.get("meta") or {}
+                vote = meta.get("vote")
+                lines += [f"**{who}, blind test:**", ""]
+                for i, v in enumerate(meta.get("variants") or []):
+                    mark = " (picked)" if vote == i else ""
+                    lines += [f"_{setting_label(v)}{mark}:_", "", v.get("text") or "", ""]
+                if vote == "tie":
+                    lines += ["_Picked: tie._", ""]
             else:
                 lines += [f"**{who_md}:**", "", m["text"], ""]
         return f"{c.id}.md", "\n".join(lines)
@@ -1351,6 +1858,10 @@ class Handler(BaseHTTPRequestHandler):
             if not APP.models and not APP.models_busy:
                 APP.refresh_models()
             return self._send(200, {"models": APP.models, "busy": APP.models_busy})
+        if u.path == "/api/search":
+            return self._send(200, {"hits": search_chats((q.get("q") or [""])[0])})
+        if u.path == "/api/blindtests":
+            return self._send(200, {"groups": blindtest_stats()})
         if u.path == "/api/chats":
             return self._send(200, {"chats": list_chats(), "current": APP.chat.id})
         if u.path == "/api/file":
@@ -1399,7 +1910,34 @@ class Handler(BaseHTTPRequestHandler):
             ok, err = APP.start_turn(text, "reply", ids, str(body.get("kids") or "auto"))
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/discuss":
-            ok, err = APP.start_turn("", "discuss")
+            try:
+                rounds = max(0, min(100, int(body.get("rounds", APP.cfg.get("discuss_rounds", 1)))))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "rounds must be a number (0 = until Stop)"})
+            APP.update_cfg({"discuss_rounds": rounds})      # the button repeats your last choice
+            ok, err = APP.start_turn("", "discuss", rounds=rounds)
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/summary":
+            ok, err = APP.start_summary(str(body.get("aid") or APP.cfg.get("summary_agent") or "claude"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/retry":
+            try:
+                seq = int(body.get("seq"))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seq must be a message number"})
+            ok, err = APP.start_retry(seq, body.get("model"), body.get("effort"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/compare":
+            ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
+            ok, err = APP.start_compare(str(body.get("text") or ""), ids, str(body.get("kids") or "auto"),
+                                        str(body.get("aid") or ""), body.get("a"), body.get("b"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/vote":
+            try:
+                seq = int(body.get("seq"))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seq must be a message number"})
+            ok, err = APP.vote(seq, str(body.get("pick") or ""))
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/stop":
             APP.stop()
@@ -1530,7 +2068,7 @@ main{flex:1;overflow-y:auto;padding:16px 12px 8px}
 .bubble{max-width:min(680px,86%);background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:9px 13px;position:relative;overflow-wrap:anywhere}
 .row.user .bubble{background:var(--me);color:var(--me-ink);border-color:transparent;border-bottom-right-radius:6px}
 .row.ai .bubble{border-top-left-radius:6px}
-.who{font-size:12px;font-weight:650;margin-bottom:2px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding-right:34px}
+.who{font-size:12px;font-weight:650;margin-bottom:2px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding-right:64px}
 .who.gpt{color:var(--gpt)} .who.gemini{color:var(--gemini)} .who.claude{color:var(--claude)}
 .who .m{color:var(--muted);font-weight:400}
 .bubble.error{border-color:color-mix(in srgb,var(--err) 45%,var(--line));background:color-mix(in srgb,var(--err) 7%,var(--panel))}
@@ -1545,9 +2083,51 @@ main{flex:1;overflow-y:auto;padding:16px 12px 8px}
 .body :not(pre)>code{background:var(--soft);padding:1px 5px;border-radius:5px}
 .row.user .body :not(pre)>code{background:rgba(255,255,255,.15)}
 .body a{color:inherit}
-.copy{position:absolute;top:6px;right:8px;border:0;background:transparent;color:var(--muted);font-size:12px;opacity:0;padding:2px 4px}
-.bubble:hover .copy,.bubble:focus-within .copy{opacity:1}
-@media (hover:none){.copy{opacity:.6}}
+.tools{position:absolute;top:5px;right:6px;display:flex;gap:2px;opacity:0}
+.bubble:hover .tools,.bubble:focus-within .tools{opacity:1}
+@media (hover:none){.tools{opacity:.65}}
+.tools button{border:0;background:transparent;color:var(--muted);font-size:12px;padding:2px 5px}
+.row.user .tools{position:static;justify-content:flex-end;margin:2px -6px -6px 0}
+.row.user .tools button{color:inherit}
+.bubble.summary{border-color:color-mix(in srgb,var(--accent) 30%,var(--line));background:color-mix(in srgb,var(--accent) 5%,var(--panel))}
+.bubble.retrying{opacity:.55}
+.vers{margin-top:6px;font-size:12.5px}
+.vers>summary{cursor:pointer;color:var(--muted)}
+.vers .old{border-left:2px solid var(--line);padding-left:8px;margin-top:6px;color:var(--muted)}
+.note button{border:0;background:transparent;color:var(--muted);text-decoration:underline;font-size:12px;padding:0 4px}
+.bubble.cmpb{max-width:min(860px,96%);width:100%}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px}
+@media (max-width:640px){.cmp{grid-template-columns:1fr}}
+.cmp .ans{border:1px solid var(--line);border-radius:12px;padding:8px 10px;min-width:0}
+.cmp .ans h5{margin:0 0 4px;font-size:12.5px;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
+.cmp .ans h5 .m{color:var(--muted);font-weight:400}
+.cmp .ans.win{border-color:var(--ok);box-shadow:inset 0 0 0 1px var(--ok)}
+.cmp .ans.bad .body{color:var(--err);white-space:pre-wrap;font-size:13.5px}
+.votes{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;align-items:center}
+.jobline{font-size:12px;color:var(--muted);margin:2px 0 4px}
+.row.flash .bubble,.note.flash{animation:flash 1.4s ease 2}
+@keyframes flash{50%{box-shadow:0 0 0 3px color-mix(in srgb,var(--gemini) 55%,transparent)}}
+/* split buttons (Keep discussing ▾, Sum up ▾) and their menus */
+.split{position:relative;display:inline-flex;align-items:stretch;border:1px solid var(--line);border-radius:999px}
+.split>button{border:0;background:transparent;font-size:13px;padding:3px 10px}
+.split>.main{border-radius:999px 0 0 999px;padding-right:8px}
+.split>.arrow{border-left:1px solid var(--line);border-radius:0 999px 999px 0;padding:3px 9px 3px 7px;font-size:11px;color:var(--muted)}
+.split>button:hover:not(:disabled){background:var(--soft)}
+.menu{position:absolute;left:0;bottom:calc(100% + 6px);min-width:220px;background:var(--panel);border:1px solid var(--line);border-radius:10px;
+  box-shadow:0 8px 24px rgba(0,0,0,.18);padding:4px;z-index:15;display:none}
+.menu.flip{left:auto;right:0}
+.menu.open{display:block}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:transparent;border-radius:7px;padding:8px 10px;font-size:14px}
+.menu button:hover{background:var(--soft)}
+.menu .chk{width:16px;flex:none;font-weight:700}
+.menu .mh{font-size:11.5px;color:var(--muted);padding:6px 10px 2px}
+.iconbtn svg{width:16px;height:16px;vertical-align:-3px}
+.hits{list-style:none;padding:0;margin:4px 0}
+.hits li{padding:8px;border-radius:10px;cursor:pointer}
+.hits li:hover{background:var(--soft)}
+.hits li b{display:block;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hits li span{font-size:13px;color:var(--muted)}
+.hits mark{background:color-mix(in srgb,var(--gemini) 30%,transparent);color:inherit;border-radius:3px}
 .typing{display:flex;flex-direction:column;gap:0;margin:6px 0 2px;min-height:22px}
 .typing .chips{display:flex;gap:10px;flex-wrap:wrap}
 .bubble.draft .body::after{content:"";display:inline-block;width:7px;height:1em;margin-left:2px;vertical-align:-2px;background:currentColor;opacity:.55;animation:blink 1s steps(2) infinite}
@@ -1601,7 +2181,7 @@ footer{border-top:1px solid var(--line);background:var(--panel);padding:8px 12px
 textarea{flex:1;resize:none;border:1px solid var(--line);border-radius:14px;padding:10px 12px;font:inherit;background:var(--bg);color:var(--ink);max-height:40vh;min-height:44px;outline:none}
 textarea:focus{border-color:var(--accent)}
 .send{border:0;background:var(--accent);color:var(--bg);border-radius:12px;padding:0 16px;height:44px;font-weight:650}
-.actions{display:flex;gap:8px;align-items:center;margin-top:6px}
+.actions{display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap}
 .ghost{border:1px solid var(--line);background:transparent;border-radius:999px;padding:3px 11px;font-size:13px}
 .ghost:hover{background:var(--soft)}
 .stop{border-color:var(--err);color:var(--err)}
@@ -1646,6 +2226,7 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 <body>
 <header class="top">
   <h1 id="title">AI Group Chat<small id="subtitle">Your ChatGPT · Google AI Pro · Claude plans</small></h1>
+  <button class="iconbtn" id="searchBtn" title="Search all threads" aria-label="Search all threads"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
   <button class="iconbtn" id="newBtn" title="New thread with the same lineup">New</button>
   <button class="iconbtn" id="setBtn" title="Settings">Settings</button>
 </header>
@@ -1661,7 +2242,17 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
       <button class="send" id="sendBtn">Send</button>
     </div>
     <div class="actions">
-      <button class="ghost" id="discussBtn" title="Let the AIs answer each other for one more round">Keep discussing</button>
+      <div class="split">
+        <button class="main" id="discussBtn" title="Let the AIs answer each other">Keep discussing</button>
+        <button class="arrow" id="discussArrow" title="How many rounds" aria-label="How many rounds" aria-haspopup="menu">▾</button>
+        <div class="menu" id="discussMenu" role="menu"></div>
+      </div>
+      <div class="split">
+        <button class="main" id="sumBtn" title="One AI sums up where the others agree and differ">Sum up</button>
+        <button class="arrow" id="sumArrow" title="Who sums up" aria-label="Who sums up" aria-haspopup="menu">▾</button>
+        <div class="menu" id="sumMenu" role="menu"></div>
+      </div>
+      <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
       <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
       <button class="ghost stop" id="stopBtn" style="display:none">Stop</button>
       <span class="spacer"></span>
@@ -1697,6 +2288,28 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
   </section>
 </div>
 
+<!-- small dialogs: Retry, Blind test -->
+<div id="dlgRoot">
+  <div class="scrim" id="dlgScrim"></div>
+  <section class="pick" aria-label="Dialog">
+    <div class="phead"><h2 id="dlgTitle"></h2><button class="iconbtn" id="dlgClose">Cancel</button></div>
+    <div class="content" id="dlgBody" style="overflow-y:auto;padding:4px 16px 18px"></div>
+  </section>
+</div>
+
+<!-- search -->
+<div id="searchRoot">
+  <div class="scrim" id="searchScrim"></div>
+  <aside class="sheet" aria-label="Search threads">
+    <div class="head"><h2>Search threads</h2><button class="iconbtn" id="closeSearch">Done</button></div>
+    <div class="content">
+      <input type="text" id="searchIn" placeholder="Search every thread…" autocomplete="off">
+      <div class="hint" id="searchInfo" style="margin:6px 2px"></div>
+      <ul class="hits" id="hits"></ul>
+    </div>
+  </aside>
+</div>
+
 <!-- settings -->
 <div id="sheetRoot">
   <div class="scrim" id="scrim"></div>
@@ -1713,6 +2326,9 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
           <select id="style"><option value="concise">Concise</option><option value="normal">Normal</option><option value="detailed">Detailed</option></select></div>
       </div>
       <div class="field"><label for="timeout">Per-reply timeout (seconds)</label><input type="number" id="timeout" min="30" max="1800" step="30"></div>
+      <div class="field"><label for="memoAgent">When a thread gets long</label>
+        <select id="memoAgent"><option value="claude">Claude summarizes the older part</option><option value="gpt">GPT summarizes the older part</option><option value="gemini">Gemini summarizes the older part</option><option value="off">Just drop the older part</option></select>
+        <div class="hint">The AIs see about the last 16,000 characters of a thread. Older messages are condensed into a short summary they also see, so they aren't forgotten. It costs one extra low-effort reply each time about 3,000 more characters drop out.</div></div>
 
       <div class="sec">Shared memory</div>
       <label class="switch"><input type="checkbox" id="memOn"> <span>Send memory to all AIs with every reply</span></label>
@@ -1721,6 +2337,9 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
         <div class="hint">Lines under ALWAYS go with every reply. Lines under KIDS go only when your message has a keyword below (or when you set Kids notes to On).</div></div>
       <div class="field"><label for="memKw">Keywords for KIDS (comma separated)</label><input type="text" id="memKw"></div>
       <div style="display:flex;gap:8px;align-items:center"><button class="mini" id="memSave">Save memory</button><span class="hint" id="memInfo"></span></div>
+
+      <div class="sec">Blind tests</div>
+      <div id="btStats" class="hint">No blind tests yet.</div>
 
       <div class="sec">CLIs &amp; sign-in</div>
       <div id="clis"></div>
@@ -1748,6 +2367,7 @@ try{
 }catch(e){ TOKEN = new URLSearchParams(location.search).get("t") || ""; }
 
 let CFG = null, PANEL = null, MODELS = {}, since = 0, chatId = null, busy = false, pollTimer = null, polling = false, pickAid = null;
+let REV = null, JUMP = null;   // thread revision (redraw when a message changes) · message to scroll to after a search
 const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
 const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
 
@@ -1800,27 +2420,37 @@ function fmtMeta(m){
   if (m && m.model) b.push(m.model);
   if (m && m.effort) b.push(m.effort);
   if (m && m.secs != null) b.push(m.secs + "s");
+  if (m && m.retry) b.push("retry " + m.retry);
   if (m && m.stopped) b.push("stopped");
   return b.join(" · ");
 }
 function addMsg(m){
   const list = $("list");
   const empty = list.querySelector(".empty"); if (empty) empty.remove();
-  if (m.kind === "system"){ const d=document.createElement("div"); d.className="note"; d.textContent=m.text; list.appendChild(d); return; }
-  if (m.kind === "pass"){ const d=document.createElement("div"); d.className="note"; d.textContent=(NAMES[m.role]||m.role)+" had nothing to add."; list.appendChild(d); return; }
+  const meta = m.meta || {};
+  if (m.kind === "system"){ const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq; d.textContent=m.text; list.appendChild(d); return; }
+  if (m.kind === "pass"){
+    const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq;
+    d.textContent=(NAMES[m.role]||m.role)+(meta.retrying ? " is answering again…" : " had nothing to add.");
+    if (!meta.retrying){ const r=document.createElement("button"); r.textContent="retry"; r.title="Ask "+(NAMES[m.role]||m.role)+" again"; r.onclick=()=>openRetry(m); d.appendChild(r); }
+    list.appendChild(d); return;
+  }
+  if (m.kind === "compare"){ list.appendChild(compareRow(m)); return; }
   const row = document.createElement("div"); const isUser = m.role === "user";
-  row.className = "row " + (isUser ? "user" : "ai");
-  const b = document.createElement("div"); b.className = "bubble" + (m.kind === "error" ? " error" : "");
+  row.className = "row " + (isUser ? "user" : "ai"); row.dataset.seq = m.seq;
+  const b = document.createElement("div");
+  b.className = "bubble" + (m.kind === "error" ? " error" : "") + (m.kind === "summary" ? " summary" : "") + (meta.retrying ? " retrying" : "");
   if (!isUser){
     const av = document.createElement("div"); av.className = "av " + m.role; av.textContent = INIT[m.role] || "?"; row.appendChild(av);
     const who = document.createElement("div"); who.className = "who " + m.role;
-    who.innerHTML = esc(NAMES[m.role] || m.role) + (m.meta && m.meta.mode === "cli" ? ' <span class="badge" title="CLI agent mode">CLI</span>' : "") + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(fmtMeta(m.meta))+'</span>';
+    who.innerHTML = esc(NAMES[m.role] || m.role) + (m.kind==="summary" ? ' <span class="badge" title="Sum up">SUM UP</span>' : "") + (meta.mode === "cli" ? ' <span class="badge" title="CLI agent mode">CLI</span>' : "") + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(meta.retrying ? "answering again…" : fmtMeta(meta))+'</span>';
     b.appendChild(who);
   }
   const body = document.createElement("div"); body.className = "body";
   if (m.kind === "error") body.textContent = m.text;
   else if (!(isUser && m.text === "(attachments)" && (m.attachments||[]).length)) body.innerHTML = md(m.text);
   b.appendChild(body);
+  if (isUser && meta.blind_test){ const t=document.createElement("div"); t.style.cssText="font-size:11.5px;opacity:.7;margin-top:4px"; t.textContent="Blind test · " + (NAMES[meta.blind_test]||meta.blind_test); b.appendChild(t); }
   if ((m.attachments||[]).length){
     const box = document.createElement("div"); box.className = "atts";
     for (const a of m.attachments){
@@ -1832,19 +2462,64 @@ function addMsg(m){
     }
     b.appendChild(box);
   }
+  const tools = document.createElement("div"); tools.className = "tools";
+  if (!isUser && !meta.retrying && ["msg","error","summary"].includes(m.kind)){
+    const r = document.createElement("button"); r.textContent = "↻"; r.title = "Retry: ask " + (NAMES[m.role]||m.role) + " again, optionally with another model or effort";
+    r.onclick = ()=>openRetry(m); tools.appendChild(r);
+  }
   if (m.kind !== "error"){
-    const c = document.createElement("button"); c.className = "copy"; c.textContent = "copy"; c.title = "Copy message";
+    const c = document.createElement("button"); c.textContent = "copy"; c.title = "Copy message";
     c.onclick = async ()=>{ try{ await navigator.clipboard.writeText(m.text); toast("Copied"); }catch(e){ toast("Copy failed"); } };
-    b.appendChild(c);
+    tools.appendChild(c);
+  }
+  if (tools.children.length) b.appendChild(tools);
+  if ((m.versions||[]).length){
+    const det = document.createElement("details"); det.className = "vers";
+    det.innerHTML = '<summary>' + m.versions.length + ' earlier version' + (m.versions.length > 1 ? "s" : "") + '</summary>' +
+      m.versions.map((v,i)=>'<div class="old"><div>'+esc("v" + (i+1) + (fmtMeta(v.meta) ? " · " + fmtMeta(v.meta) : ""))+'</div>' +
+        (v.kind === "pass" ? "<div>(had nothing to add)</div>" : v.kind === "error" ? '<div style="white-space:pre-wrap">'+esc(v.text)+'</div>' : '<div class="body">'+md(v.text)+'</div>') + '</div>').join("");
+    b.appendChild(det);
   }
   row.appendChild(b); list.appendChild(row);
 }
+function compareRow(m){
+  const meta = m.meta || {}, vs = meta.variants || [], order = meta.order || [0,1], vote = meta.vote;
+  const voted = vote !== null && vote !== undefined;
+  const row = document.createElement("div"); row.className = "row ai"; row.dataset.seq = m.seq;
+  row.innerHTML = '<div class="av '+esc(m.role)+'">'+(INIT[m.role]||"?")+'</div>';
+  const b = document.createElement("div"); b.className = "bubble cmpb";
+  b.innerHTML = '<div class="who '+esc(m.role)+'">'+esc(NAMES[m.role]||m.role)+' <span class="badge">BLIND TEST</span> <span class="m">'+(voted ? "settings revealed" : "which answer is better?")+'</span></div>';
+  const grid = document.createElement("div"); grid.className = "cmp";
+  order.forEach((vi, pos)=>{
+    const v = vs[vi] || {};
+    const card = document.createElement("div");
+    card.className = "ans" + (voted && vote === vi ? " win" : "") + (v.ok ? "" : " bad");
+    const setting = (v.model || v.used_model || "default model") + " · " + (v.effort || "default effort") + (v.secs != null ? " · " + v.secs + "s" : "");
+    card.innerHTML = '<h5>Answer ' + (pos+1) + (voted ? ' <span class="m">' + esc(setting) + (vote === vi ? " · your pick" : "") + '</span>' : "") + '</h5>' +
+      '<div class="body">' + (v.ok ? md(v.text) : esc(v.text)) + '</div>';
+    grid.appendChild(card);
+  });
+  b.appendChild(grid);
+  const votes = document.createElement("div"); votes.className = "votes";
+  if (!voted){
+    for (const [pick, lbl] of [["1","1 is better"],["2","2 is better"],["tie","Tie"]]){
+      const btn = document.createElement("button"); btn.className = "ghost"; btn.textContent = lbl;
+      btn.onclick = async ()=>{ try{ await api("POST","/api/vote",{seq:m.seq, pick}); kick(); }catch(e){ if (e.message!=="auth") toast(e.message); } };
+      votes.appendChild(btn);
+    }
+  } else {
+    votes.innerHTML = '<span class="hint">' + (vote === "tie" ? "You called it a tie." : "") + ' Totals are in Settings → Blind tests.</span>';
+  }
+  b.appendChild(votes);
+  row.appendChild(b);
+  return row;
+}
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with all three.</p></div>';
+  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other (▾ picks how many rounds). <b>Sum up</b> has one AI pull it together. <b>Blind test</b> sends your question to one AI at two settings and hides which is which. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with all three.</p></div>';
 }
 function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
 function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
-function setDrafts(drafts, typing){
+function setDrafts(drafts, typing, job){
   drafts = drafts || {};
   const order = (PANEL && PANEL.order) || ["gpt","gemini","claude"];
   const ids = order.filter(a => drafts[a] || (typing||[]).includes(a));
@@ -1858,29 +2533,41 @@ function setDrafts(drafts, typing){
       chips += '<span class="tchip '+a+'"><b>'+esc(NAMES[a])+'</b> '+esc(st)+' <span class="dots"><span></span><span></span><span></span></span></span>';
     }
   }
-  $("typing").innerHTML = rows + (chips ? '<div class="chips">'+chips+'</div>' : "");
+  $("typing").innerHTML = (job ? '<div class="jobline">'+esc(job)+'</div>' : "") + rows + (chips ? '<div class="chips">'+chips+'</div>' : "");
 }
 function nearBottom(){ const el=$("main"); return el.scrollHeight - el.scrollTop - el.clientHeight < 160; }
 function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
 function setBusy(b){
   busy = b;
   $("stopBtn").style.display = b ? "" : "none";
-  $("discussBtn").disabled = b; $("sendBtn").disabled = b; $("newBtn").disabled = b;
+  for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","cmpBtn","sendBtn","newBtn"]) $(id).disabled = b;
+  if (b) closeMenus();
 }
 
 async function poll(){
   if (polling) return; polling = true; clearTimeout(pollTimer);
   try{
     const s = await api("GET", "/api/state?since=" + since);
-    if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; $("list").innerHTML = ""; polling = false; return poll(); }
+    if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; $("list").innerHTML = ""; polling = false; return poll(); }
+    if (REV !== null && s.rev !== REV){      // a message changed in place (retry, vote): redraw, keep the scroll position
+      const keep = $("main").scrollTop;
+      REV = s.rev; since = 0; $("list").innerHTML = ""; polling = false;
+      await poll(); $("main").scrollTop = keep; return;
+    }
+    REV = s.rev;
     const stick = nearBottom();
     if (since === 0 && !s.messages.length) showEmpty();
     for (const m of s.messages) addMsg(m);
     since = s.seq;
     $("title").firstChild.nodeValue = s.title || "AI Group Chat";
     if (JSON.stringify(s.panel) !== JSON.stringify(PANEL)){ PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
-    setDrafts(s.drafts, s.typing); setBusy(s.busy);
+    if (s.busy && !busy && window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} }   // Android app: "Replies ready" notification
+    setDrafts(s.drafts, s.typing, s.job); setBusy(s.busy);
     if (stick) toBottom();
+    if (JUMP != null){
+      const el = document.querySelector('[data-seq="'+JUMP+'"]');
+      if (el){ JUMP = null; el.scrollIntoView({block:"center"}); el.classList.add("flash"); setTimeout(()=>el.classList.remove("flash"), 3200); }
+    }
     const streaming = Object.keys(s.drafts || {}).length > 0;
     pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : s.busy ? 700 : 2500);
   }catch(e){
@@ -2034,14 +2721,174 @@ async function send(){
   if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
   try{
     await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id), kids: KIDS});
-    ta.value = ""; autosize();
-    PENDING.forEach(f=>{ if (f.preview) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
+    clearComposer();
     kick();
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
-async function discuss(){
-  try{ await api("POST", "/api/discuss", {}); kick(); }catch(e){ if (e.message!=="auth") toast(e.message); }
+function clearComposer(){
+  const ta = $("input"); ta.value = ""; autosize();
+  PENDING.forEach(f=>{ if (f.preview && f.preview.startsWith("blob:")) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
 }
+
+/* ---------- split buttons: Keep discussing ▾ / Sum up ▾ ---------- */
+const ROUND_CHOICES = [[1,"1 round"],[2,"2 rounds"],[3,"3 rounds"],[5,"5 rounds"],[10,"10 rounds"],[0,"Unlimited (until Stop)"]];
+function closeMenus(){ document.querySelectorAll(".menu.open").forEach(m=>m.classList.remove("open")); }
+function toggleMenu(id){
+  const m = $(id), was = m.classList.contains("open");
+  closeMenus(); if (was) return;
+  m.classList.remove("flip"); m.classList.add("open");
+  if (m.getBoundingClientRect().right > innerWidth - 6) m.classList.add("flip");   // keep it on screen
+}
+function menuItem(checked, label, fn){
+  const b = document.createElement("button"); b.setAttribute("role","menuitemradio"); b.setAttribute("aria-checked", String(checked));
+  b.innerHTML = '<span class="chk">'+(checked ? "✓" : "")+'</span>'+esc(label);
+  b.onclick = e=>{ e.stopPropagation(); closeMenus(); fn(); };
+  return b;
+}
+function curRounds(){ const n = CFG ? CFG.discuss_rounds : 1; return (n === 0 || n > 0) ? n : 1; }
+function renderDiscuss(){
+  const n = curRounds();
+  $("discussBtn").textContent = "Keep discussing" + (n === 0 ? " ∞" : n > 1 ? " ×" + n : "");
+  $("discussBtn").title = n === 0 ? "The AIs keep answering each other until you press Stop or nobody has anything new"
+                                  : "The AIs answer each other for " + n + " round" + (n > 1 ? "s" : "");
+  const menu = $("discussMenu"); menu.innerHTML = '<div class="mh">Keep discussing for</div>';
+  for (const [v, lbl] of ROUND_CHOICES) menu.appendChild(menuItem(v === n, lbl, ()=>discuss(v)));
+}
+async function discuss(rounds){
+  const n = rounds === undefined ? curRounds() : rounds;
+  try{ await api("POST", "/api/discuss", {rounds: n}); if (CFG) CFG.discuss_rounds = n; renderDiscuss(); kick(); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+function curSummarizer(){ return (CFG && CFG.summary_agent) || "claude"; }
+function renderSum(){
+  const a = curSummarizer();
+  $("sumBtn").title = NAMES[a] + " sums up where the others agree and differ, then gives one answer";
+  const menu = $("sumMenu"); menu.innerHTML = '<div class="mh">Who sums up</div>';
+  for (const x of ["gpt","gemini","claude"]) menu.appendChild(menuItem(x === a, NAMES[x], ()=>sumUp(x)));
+}
+async function sumUp(aid){
+  const a = aid || curSummarizer();
+  try{ await api("POST", "/api/summary", {aid: a}); if (CFG) CFG.summary_agent = a; renderSum(); kick(); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+
+/* ---------- dialogs: Retry, Blind test ---------- */
+function openDlg(title, html){ closeMenus(); $("dlgTitle").textContent = title; $("dlgBody").innerHTML = html; $("dlgRoot").classList.add("open"); }
+function closeDlg(){ $("dlgRoot").classList.remove("open"); }
+function modelOptions(aid, current){
+  const models = (MODELS[aid] && MODELS[aid].models) || [];
+  let h = '<option value="">Default model</option>' + models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join("");
+  if (current && !models.some(m=>m.id === current)) h += '<option value="'+esc(current)+'">'+esc(current)+'</option>';
+  return h;
+}
+function fillEfforts(sel, aid, modelId, want){
+  const ef = effortsFor(aid, modelId);
+  sel.innerHTML = '<option value="">Default'+(ef.def ? " ("+esc(ef.def)+")" : "")+'</option>' + ef.list.map(e=>'<option value="'+esc(e)+'">'+esc(e)+'</option>').join("");
+  if (want && !ef.list.includes(want)) sel.insertAdjacentHTML("beforeend", '<option value="'+esc(want)+'">'+esc(want)+'</option>');
+  sel.value = want || "";
+  return ef.list;
+}
+function openRetry(m){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  const a = m.role, s = (PANEL && PANEL.agents[a]) || {model:"", effort:""};
+  openDlg("Retry " + (NAMES[a]||a),
+    '<p class="hint" style="margin:10px 0 4px">'+esc(NAMES[a]||a)+' answers again from the same point in the chat. The current reply stays as an earlier version.</p>' +
+    '<div class="field"><label for="rtModel">Model / version</label><select id="rtModel">'+modelOptions(a, s.model)+'</select></div>' +
+    '<div class="field"><label for="rtEffort">Reasoning effort</label><select id="rtEffort"></select></div>' +
+    '<div style="margin-top:12px"><button class="send" id="rtGo" style="height:40px">Retry</button></div>');
+  $("rtModel").value = s.model || "";
+  fillEfforts($("rtEffort"), a, s.model, s.effort);
+  $("rtModel").onchange = ()=>fillEfforts($("rtEffort"), a, $("rtModel").value, "");
+  $("rtGo").onclick = async ()=>{
+    try{ await api("POST","/api/retry",{seq:m.seq, model:$("rtModel").value, effort:$("rtEffort").value}); closeDlg(); kick(); }
+    catch(e){ if (e.message!=="auth") toast(e.message); }
+  };
+}
+function openCompare(){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  if (!$("input").value.trim() && !PENDING.length){ toast("Write the question to test in the message box first."); $("input").focus(); return; }
+  if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
+  const first = (PANEL && PANEL.order.find(a=>PANEL.agents[a].enabled)) || "gpt";
+  const side = k=>'<div><div class="sec" style="margin-top:6px">Setting '+k.toUpperCase()+'</div><div class="field"><label for="cmpM'+k+'">Model</label><select id="cmpM'+k+'"></select></div><div class="field"><label for="cmpE'+k+'">Effort</label><select id="cmpE'+k+'"></select></div></div>';
+  openDlg("Blind test",
+    '<p class="hint" style="margin:10px 0 4px">Your message goes to one AI twice, with two settings. You see Answer 1 and Answer 2 without labels, pick the better one, and then the settings are revealed. Blind tests run read-only.</p>' +
+    '<div class="field"><label for="cmpAi">AI</label><select id="cmpAi">'+["gpt","gemini","claude"].map(a=>'<option value="'+a+'">'+NAMES[a]+'</option>').join("")+'</select></div>' +
+    '<div class="grid2">' + side("a") + side("b") + '</div>' +
+    '<div style="margin-top:12px"><button class="send" id="cmpGo" style="height:40px">Run blind test</button></div>');
+  const fill = ()=>{
+    const a = $("cmpAi").value, s = PANEL.agents[a];
+    for (const k of ["a","b"]){ $("cmpM"+k).innerHTML = modelOptions(a, s.model); $("cmpM"+k).value = s.model || ""; }
+    const list = fillEfforts($("cmpEa"), a, s.model, s.effort);
+    fillEfforts($("cmpEb"), a, s.model, list.length ? list[list.length-1] : "");   // default: same model, top effort
+    if ($("cmpEa").value === $("cmpEb").value && list.length > 1) $("cmpEa").value = list[0];
+  };
+  $("cmpAi").value = first; fill();
+  $("cmpAi").onchange = fill;
+  for (const k of ["a","b"]) $("cmpM"+k).onchange = ()=>fillEfforts($("cmpE"+k), $("cmpAi").value, $("cmpM"+k).value, "");
+  $("cmpGo").onclick = async ()=>{
+    const body = {text: $("input").value.trim(), attachments: PENDING.map(f=>f.id), kids: KIDS, aid: $("cmpAi").value,
+                  a: {model: $("cmpMa").value, effort: $("cmpEa").value}, b: {model: $("cmpMb").value, effort: $("cmpEb").value}};
+    try{ await api("POST", "/api/compare", body); closeDlg(); clearComposer(); kick(); }
+    catch(e){ if (e.message!=="auth") toast(e.message); }
+  };
+}
+
+/* ---------- search ---------- */
+let searchTimer = null;
+function openSearch(){ closeMenus(); $("searchRoot").classList.add("open"); setTimeout(()=>$("searchIn").focus(), 60); }
+function closeSearch(){ $("searchRoot").classList.remove("open"); }
+async function runSearch(){
+  const q = $("searchIn").value.trim();
+  if (q.length < 2){ $("hits").innerHTML = ""; $("searchInfo").textContent = q ? "Type at least 2 characters." : ""; return; }
+  try{
+    const d = await api("GET", "/api/search?q=" + encodeURIComponent(q));
+    if (q !== $("searchIn").value.trim()) return;   // a newer search is on its way
+    const n = d.hits.length;
+    $("searchInfo").textContent = n ? (n >= 50 ? "50+ matches" : n + (n > 1 ? " matches" : " match")) : "No matches.";
+    const re = new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig");
+    $("hits").innerHTML = "";
+    for (const h of d.hits){
+      const li = document.createElement("li");
+      const who = h.role === "user" ? (CFG.user_name || "You") : h.role === "title" ? "Thread title" : (NAMES[h.role] || h.role);
+      const when = h.ts ? new Date(h.ts*1000).toLocaleDateString() : "";
+      li.innerHTML = '<b>'+esc(h.title)+'</b><span>'+esc(who)+(when ? " · " + esc(when) : "")+': '+esc(h.snippet).replace(re, s=>'<mark>'+s+'</mark>')+'</span>';
+      li.onclick = ()=>jumpTo(h);
+      $("hits").appendChild(li);
+    }
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+async function jumpTo(h){
+  if (h.chat !== chatId){
+    try{ await api("POST", "/api/open", {id: h.chat}); }catch(e){ toast("Can't switch threads while the AIs are replying."); return; }
+  }
+  JUMP = h.seq; closeSearch(); closeSheet(); kick();
+}
+
+/* ---------- blind-test totals ---------- */
+async function loadBlindStats(){
+  try{
+    const d = await api("GET", "/api/blindtests");
+    const box = $("btStats");
+    if (!d.groups.length){ box.textContent = "No blind tests yet. Write a question, then tap Blind test."; return; }
+    box.innerHTML = d.groups.map(g=>'<div class="agentbox"><b>'+esc(NAMES[g.aid]||g.aid)+'</b> · '+g.tests+' test'+(g.tests > 1 ? "s" : "")+
+      '<div class="stat">'+g.settings.map(s=>esc(s)+": "+g.wins[s]+" win"+(g.wins[s] === 1 ? "" : "s")).join("\n")+(g.ties ? "\nTies: " + g.ties : "")+'</div></div>').join("");
+  }catch(e){}
+}
+
+/* ---------- Android app: files and text shared into the app ---------- */
+window.aigcShared = function(p){
+  try{
+    p = p || {};
+    if (p.text){ const ta = $("input"); ta.value = (ta.value ? ta.value + "\n" : "") + p.text; autosize(); }
+    for (const f of (p.files || [])){
+      if (PENDING.length >= 6){ toast("Up to 6 attachments per message."); break; }
+      PENDING.push({id: f.id, name: f.name, kind: f.kind, size: f.size, uploading: false, preview: f.kind === "image" ? fileUrl(f.id) : ""});
+    }
+    renderPending();
+    if ((p.errors || []).length) toast(p.errors.join(" · "));
+    $("input").focus();
+  }catch(e){}
+};
 function autosize(){ const ta=$("input"); ta.style.height="auto"; ta.style.height=Math.min(ta.scrollHeight, innerHeight*0.4)+"px"; }
 
 /* ---------- settings ---------- */
@@ -2061,7 +2908,7 @@ async function saveMemory(){
     toast("Memory saved."); loadMemory();
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
-function openSheet(){ $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); }
+function openSheet(){ closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadBlindStats(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
 function statLine(aid){
   const x = (CFG.health||{})[aid];
@@ -2074,6 +2921,7 @@ function statLine(aid){
 function renderSettings(){
   $("userName").value = CFG.user_name; $("mode").value = CFG.mode; $("style").value = CFG.style; $("timeout").value = CFG.timeout_sec;
   $("memOn").checked = CFG.memory_on !== false; $("memKw").value = (CFG.memory_keywords||[]).join(", ");
+  $("memoAgent").value = CFG.memo_agent || "claude";
   $("ver").textContent = "v" + CFG.version;
   $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
   const box = $("clis"); box.innerHTML = "";
@@ -2088,7 +2936,7 @@ function renderSettings(){
   });
 }
 async function saveCfg(patch){
-  try{ CFG = await api("POST", "/api/config", patch); renderSettings(); renderLineup(); }
+  try{ CFG = await api("POST", "/api/config", patch); renderSettings(); renderLineup(); renderDiscuss(); renderSum(); }
   catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 async function checkHealth(){
@@ -2120,7 +2968,18 @@ async function newChat(){
 async function init(){
   if (!TOKEN){ lockScreen(); return; }
   try{ CFG = await api("GET", "/api/config"); }catch(e){ if (e.message!=="auth") toast(e.message); return; }
-  $("sendBtn").onclick = send; $("discussBtn").onclick = discuss;
+  $("sendBtn").onclick = send;
+  $("discussBtn").onclick = ()=>discuss();
+  $("discussArrow").onclick = e=>{ e.stopPropagation(); renderDiscuss(); toggleMenu("discussMenu"); };
+  $("sumBtn").onclick = ()=>sumUp();
+  $("sumArrow").onclick = e=>{ e.stopPropagation(); renderSum(); toggleMenu("sumMenu"); };
+  $("cmpBtn").onclick = openCompare;
+  document.addEventListener("click", e=>{ if (!e.target.closest(".split")) closeMenus(); });
+  $("searchBtn").onclick = openSearch; $("closeSearch").onclick = closeSearch; $("searchScrim").onclick = closeSearch;
+  $("searchIn").addEventListener("input", ()=>{ clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
+  $("dlgClose").onclick = closeDlg; $("dlgScrim").onclick = closeDlg;
+  $("memoAgent").onchange = e=>saveCfg({memo_agent: e.target.value});
+  renderDiscuss(); renderSum();
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
   $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
   $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat;
@@ -2147,7 +3006,7 @@ async function init(){
   const move = dir=>{ const o = PANEL.order.slice(); const i = o.indexOf(pickAid), j = i+dir; if (j<0||j>=o.length) return; [o[i],o[j]]=[o[j],o[i]]; setPanel({order:o}); };
   $("pkUp").onclick = ()=>move(-1); $("pkDown").onclick = ()=>move(1);
   $("pkRefresh").onclick = ()=>{ $("pkSrc").textContent = "refreshing…"; loadModels(true); };
-  document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closePicker(); closeSheet(); } });
+  document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); } });
   const ta = $("input");
   $("clipBtn").onclick = ()=>$("fileIn").click();
   $("fileIn").onchange = e=>{ addFiles(e.target.files); e.target.value = ""; };

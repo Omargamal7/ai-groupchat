@@ -123,6 +123,26 @@ Edit it in Settings > Shared memory.
 - The file is plain text on your device and is never uploaded anywhere except inside each AI's prompt.
 - Keep it short: it is resent with every reply, so it counts against your plan limits like any other text.
 
+## Rounds, Sum up, Retry, Blind test, Search, long threads (v1.6)
+
+- **Keep discussing ▾**: a split button. Click it to run your last choice again; the ▾ arrow picks 1, 2, 3, 5 or 10
+  rounds, or **Unlimited**. Unlimited keeps going until you press Stop, or until a round where nobody replies
+  (everyone passes or errors). It keeps running if you leave the app, and every round uses your plan limits.
+- **Sum up ▾**: one AI (pick it with ▾) writes **Agree / Differ / Answer** for everything since your last message.
+  Sum up never uses tools or web search.
+- **Retry (↻ on any AI reply)**: that AI answers again from the same point in the chat, optionally with another
+  model or effort. The old reply is kept under "earlier versions". Passes ("had nothing to add") can be retried too.
+- **Blind test**: the question in the message box goes to one AI twice, with two settings (model and/or effort).
+  You see Answer 1 and Answer 2 in random order, pick the better one (or Tie), then the settings are revealed.
+  Votes go to `~/.ai-groupchat/blindtests.json`; totals per setting pair are in Settings → Blind tests. Blind tests
+  always run read-only, even with Full access on, so nothing gets done twice.
+- **Search** (magnifier in the header): every thread's messages, blind-test answers, attachment names and titles.
+  Tapping a hit opens the thread and scrolls to the message.
+- **Long threads**: each AI sees about the last 16,000 characters. Older messages used to be cut off; now one AI
+  (Settings → "When a thread gets long", default Claude) condenses them into a running summary that heads the
+  history. It runs in the background, at low effort with no tools, once about 3,000 more characters have dropped
+  out. Choose "Just drop the older part" to turn it off.
+
 ## On Android: one-tap launcher and the app
 
 Android can stop Termux, and the chat server stops with it. Both of these bring it back by themselves.
@@ -131,6 +151,8 @@ Android can stop Termux, and the chat server stops with it. Both of these bring 
 opens the chat with its token. It also takes Termux's wake lock: Termux's service only shuts itself down when no
 wake lock, session or task is held ([TermuxService.java](https://github.com/termux/termux-app/blob/master/app/src/main/java/com/termux/app/TermuxService.java)),
 so Android stops clearing Termux as an idle app. Run `launch.sh --print` to get the URL instead of opening it.
+It also restarts Desktop Commander's keep-alive loop (`~/.termux/boot/10-dc-remote`, which Termux:Boot only runs
+at boot) when that loop isn't running, so opening the chat after Termux was stopped brings DC back too.
 Don't start `groupchat.py` by hand while it's already running: the second copy fails to bind the port and
 overwrites `~/ai-groupchat.log`.
 
@@ -151,6 +173,12 @@ the AIs itself, because their CLIs and logins live in Termux. When it can't reac
 come back to it, or when a page load fails), it asks Termux to run `launch.sh --print` through Termux's
 [RUN_COMMAND intent](https://github.com/termux/termux-app/wiki/RUN_COMMAND-Intent) and loads the URL it prints.
 File uploads use Android's picker; exports go to Downloads; links in replies open in your browser.
+
+- **Share into the app**: share photos, PDFs, files or text from any app (WhatsApp, Gallery, Files…) to
+  **AI Group Chat**. Files are uploaded and attached to the message box, text is added to it, ready to send.
+- **"Replies ready" notification**: when the AIs start replying, a small foreground service polls the server
+  (its notification shows progress such as "Round 2 of 5"). When they finish and the app isn't on screen, you get
+  "Replies ready"; tap it to open the chat. Needs the notification permission (asked once).
 
 - Needs `allow-external-apps = true` in `~/.termux/termux.properties`, and the app's
   "Run commands in Termux environment" permission (it asks on first start).

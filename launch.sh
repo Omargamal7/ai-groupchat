@@ -8,7 +8,11 @@
 #   launch.sh --print   start if needed, then print the chat URL instead of opening it
 #                       (the Android app runs this through Termux's RUN_COMMAND intent)
 #
-# Optional overrides (used for testing): GC_PORT, AI_GROUPCHAT_HOME, GC_LOG, GC_NO_OPEN=1
+# It also brings Desktop Commander back: if its keep-alive loop (~/.termux/boot/10-dc-remote, started
+# by Termux:Boot only at boot) isn't running because Termux was stopped, it starts that loop again.
+#
+# Optional overrides (used for testing): GC_PORT, AI_GROUPCHAT_HOME, GC_LOG, GC_NO_OPEN=1,
+# GC_DC_LOOP (path of the Desktop Commander loop script; empty = don't touch it)
 
 [ "$1" = "--print" ] && GC_NO_OPEN=1
 
@@ -23,6 +27,14 @@ probe() { curl -s -o /dev/null -m 3 "$BASE/"; }   # exit 0 = up, 7 = nothing lis
 # Holding Termux's wake lock keeps its service running, so Android doesn't clear Termux
 # (and the server with it) as an idle app.
 termux-wake-lock 2>/dev/null
+
+# Desktop Commander: restart its keep-alive loop if Termux was stopped since boot. The loop itself
+# checks whether Desktop Commander is already running before starting it, so this never doubles it.
+DC_LOOP="${GC_DC_LOOP-$HOME/.termux/boot/10-dc-remote}"
+if [ -n "$DC_LOOP" ] && [ -f "$DC_LOOP" ] && ! pgrep -f "$DC_LOOP" >/dev/null 2>&1; then
+  echo "$(date '+%F %T') launcher: Desktop Commander loop not running, starting it" >&2
+  setsid nohup sh "$DC_LOOP" >/dev/null 2>&1 < /dev/null &
+fi
 
 probe; rc=$?
 if [ "$rc" -eq 7 ]; then
