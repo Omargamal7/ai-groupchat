@@ -110,3 +110,15 @@ Settings → **CLIs & sign-in** shows the path, version and sign-in state of eac
 - Claude Code tool names and permissions (`WebSearch`, `WebFetch`): code.claude.com/docs/en/tools-reference
 - Each AI receives the newest ~16,000 characters of the thread (`history_chars` in `~/.ai-groupchat/config.json`).
 - Python 3.9+ with the standard library only; there's nothing to `pip install`. Tested on Linux with the real Codex and Claude Code CLIs plus stand-in CLIs. Windows and macOS are untested.
+
+## Shared memory (v1.5)
+
+One notes file, `~/.ai-groupchat/memory.md`, is sent to GPT, Gemini and Claude with every reply, in every thread.
+Edit it in Settings > Shared memory.
+
+- `## ALWAYS`: sent with every reply.
+- `## KIDS`: sent only when your latest message contains one of the keywords (editable in Settings), or when the
+  **Kids notes** button under the composer is set to **On**. Cycle it Auto / On / Off per message.
+- Switch the whole feature off with the checkbox in Settings. File limit: 20,000 characters.
+- The file is plain text on your device and is never uploaded anywhere except inside each AI's prompt.
+- Keep it short: it is resent with every reply, so it counts against your plan limits like any other text.
