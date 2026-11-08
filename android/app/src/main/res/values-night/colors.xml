@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Match the web UI's --bg (dark). -->
+    <!-- Same background colour as the web UI (dark). -->
     <color name="bg">#16171A</color>
     <color name="fg">#E8E6E3</color>
 </resources>
