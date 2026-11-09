@@ -143,18 +143,26 @@ Edit it in Settings > Shared memory.
   history. It runs in the background, at low effort with no tools, once about 3,000 more characters have dropped
   out. Choose "Just drop the older part" to turn it off.
 
-## Full access: one AI at a time, with a changed-files note (v1.6.1)
+## Full access for all three, Goal / Steering, team rules (v1.7)
 
-- **Only turns addressed to one AI get Full access.** When a message, a Keep discussing round or a retry goes to a
-  single AI (`@claude …`, or a thread with only one AI on), that AI gets Full access as before. Any turn that goes to
-  several AIs runs with the normal read-only setup instead (the same flags as with Full access off), and the AIs are
-  told why. So three AIs can no longer edit the same folder in one round.
-- **Changed-files note.** Before and after every Full access turn the app lists the working folder (`lstat`, up to
-  5,000 entries, `.git` not walked into) and adds a line such as *"Files changed in … during Claude's turn: created
-  notes.md; modified db.py."* The next AIs see that line in their history. It costs no AI call.
+- **Full access applies to every turn again.** With Full access on, all three AIs get the same full tool access on
+  every turn: messages to one AI (`@claude …`), messages to the whole room, Keep discussing rounds and retries.
+  With it off, the normal read-only setup applies. (v1.6.1 kept turns that went to several AIs read-only; that
+  limit is gone.) Exceptions that stay read-only on purpose: **Sum up** and **Blind test**.
+- **Changed-files note on every Full access turn.** Before and after each Full access turn the app lists the working
+  folder (`lstat`, up to 5,000 entries, `.git` not walked into) and adds a line such as *"Files changed in … during
+  Claude's turn: created notes.md; modified db.py."* The next AIs see that line in their history. It costs no AI call.
   Limits: only the working folder is checked (changes elsewhere on the device aren't listed); the line says "during
-  the turn", since anything else on the device could have touched the folder; nothing is kept if the app restarts
-  mid-turn.
+  the turn", since anything else on the device could have touched the folder (in Parallel mode the AIs run at the
+  same time, so one AI's note can include another's changes); nothing is kept if the app restarts mid-turn.
+- **Goal and Steering** (two one-line boxes pinned under the header, per thread, saved in the thread file). Save with
+  the button or Enter, Clear empties it, Esc undoes unsaved typing. When set, they go near the top of every AI's
+  prompt, outside the ~16,000-character chat history, so they never scroll off:
+  *"Current goal (guidance only, Omar can change direction anytime): …"* and *"Current steering: …"*.
+  New threads start with both empty. Each is kept on one line, up to 1,000 characters.
+- **Team operating rules.** Every AI turn's prompt now ends with a fixed *TEAM OPERATING RULES (STRICT)* block:
+  high-trust lab (no security lectures unless asked), coordinate before editing on group turns, no echoing,
+  pass aggressively, verify or say it's unverified. On Sum up turns the AI is told PASS doesn't apply.
 
 ## On Android: one-tap launcher and the app
 

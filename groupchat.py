@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -209,6 +209,14 @@ def clean_panel(p) -> dict:
     return out
 
 
+BRIEF_MAX = 1000   # Goal / Steering: one line each
+
+
+def clean_brief(v) -> str:
+    """Goal / Steering value: a string on one line (whitespace collapsed), at most BRIEF_MAX characters."""
+    return re.sub(r"\s+", " ", v if isinstance(v, str) else "").strip()[:BRIEF_MAX]
+
+
 def write_support_files():
     """Codex normal-mode base instructions and the two read-only Antigravity agents."""
     pdir = APP_DIR / "prompts"
@@ -257,6 +265,8 @@ class Chat:
         self.panel = clean_panel(panel)
         self.rev = 0      # bumped when an existing message changes (retry, vote) so the UI redraws the thread
         self.memo = {}    # {"upto": seq, "text": ...}: summary of older messages that no longer fit the history
+        self.goal = ""      # what we are building or solving right now (sent with every turn, outside the history cap)
+        self.steering = ""  # how the AIs should behave or coordinate right now (optional)
 
     def find(self, seq):
         for m in self.messages:
@@ -281,6 +291,7 @@ class Chat:
     def save(self) -> None:
         atomic_write_json(self.path, {"id": self.id, "title": self.title, "created": self.created,
                                       "seq": self.seq, "rev": self.rev, "memo": self.memo,
+                                      "goal": self.goal, "steering": self.steering,
                                       "panel": self.panel, "messages": self.messages})
 
     @classmethod
@@ -298,6 +309,8 @@ class Chat:
         c.seq = d.get("seq", len(c.messages))
         c.rev = int(d.get("rev") or 0)
         c.memo = d.get("memo") if isinstance(d.get("memo"), dict) else {}
+        c.goal = clean_brief(d.get("goal"))
+        c.steering = clean_brief(d.get("steering"))
         return c
 
 
@@ -1119,18 +1132,32 @@ def memo_prompt(user, old_summary, backlog_text):
     return rules, convo
 
 
-def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None):
+TEAM_RULES = """TEAM OPERATING RULES (STRICT):
+1. HIGH-TRUST LAB ENVIRONMENT: This workspace is backed up and intentionally runs with full access when enabled. Never lecture on sandboxes, permissions, security risks, or theoretical edge cases unless Omar explicitly asks for a security audit.
+2. COORDINATE, DON'T COLLIDE: On group turns, discuss and plan first—do not edit files or run mutating commands unannounced. Only edit files when Omar addresses you directly (@name) or after the group explicitly agrees you are the builder for that step. Before editing, state the target file path in one line.
+3. NO ECHOING OR BICKERING: Never reply just to agree, summarize what another AI said, or add minor caveats. Speak only if you are answering Omar directly, adding a net-new idea, or fixing a proven blocker.
+4. AGGRESSIVE PASSING: Once a concrete plan is reached, or if another AI already covered your point, output only PASS.
+5. VERIFY OR ASK, NEVER GUESS: Do not guess file contents, CLI flags, or system state from memory. If a fact requires checking and you have not run a tool to verify it, state that it is unverified in one short clause and move on."""
+
+
+def brief_lines(goal, steering):
+    """Goal / Steering lines for the top of the prompt (kept out of the rolling history, so they never scroll off)."""
+    out = []
+    if clean_brief(goal):
+        out.append(f"Current goal (guidance only, Omar can change direction anytime): {clean_brief(goal)}")
+    if clean_brief(steering):
+        out.append(f"Current steering: {clean_brief(steering)}")
+    return "\n".join(out)
+
+
+def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering=""):
     me = AGENT_META[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [f"{AGENT_META[a]['name']} ({AGENT_META[a]['company']})" for a in panel["order"] if panel["agents"][a]["enabled"]]
-    if panel.get("full_held"):
-        tool_rule = (f"- Full access is on in this thread, but only for turns where {user} addresses one assistant. This turn "
-                     "goes to several of you, so you are read-only: do not run commands or change files (reading files "
-                     "with read-only tools, where you have them, is fine). If something "
-                     f"should be changed, say what, and {user} can ask one of you to do it.")
-    elif panel.get("full"):
-        tool_rule = (f"- FULL ACCESS is on: you run directly on {user}'s device and may run shell commands and create or edit "
-                     f"files when {user} asks you to. Working folder: {cwd}. Only act when asked, and say exactly what you did.")
+    if panel.get("full"):
+        tool_rule = (f"- FULL ACCESS is on for every assistant in this thread: you run directly on {user}'s device and may run "
+                     f"shell commands and create or edit files. Working folder: {cwd}. Follow the team operating rules below "
+                     "on when to act, and say exactly what you did.")
     elif panel["agents"][aid]["mode"] == "cli":
         where = f"the folder {cwd}" if panel.get("workdir") else "an empty working folder"
         tool_rule = (f"- You are running as a command-line agent with read-only access to {where}. When it helps answer, "
@@ -1143,10 +1170,12 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
         att_rule = ("- Files the user attached appear in the chat with their saved paths; their text is included where possible. "
                     + ("The attached images are included with this message." if aid == "gpt" else
                        "Open attached images or PDFs with your file-reading tool when you need them.") + "\n")
+    brief = brief_lines(goal, steering)
     system = (
         f"You are {me}, one of the AI assistants in a live group chat.\n"
         f"Participants: {user} (the human who owns this chat) and these AI assistants: {', '.join(active)}.\n"
-        "Rules:\n"
+        + (brief + "\n" if brief else "")
+        + "Rules:\n"
         f"- Write only your own next message as {me}. Never write lines for anyone else and don't start with your name.\n"
         "- Talk naturally, like a group chat. Agree, disagree, correct, or build on what the others said and mention them by name "
         "when you do. Don't repeat points someone already made.\n"
@@ -1154,7 +1183,9 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
         f"{tool_rule}\n"
         f"{att_rule}"
         + ("" if kind == "summary" else "- If you genuinely have nothing to add, reply with exactly: PASS")
-    ).rstrip()
+    ).rstrip() + "\n\n" + TEAM_RULES
+    if kind == "summary":
+        system += f"\n(This turn is a Sum up that {user} asked for: write the summary; PASS doesn't apply here.)"
     mem = memory_block(cfg, history, user)
     if mem:
         system += "\n\n" + mem
@@ -1349,12 +1380,10 @@ class App:
             self.drafts[aid] = {"text": "", "status": "starting", "since": time.time()}
             panel = copy.deepcopy(chat.panel)
             memo = dict(chat.memo or {})
+            goal, steering = chat.goal, chat.steering
         over = dict(over or {})
         if "full" in over:
             panel["full"] = bool(over.pop("full"))
-        if over.pop("shared", False) and panel.get("full"):
-            # several AIs in this turn: Full access applies only to turns addressed to one AI
-            panel["full"], panel["full_held"] = False, True
         panel["agents"][aid].update({k: v for k, v in over.items() if k in panel["agents"][aid]})
         cfg = self.cfg
         binp = resolve_bin(aid, cfg)
@@ -1371,7 +1400,7 @@ class App:
         elif folder_err:
             res = {"ok": False, "error": folder_err, "meta": {}}
         else:
-            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo)
+            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering)
             before = snapshot_dir(cwd) if sel["full"] else None
             res = RUNNERS[aid](self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
                                Draft(self, aid), att)
@@ -1399,9 +1428,9 @@ class App:
         if text:
             chat.add("system", text, kind="files", meta={"after": aid})
 
-    def _one(self, chat, aid, history, kind, shared=False):
+    def _one(self, chat, aid, history, kind):
         """One AI's turn in a round. Returns 'ok', 'pass', 'error' or 'stopped'."""
-        res, meta, partial = self._run_agent(chat, aid, history, kind, {"shared": True} if shared else None)
+        res, meta, partial = self._run_agent(chat, aid, history, kind)
         meta["turn"] = kind
         with self.state_lock:
             if self.runner.cancel.is_set() and not res.get("ok"):
@@ -1422,13 +1451,12 @@ class App:
             return outcome
 
     def _round_once(self, chat, responders, kind):
-        shared = len(responders) > 1        # several AIs: nobody gets Full access this round
         if self.cfg.get("mode") == "parallel":
             snapshot = list(chat.messages)
             out = {}
 
             def work(a):
-                out[a] = self._one(chat, a, snapshot, kind, shared)
+                out[a] = self._one(chat, a, snapshot, kind)
 
             threads = [threading.Thread(target=work, args=(a,), daemon=True) for a in responders]
             for t in threads:
@@ -1440,7 +1468,7 @@ class App:
         for a in responders:
             if self.runner.cancel.is_set():
                 break
-            outs.append(self._one(chat, a, list(chat.messages), kind, shared))
+            outs.append(self._one(chat, a, list(chat.messages), kind))
         return outs
 
     def _turn(self, chat, responders, kind, rounds):
@@ -1710,6 +1738,16 @@ class App:
             self.chat.save()
             return self.chat.panel
 
+    def update_brief(self, body):
+        """Set this thread's Goal and/or Steering (empty string clears)."""
+        with self.state_lock:
+            if "goal" in body:
+                self.chat.goal = clean_brief(body["goal"])
+            if "steering" in body:
+                self.chat.steering = clean_brief(body["steering"])
+            self.chat.save()
+            return {"goal": self.chat.goal, "steering": self.chat.steering}
+
     # -- background checks
     def check_health(self):
         if self.health_busy:
@@ -1772,7 +1810,7 @@ class App:
             msgs = [m for m in c.messages if m["seq"] > since]
             return {"chat_id": c.id, "title": c.title, "seq": c.seq, "rev": c.rev, "messages": msgs,
                     "busy": self.busy, "job": self.job, "typing": list(self.typing), "panel": c.panel,
-                    "memo": bool((c.memo or {}).get("text")),
+                    "memo": bool((c.memo or {}).get("text")), "goal": c.goal, "steering": c.steering,
                     "drafts": {a: {"text": d["text"], "status": d["status"], "secs": round(time.time() - d["since"])}
                                for a, d in self.drafts.items()}}
 
@@ -2048,6 +2086,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if u.path == "/api/panel":
             return self._send(200, {"panel": APP.update_panel(body)})
+        if u.path == "/api/brief":
+            for k in ("goal", "steering"):
+                if k in body and not isinstance(body[k], str):
+                    return self._send(400, {"error": f"{k} must be a string"})
+            return self._send(200, APP.update_brief(body))
         if u.path == "/api/config":
             try:
                 APP.update_cfg(body)
@@ -2161,6 +2204,15 @@ header.top h1 small{display:block;font-weight:400;color:var(--muted);font-size:1
 .iconbtn{border:1px solid var(--line);background:transparent;border-radius:10px;padding:6px 10px;font-size:13px}
 .iconbtn:hover{background:var(--soft)}
 main{flex:1;overflow-y:auto;padding:16px 12px 8px}
+/* Goal / Steering bar, pinned under the header */
+.brief{border-bottom:1px solid var(--line);background:var(--panel);padding:6px 12px}
+.brief .wrap{display:flex;flex-direction:column;gap:4px}
+.brief .bl{display:flex;align-items:center;gap:6px;min-width:0}
+.brief label{flex:none;width:66px;font-size:12px;font-weight:650;color:var(--muted)}
+.brief input{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:13.5px;padding:3px 8px}
+.brief input.dirty{border-color:var(--accent)}
+.brief button{flex:none;border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:8px;padding:3px 8px;font-size:12px}
+.brief button:disabled{opacity:.45}
 .wrap{max-width:820px;margin:0 auto}
 .empty{color:var(--muted);text-align:center;margin:10vh auto 0;max-width:470px}
 .empty h2{color:var(--ink);font-size:20px;margin:0 0 6px}
@@ -2334,6 +2386,10 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
   <button class="iconbtn" id="newBtn" title="New thread with the same lineup">New</button>
   <button class="iconbtn" id="setBtn" title="Settings">Settings</button>
 </header>
+<div class="brief" id="brief"><div class="wrap">
+  <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
+  <div class="bl"><label for="steerIn">Steering</label><input id="steerIn" maxlength="1000" placeholder="How the AIs should behave or coordinate right now (optional)" enterkeyhint="done"><button id="steerSave">Save</button><button id="steerClear">Clear</button></div>
+</div></div>
 <main id="main"><div class="wrap" id="list"></div><div class="wrap"><div class="typing" id="typing"></div></div></main>
 <footer>
   <div class="wrap">
@@ -2665,6 +2721,7 @@ async function poll(){
     since = s.seq;
     $("title").firstChild.nodeValue = s.title || "AI Group Chat";
     if (JSON.stringify(s.panel) !== JSON.stringify(PANEL)){ PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
+    renderBrief(s);
     if (s.busy && !busy && window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} }   // Android app: "Replies ready" notification
     setDrafts(s.drafts, s.typing, s.job); setBusy(s.busy);
     if (stick) toBottom();
@@ -2709,8 +2766,8 @@ function renderLineup(){
   box.appendChild(seg);
   const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
   fa.textContent = PANEL.full ? "Full access" : "Read-only";
-  fa.title = "Full access lets an AI run commands and edit files on this device when you address it alone (@name). Turns that go to several AIs stay read-only.";
-  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Turn on Full access in this thread? When you address one AI alone (for example @claude), it can run commands and edit files on this device without asking. Messages to several AIs stay read-only.")) return; setPanel({full: !PANEL.full}); };
+  fa.title = "Full access lets all three AIs run commands and edit files on this device on every turn in this thread";
+  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking.")) return; setPanel({full: !PANEL.full}); };
   box.appendChild(fa);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
@@ -2724,6 +2781,36 @@ function renderLineup(){
   });
   $("input").placeholder = "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
   $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? "Parallel" : "Sequential";
+}
+/* ---------- Goal / Steering (per thread) ---------- */
+let BRIEF = {goal:"", steering:""}, BRIEF_CHAT = null;
+const BRIEF_IN = {goal:"goalIn", steering:"steerIn"};
+function briefButtons(k){
+  const el = $(BRIEF_IN[k]), dirty = el.value.trim() !== (BRIEF[k] || "");
+  el.classList.toggle("dirty", dirty);
+  $(k === "goal" ? "goalSave" : "steerSave").disabled = !dirty;
+  $(k === "goal" ? "goalClear" : "steerClear").disabled = !el.value && !BRIEF[k];
+}
+function renderBrief(s){
+  const newChat = s.chat_id !== BRIEF_CHAT;
+  BRIEF_CHAT = s.chat_id;
+  for (const k of ["goal","steering"]){
+    const el = $(BRIEF_IN[k]), val = s[k] || "";
+    // keep what you're typing unless the thread changed
+    if (newChat || (document.activeElement !== el && !el.classList.contains("dirty"))) el.value = val;
+    BRIEF[k] = val; briefButtons(k);
+  }
+}
+async function saveBrief(k, val){
+  try{ const d = await api("POST", "/api/brief", {[k]: val}); BRIEF = d; $(BRIEF_IN[k]).value = d[k]; briefButtons(k); toast(k === "goal" ? (d.goal ? "Goal saved" : "Goal cleared") : (d.steering ? "Steering saved" : "Steering cleared")); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+for (const k of ["goal","steering"]){
+  const el = $(BRIEF_IN[k]);
+  el.oninput = ()=>briefButtons(k);
+  el.onkeydown = e=>{ if (e.key === "Enter"){ e.preventDefault(); saveBrief(k, el.value); } else if (e.key === "Escape"){ el.value = BRIEF[k] || ""; briefButtons(k); } };
+  $(k === "goal" ? "goalSave" : "steerSave").onclick = ()=>saveBrief(k, el.value);
+  $(k === "goal" ? "goalClear" : "steerClear").onclick = ()=>saveBrief(k, "");
 }
 async function setPanel(patch){
   try{ const d = await api("POST", "/api/panel", patch); PANEL = d.panel; renderLineup(); if (pickAid) renderPicker(); }
