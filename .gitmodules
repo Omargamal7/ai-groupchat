@@ -7,3 +7,6 @@
 [submodule "imports/goose"]
 	path = imports/goose
 	url = https://github.com/aaif-goose/goose.git
+[submodule "imports/hermes-agent"]
+	path = imports/hermes-agent
+	url = https://github.com/NousResearch/hermes-agent.git
