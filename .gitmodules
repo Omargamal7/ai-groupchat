@@ -10,3 +10,6 @@
 [submodule "imports/hermes-agent"]
 	path = imports/hermes-agent
 	url = https://github.com/NousResearch/hermes-agent.git
+[submodule "imports/openbot"]
+	path = imports/openbot
+	url = https://github.com/CopilotKit/openbot.git
