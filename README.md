@@ -212,3 +212,7 @@ File uploads use Android's picker; exports go to Downloads; links in replies ope
 - Icons: `python3 make_icon.py android android/app/src/main/res`.
 - Don't force-stop Termux:X11 (`am force-stop com.termux.x11`) while the chat runs. It shares Termux's user ID,
   and force-stopping it took Termux down with it on 8 Nov 2026.
+
+## Solo Browser Workflow (all 3 CLIs)
+
+See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-overhead **`agent-browser` CLI** setup across Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) — including the shared `solo-browser` & `browser-devtools` skills, native `browser-ops` subagent for each CLI, and an idempotent `./browser-workflow/install.sh`.
