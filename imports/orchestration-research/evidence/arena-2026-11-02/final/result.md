@@ -1,0 +1,1 @@
+[answer.json](file:///data/data/com.termux/files/home/arena-plurilog/tasks/20261102-155252-08389d1d/workspace/answer.json) has been created with the exact content `{"sum":42,"status":"ok"}`.

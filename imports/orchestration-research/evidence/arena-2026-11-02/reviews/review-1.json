@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "artifact_manifest_sha256": "87034c63d00a291599321219e1dbd9c35b88f4c5fb42dd0ad38f7173c61ef003",
+  "verdict": "approve",
+  "findings": [],
+  "checks": [
+    "Reviewed supplied answer.json content: exactly the required JSON object with sum 42 and status \"ok\".",
+    "Reviewed controller validation: executed=true, passed=true; exact JSON file contents check passed.",
+    "Reviewed draft final answer: one sentence reporting file creation.",
+    "Attempted read-only filesystem and hash checks; shell could not start because bubblewrap returned Permission denied. Approval relies on supplied artifact content and controller evidence."
+  ]
+}
