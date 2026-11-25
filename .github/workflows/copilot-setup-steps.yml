@@ -1,4 +1,4 @@
-- name: Stakpak Agent
+
   # You may pin to the exact commit or the version.
   # uses: stakpak/stakpak-action@d915084a68ef333962dd3449b9ecd929104cf38d
   uses: stakpak/stakpak-action@v1.0.9
