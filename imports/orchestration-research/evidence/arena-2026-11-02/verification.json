@@ -1,0 +1,17 @@
+{
+  "verified_on": "2026-11-22",
+  "artifact_sha256": "deb5666024a7ba42bfd2244f13e1032a1b614bdfdba36569116dd8bb2cabf215",
+  "manifest_sha256": "87034c63d00a291599321219e1dbd9c35b88f4c5fb42dd0ad38f7173c61ef003",
+  "offline_tests": {
+    "arena": [
+      "Ran 19 tests in 4.740s",
+      "",
+      "OK"
+    ],
+    "orctl": [
+      "Ran 7 tests in 0.164s",
+      "",
+      "OK"
+    ]
+  }
+}
