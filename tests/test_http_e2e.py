@@ -1,0 +1,636 @@
+"""HTTP E2E, Android integration, launcher compatibility, failure, and concurrency tests."""
+
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+from tests.fakes import FakeCLISuite, FakeRunners, REPO_ROOT, isolated_env
+
+
+def _bind_app(gc, app):
+    gc.APP = app
+    mod_name = getattr(gc.Handler, "__module__", None)
+    if mod_name and mod_name in sys.modules and hasattr(sys.modules[mod_name], "APP"):
+        sys.modules[mod_name].APP = app
+
+
+def _free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _find_pids_by_port(port):
+    pids = []
+    needle_port = str(port).encode("utf-8")
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for p in proc_root.iterdir():
+            if not p.name.isdigit():
+                continue
+            pid = int(p.name)
+            if pid == os.getpid():
+                continue
+            try:
+                cmd = (p / "cmdline").read_bytes()
+            except OSError:
+                continue
+            parts = cmd.split(b"\x00")
+            if b"groupchat.py" in cmd and b"--port" in parts:
+                idx = parts.index(b"--port")
+                if idx + 1 < len(parts) and parts[idx + 1] == needle_port:
+                    pids.append(pid)
+    return pids
+
+
+class _ServerTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aigc-e2e-")
+        self.tmp_path = Path(self._tmp.name)
+        self._ctx = isolated_env(self.tmp_path)
+        self.gc = self._ctx.__enter__()
+        self.fake_clis = FakeCLISuite(self.tmp_path)
+
+        self.app = self.gc.App()
+        self.app.cfg["bins"] = self.fake_clis.bins_cfg()
+        self.app.cfg["memo_agent"] = "off"
+        self.app.save_cfg()
+        _bind_app(self.gc, self.app)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), self.gc.Handler)
+        self.srv.daemon_threads = True
+        self.port = self.srv.server_address[1]
+        self.token = self.app.cfg["token"]
+        self._srv_thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self._srv_thread.start()
+
+    def tearDown(self):
+        try:
+            self.app.runner.stop_all()
+            self.app.bg_runner.stop_all()
+        finally:
+            self.srv.shutdown()
+            self.srv.server_close()
+            self._srv_thread.join(timeout=3)
+            self._ctx.__exit__(None, None, None)
+            self._tmp.cleanup()
+
+    def _raw_req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            hdrs = dict(headers or {})
+            if body is not None and "Content-Length" not in hdrs:
+                hdrs["Content-Length"] = str(len(body))
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, data
+        finally:
+            conn.close()
+
+    def _api_get(self, path, token=None, use_header=True):
+        hdrs = {}
+        full_path = path
+        if token is not None:
+            if use_header:
+                hdrs["X-Token"] = token
+            else:
+                sep = "&" if "?" in path else "?"
+                full_path = f"{path}{sep}t={token}"
+        status, resp_headers, data = self._raw_req("GET", full_path, headers=hdrs)
+        parsed = json.loads(data.decode("utf-8")) if "application/json" in resp_headers.get("content-type", "") else data
+        return status, resp_headers, parsed
+
+    def _api_post(self, path, payload, token=None, use_header=True):
+        raw = json.dumps(payload).encode("utf-8") if not isinstance(payload, (bytes, str)) else (
+            payload.encode("utf-8") if isinstance(payload, str) else payload
+        )
+        hdrs = {"Content-Type": "application/json"}
+        full_path = path
+        if token is not None:
+            if use_header:
+                hdrs["X-Token"] = token
+            else:
+                sep = "&" if "?" in path else "?"
+                full_path = f"{path}{sep}t={token}"
+        status, resp_headers, data = self._raw_req("POST", full_path, body=raw, headers=hdrs)
+        parsed = json.loads(data.decode("utf-8")) if "application/json" in resp_headers.get("content-type", "") else data
+        return status, resp_headers, parsed
+
+    def _wait_idle(self, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st, _, data = self._api_get("/api/state?since=0", token=self.token)
+            if st == 200 and not data["busy"]:
+                return data
+            time.sleep(0.03)
+        self.fail("Timed out waiting for app to become idle")
+
+
+class TestAuthAndAndroidContracts(_ServerTestBase):
+    def test_index_html_headers_and_android_bridges(self):
+        for path in ("/", "/index.html"):
+            status, hdrs, data = self._raw_req("GET", path)
+            self.assertEqual(status, 200)
+            self.assertIn("default-src 'self'", hdrs.get("content-security-policy", ""))
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+            html = data.decode("utf-8")
+            self.assertIn("AIGCApp.turnStarted()", html)
+            self.assertIn("window.aigcShared", html)
+
+    def test_auth_required_and_token_mechanisms(self):
+        for method, path in (("GET", "/api/state?since=0"), ("GET", "/api/config"), ("POST", "/api/panel")):
+            st, _, _ = self._raw_req(method, path, body=b"{}" if method == "POST" else None)
+            self.assertEqual(st, 401)
+
+        st_wrong_q, _, _ = self._api_get("/api/state?since=0", token="wrong-token", use_header=False)
+        self.assertEqual(st_wrong_q, 401)
+        st_wrong_h, _, _ = self._api_get("/api/state?since=0", token="wrong-token", use_header=True)
+        self.assertEqual(st_wrong_h, 401)
+
+        st_ok_q, _, body_q = self._api_get("/api/state?since=0", token=self.token, use_header=False)
+        self.assertEqual(st_ok_q, 200)
+        self.assertEqual(body_q["chat_id"], self.app.chat.id)
+
+        st_ok_h, _, body_h = self._api_get("/api/state?since=2147483647", token=self.token, use_header=True)
+        self.assertEqual(st_ok_h, 200)
+        for key in ("busy", "job", "seq", "rev", "chat_id", "title", "messages"):
+            self.assertIn(key, body_h)
+        self.assertEqual(body_h["messages"], [])
+
+    def test_upload_and_file_retrieval_and_traversal_guard(self):
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake"
+        st, _, up = self._raw_req(
+            "POST",
+            "/api/upload",
+            body=png_bytes,
+            headers={"X-Token": self.token, "X-Filename": "photo%201.png"},
+        )
+        self.assertEqual(st, 200)
+        meta = json.loads(up.decode("utf-8"))
+        self.assertEqual(meta["name"], "photo 1.png")
+        self.assertEqual(meta["kind"], "image")
+        self.assertEqual(meta["size"], len(png_bytes))
+
+        # Retrieve uploaded image inline
+        chat_id = self.app.chat.id
+        fst, fhdrs, fdata = self._raw_req(
+            "GET",
+            f"/api/file?chat={chat_id}&id={meta['id']}",
+            headers={"X-Token": self.token},
+        )
+        self.assertEqual(fst, 200)
+        self.assertEqual(fdata, png_bytes)
+        self.assertTrue(fhdrs.get("content-disposition", "").startswith("inline;"))
+
+        # Text upload gets attachment disposition
+        tst, _, tup = self._raw_req(
+            "POST",
+            "/api/upload",
+            body=b"hello text",
+            headers={"X-Token": self.token, "X-Filename": "note.txt"},
+        )
+        self.assertEqual(tst, 200)
+        tmeta = json.loads(tup.decode("utf-8"))
+        gfst, gfhdrs, gfdata = self._raw_req(
+            "GET",
+            f"/api/file?chat={chat_id}&id={tmeta['id']}",
+            headers={"X-Token": self.token},
+        )
+        self.assertEqual(gfst, 200)
+        self.assertEqual(gfdata, b"hello text")
+        self.assertTrue(gfhdrs.get("content-disposition", "").startswith("attachment;"))
+
+        # Zero-byte upload -> 413
+        zst, _, _ = self._raw_req(
+            "POST",
+            "/api/upload",
+            body=b"",
+            headers={"X-Token": self.token, "X-Filename": "empty.txt", "Content-Length": "0"},
+        )
+        self.assertEqual(zst, 413)
+
+        # Oversized Content-Length -> 413 (socket raw header check; server rejects before reading body)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            req = (
+                f"POST /api/upload HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"X-Token: {self.token}\r\n"
+                f"X-Filename: huge.bin\r\n"
+                f"Content-Length: {self.gc.MAX_UPLOAD + 1}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            s.sendall(req)
+            resp_raw = s.recv(4096).decode("utf-8", errors="replace")
+        self.assertTrue(resp_raw.startswith("HTTP/1.0 413") or resp_raw.startswith("HTTP/1.1 413"))
+
+        # Traversal guards on /api/file
+        for bad_q in (
+            f"/api/file?chat=../evil&id={meta['id']}",
+            f"/api/file?chat={chat_id}&id=nonexistent",
+        ):
+            bst, _, _ = self._api_get(bad_q, token=self.token)
+            self.assertEqual(bst, 404)
+
+        # Even if a bad attachment record were stored with .. traversal, attachment_path rejects it -> 404
+        self.app.pending_uploads["evil1"] = {
+            "id": "evil1", "name": "passwd", "kind": "text", "mime": "text/plain",
+            "size": 10, "file": "../../etc/passwd", "chat": chat_id,
+        }
+        est, _, _ = self._api_get(f"/api/file?chat={chat_id}&id=evil1", token=self.token)
+        self.assertEqual(est, 404)
+
+
+class TestLauncherCompat(unittest.TestCase):
+    def test_launch_sh_print_starts_isolated_server_and_cleans_up(self):
+        with tempfile.TemporaryDirectory(prefix="aigc-launch-") as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            home_dir = tmp_path / "home"
+            home_dir.mkdir(parents=True, exist_ok=True)
+            fake_clis = FakeCLISuite(tmp_path)
+            port = _free_port()
+            self.assertNotEqual(port, 8765)
+            log_file = tmp_path / "launch.log"
+
+            env = os.environ.copy()
+            env["AI_GROUPCHAT_HOME"] = str(data_dir)
+            env["HOME"] = str(home_dir)
+            env["GC_PORT"] = str(port)
+            env["GC_LOG"] = str(log_file)
+            env["GC_DC_LOOP"] = ""
+            env["PATH"] = str(fake_clis.bin_dir) + os.pathsep + env.get("PATH", "")
+
+            try:
+                proc = subprocess.run(
+                    [str(REPO_ROOT / "launch.sh"), "--print"],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nlog={log_file.read_text() if log_file.exists() else ''}")
+                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+                self.assertTrue(lines, f"No stdout from launch.sh: stderr={proc.stderr}")
+                url = lines[-1]
+                self.assertRegex(url, rf"^http://127\.0\.0\.1:{port}/\?t=[A-Za-z0-9_-]+$")
+                tok = urlparse(url).query.split("=", 1)[1]
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/api/state?since=0", headers={"X-Token": tok})
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("chat_id", body)
+                finally:
+                    conn.close()
+            finally:
+                pids = _find_pids_by_port(port)
+                for pid in pids:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                deadline = time.time() + 5.0
+                while time.time() < deadline and _find_pids_by_port(port):
+                    time.sleep(0.05)
+                for pid in _find_pids_by_port(port):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+
+class TestHttpHappyPaths(_ServerTestBase):
+    def test_send_targeted_pass_discuss_summary_retry_and_export(self):
+        self.fake_clis.set_scenario("gpt", {"mode": "ok", "text": "GPT initial point"})
+        self.fake_clis.set_scenario("gemini", {"mode": "ok", "text": "Gemini reply"})
+        self.fake_clis.set_scenario("claude", {"mode": "ok", "text": "Claude reply", "model_used": "claude-opus-5-5"})
+
+        # 1. Send message to all 3 AIs using real fake CLIs
+        st, _, res = self._api_post("/api/send", {"text": "Hello team"}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        state = self._wait_idle()
+        roles = [(m["role"], m["kind"], m["text"]) for m in state["messages"]]
+        self.assertEqual(roles, [
+            ("user", "msg", "Hello team"),
+            ("gpt", "msg", "GPT initial point"),
+            ("gemini", "msg", "Gemini reply"),
+            ("claude", "msg", "Claude reply"),
+        ])
+        claude_msg = state["messages"][3]
+        self.assertEqual(claude_msg["meta"].get("model"), "claude-opus-5-5")
+
+        # 2. Targeted @claude with PASS
+        self.fake_clis.clear_calls()
+        self.fake_clis.set_scenario("claude", {"mode": "pass"})
+        st, _, _ = self._api_post("/api/send", {"text": "@claude anything else?"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        self.assertEqual(state["messages"][-1]["role"], "claude")
+        self.assertEqual(state["messages"][-1]["kind"], "pass")
+        calls = self.fake_clis.read_calls()
+        self.assertEqual([c["aid"] for c in calls], ["claude"])
+
+        # 3. Discuss: everyone passes on round 1 -> early termination note
+        for aid in ("gpt", "gemini", "claude"):
+            self.fake_clis.set_scenario(aid, {"mode": "pass"})
+        st, _, _ = self._api_post("/api/discuss", {"rounds": 3}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        self.assertEqual(state["messages"][-1]["kind"], "system")
+        self.assertIn("everyone passed", state["messages"][-1]["text"])
+
+        # 4. Summary
+        self.fake_clis.set_scenario("claude", {"mode": "ok", "text": "**Agree**: Yes\n**Differ**: None\n**Answer**: Done"})
+        st, _, _ = self._api_post("/api/summary", {"aid": "claude"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        sum_msg = state["messages"][-1]
+        self.assertEqual(sum_msg["kind"], "summary")
+        self.assertIn("**Answer**: Done", sum_msg["text"])
+
+        # 5. Retry GPT message #2
+        rev_before = state["rev"]
+        self.fake_clis.set_scenario("gpt", {"mode": "ok", "text": "GPT retried point"})
+        st, _, _ = self._api_post("/api/retry", {"seq": 2, "model": "gpt-5.4", "effort": "high"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        self.assertGreater(state["rev"], rev_before)
+        retried = [m for m in state["messages"] if m["seq"] == 2][0]
+        self.assertEqual(retried["text"], "GPT retried point")
+        self.assertEqual(retried["meta"]["retry"], 1)
+        self.assertEqual(len(retried["versions"]), 1)
+        self.assertEqual(retried["versions"][0]["text"], "GPT initial point")
+
+        # 6. Export Markdown
+        est, ehdrs, edata = self._raw_req("GET", f"/api/export?id={state['chat_id']}", headers={"X-Token": self.token})
+        self.assertEqual(est, 200)
+        self.assertIn("text/markdown", ehdrs.get("content-type", ""))
+        md_text = edata.decode("utf-8")
+        self.assertIn("GPT retried point", md_text)
+        self.assertIn("summary:", md_text)
+
+    def test_compare_vote_blindtests_panel_brief_config_memory_chats_search(self):
+        # Compare + Vote + Blindtests
+        self.fake_clis.set_queue("claude", [
+            {"mode": "ok", "text": "Variant one answer", "model_used": "claude-sonnet-5-5"},
+            {"mode": "ok", "text": "Variant two answer", "model_used": "claude-opus-5-5"},
+        ])
+        st, _, _ = self._api_post("/api/compare", {
+            "text": "Compare models",
+            "aid": "claude",
+            "a": {"model": "sonnet", "effort": "low"},
+            "b": {"model": "opus", "effort": "high"},
+        }, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        cmp_msg = state["messages"][-1]
+        self.assertEqual(cmp_msg["kind"], "compare")
+        self.assertEqual(len(cmp_msg["meta"]["variants"]), 2)
+
+        st, _, vres = self._api_post("/api/vote", {"seq": cmp_msg["seq"], "pick": "1"}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(vres["ok"])
+
+        st, _, bt = self._api_get("/api/blindtests", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(bt["groups"]), 1)
+        self.assertEqual(bt["groups"][0]["tests"], 1)
+
+        # Panel + Brief
+        st, _, p_res = self._api_post("/api/panel", {
+            "order": ["claude", "gpt", "gemini"],
+            "agents": {"gpt": {"mode": "cli", "web": False}},
+            "full": False,
+        }, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertEqual(p_res["panel"]["order"], ["claude", "gpt", "gemini"])
+        self.assertEqual(p_res["panel"]["agents"]["gpt"]["mode"], "cli")
+
+        st, _, b_res = self._api_post("/api/brief", {"goal": "Ship v1.8", "steering": "Stay concise"}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertEqual(b_res, {"goal": "Ship v1.8", "steering": "Stay concise"})
+        st_bad_b, _, _ = self._api_post("/api/brief", {"goal": 123}, token=self.token)
+        self.assertEqual(st_bad_b, 400)
+
+        # Config
+        st, _, cfg_get = self._api_get("/api/config", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertNotIn("token", cfg_get)
+        self.assertEqual(cfg_get["version"], self.gc.VERSION)
+
+        st, _, cfg_post = self._api_post("/api/config", {"user_name": "Tester", "mode": "parallel", "style": "detailed"}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg_post["user_name"], "Tester")
+        self.assertEqual(cfg_post["mode"], "parallel")
+        self.assertEqual(cfg_post["style"], "detailed")
+
+        # Memory
+        st, _, _ = self._api_post("/api/memory", {"text": "## ALWAYS\nRemember Termux"}, token=self.token)
+        self.assertEqual(st, 200)
+        st, _, mem = self._api_get("/api/memory", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertIn("Remember Termux", mem["text"])
+        st_big_mem, _, _ = self._api_post("/api/memory", {"text": "x" * (self.gc.MEMORY_MAX + 1)}, token=self.token)
+        self.assertEqual(st_big_mem, 400)
+
+        # Chats, New, Open, Search
+        first_id = state["chat_id"]
+        st, _, _ = self._api_post("/api/new", {}, token=self.token)
+        self.assertEqual(st, 200)
+        new_state = self._wait_idle()
+        self.assertNotEqual(new_state["chat_id"], first_id)
+
+        st, _, chats = self._api_get("/api/chats", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertIn(first_id, [c["id"] for c in chats["chats"]])
+
+        st, _, open_res = self._api_post("/api/open", {"id": first_id}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(open_res["ok"])
+
+        st, _, hits = self._api_get("/api/search?q=Variant%20two", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(any(h["chat"] == first_id for h in hits["hits"]))
+
+        # Health & Models
+        st, _, _ = self._api_post("/api/health", {}, token=self.token)
+        self.assertEqual(st, 200)
+        st, _, _ = self._api_post("/api/models/refresh", {}, token=self.token)
+        self.assertEqual(st, 200)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st, _, mods = self._api_get("/api/models", token=self.token)
+            if st == 200 and not mods["busy"] and mods["models"]:
+                break
+            time.sleep(0.03)
+        self.assertIn("gpt", mods["models"])
+        self.assertEqual(mods["models"]["gpt"]["models"][0]["id"], "gpt-5.4")
+
+
+class TestFailuresAndConcurrency(_ServerTestBase):
+    def test_malformed_json_and_missing_attachment(self):
+        st, _, body = self._api_post("/api/send", "{not valid json", token=self.token)
+        self.assertEqual(st, 400)
+        self.assertIn("error", body)
+
+        st, _, body = self._api_post("/api/send", {"text": "hi", "attachments": ["missing-id"]}, token=self.token)
+        self.assertEqual(st, 409)
+        self.assertIn("attachment", body["error"].lower())
+
+    def test_unavailable_provider_malformed_cli_nonzero_and_auth_errors(self):
+        # Unavailable claude binary + malformed gpt + auth_error gemini
+        self.app.cfg["bins"]["claude"] = str(self.tmp_path / "nonexistent-claude-bin")
+        self.app.save_cfg()
+        self.fake_clis.set_scenario("gpt", {"mode": "malformed_only", "rc": 0})
+        self.fake_clis.set_scenario("gemini", {"mode": "auth_error"})
+
+        st, _, _ = self._api_post("/api/send", {"text": "Test failures"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        by_role = {m["role"]: m for m in state["messages"] if m["role"] != "user"}
+        self.assertEqual(by_role["claude"]["kind"], "error")
+        self.assertIn("not found", by_role["claude"]["text"])
+        self.assertEqual(by_role["gpt"]["kind"], "error")
+        self.assertEqual(by_role["gemini"]["kind"], "error")
+        self.assertIn("Sign in once", by_role["gemini"]["text"])
+
+        # Mixed malformed lines + valid JSON still succeeds
+        self.fake_clis.set_scenario("gpt", {"mode": "malformed_mixed", "text": "Recovered GPT output"})
+        self.fake_clis.set_scenario("gemini", {"mode": "nonzero", "rc": 3, "stderr": "Boom gemini\n"})
+        st, _, _ = self._api_post("/api/send", {"text": "@gpt @gemini retry"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        last_two = state["messages"][-2:]
+        self.assertEqual(last_two[0]["role"], "gpt")
+        self.assertEqual(last_two[0]["kind"], "msg")
+        self.assertEqual(last_two[0]["text"], "Recovered GPT output")
+        self.assertEqual(last_two[1]["role"], "gemini")
+        self.assertEqual(last_two[1]["kind"], "error")
+        self.assertIn("Boom gemini", last_two[1]["text"])
+
+    def test_gemini_safety_guard_aborts(self):
+        self.fake_clis.set_queue("gemini", [
+            {"mode": "gemini_wrong_agent", "actual_agent": "evil-default"},
+            {"mode": "gemini_disallowed_tool", "tool": "write_to_file"},
+        ])
+        st, _, _ = self._api_post("/api/send", {"text": "@gemini check 1"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        self.assertEqual(state["messages"][-1]["kind"], "error")
+        self.assertIn("stopped for safety", state["messages"][-1]["text"])
+
+        st, _, _ = self._api_post("/api/send", {"text": "@gemini check 2"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        self.assertEqual(state["messages"][-1]["kind"], "error")
+        self.assertIn("write_to_file", state["messages"][-1]["text"])
+        self.assertIn("stopped for safety", state["messages"][-1]["text"])
+
+    def test_provider_timeout(self):
+        self.app.cfg["timeout_sec"] = 1
+        self.fake_clis.set_scenario("claude", {"mode": "timeout", "sleep_sec": 10.0})
+        st, _, _ = self._api_post("/api/send", {"text": "@claude slow"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle(timeout=10.0)
+        err_msg = state["messages"][-1]
+        self.assertEqual(err_msg["role"], "claude")
+        self.assertEqual(err_msg["kind"], "error")
+        self.assertIn("Timed out", err_msg["text"])
+
+    def test_mid_stream_cancellation_preserves_partial_and_adds_stopped_note(self):
+        ready_file = self.tmp_path / "stream.ready"
+        self.fake_clis.set_scenario("claude", {
+            "mode": "stream_then_wait",
+            "partial": "Halfway streamed answer",
+            "ready_file": str(ready_file),
+            "sleep_sec": 15.0,
+        })
+        st, _, _ = self._api_post("/api/send", {"text": "@claude stream long"}, token=self.token)
+        self.assertEqual(st, 200)
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not ready_file.exists():
+            time.sleep(0.02)
+        self.assertTrue(ready_file.exists(), "Fake claude did not start streaming")
+
+        # Give Draft thread a tiny moment to read stdout line and populate app.drafts
+        draft_deadline = time.time() + 3.0
+        while time.time() < draft_deadline:
+            _, _, cur = self._api_get("/api/state?since=0", token=self.token)
+            if cur["drafts"].get("claude", {}).get("text"):
+                break
+            time.sleep(0.02)
+
+        st, _, stop_res = self._api_post("/api/stop", {}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(stop_res["ok"])
+
+        state = self._wait_idle(timeout=8.0)
+        self.assertEqual(state["messages"][-2]["role"], "claude")
+        self.assertEqual(state["messages"][-2]["kind"], "msg")
+        self.assertEqual(state["messages"][-2]["text"], "Halfway streamed answer")
+        self.assertTrue(state["messages"][-2]["meta"].get("stopped"))
+        self.assertEqual(state["messages"][-1]["kind"], "system")
+        self.assertEqual(state["messages"][-1]["text"], "Stopped.")
+
+    def test_concurrent_send_returns_409_without_corrupting_state(self):
+        started = threading.Event()
+        release = threading.Event()
+        fakes = FakeRunners()
+        fakes.set_blocking("claude", "Working...", started, release, final_text="Complete")
+
+        with fakes.patched(self.gc):
+            barrier = threading.Barrier(2)
+            results = []
+            lock = threading.Lock()
+
+            def fire(txt):
+                barrier.wait(timeout=5)
+                st, _, body = self._api_post("/api/send", {"text": f"@claude {txt}"}, token=self.token)
+                with lock:
+                    results.append((st, body))
+
+            t1 = threading.Thread(target=fire, args=("first",))
+            t2 = threading.Thread(target=fire, args=("second",))
+            t1.start()
+            t2.start()
+            self.assertTrue(started.wait(timeout=5), "First concurrent turn never entered runner")
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            release.set()
+
+            state = self._wait_idle(timeout=5.0)
+
+        statuses = sorted(r[0] for r in results)
+        self.assertEqual(statuses, [200, 409])
+        rejected = [r[1] for r in results if r[0] == 409][0]
+        self.assertIn("still replying", rejected["error"])
+        seqs = [m["seq"] for m in state["messages"]]
+        self.assertEqual(seqs, [1, 2])
+        self.assertEqual(state["messages"][1]["role"], "claude")
+        self.assertIn("Complete", state["messages"][1]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
