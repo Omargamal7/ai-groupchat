@@ -215,6 +215,7 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 .vfy-fbtn{border:1px solid var(--line);background:transparent;border-radius:7px;padding:1px 6px;font-size:12px;line-height:1.3}
 .vfy-fbtn:hover{background:var(--soft)}
 .vfy-fbtn.on{border-color:var(--accent);background:var(--soft);font-weight:700}
+.memprop{border:1px solid var(--line);border-radius:10px;padding:8px;margin:6px 0;display:flex;flex-direction:column;gap:6px}
 .vfy-det{margin-top:6px}
 .vfy-det>summary{cursor:pointer;color:var(--muted);font-size:12px}
 .vfy-sec{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
@@ -351,6 +352,9 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
         <div class="hint">Lines under ALWAYS go with every reply. Lines under KIDS go only when your message has a keyword below (or when you set Kids notes to On).</div></div>
       <div class="field"><label for="memKw">Keywords for KIDS (comma separated)</label><input type="text" id="memKw"></div>
       <div style="display:flex;gap:8px;align-items:center"><button class="mini" id="memSave">Save memory</button><span class="hint" id="memInfo"></span></div>
+      <div class="field"><label>Suggested notes</label>
+        <div id="memProps" class="hint">No suggestions yet.</div>
+        <div class="hint">Drawn from verification reviews: fixes that passed re-review, and issues that keep coming up in reviews you rated. Nothing is added until you press Add. Added notes go under ALWAYS, so all three AIs get them with every reply.</div></div>
 
       <div class="sec">Blind tests</div>
       <div id="btStats" class="hint">No blind tests yet.</div>
@@ -1107,8 +1111,9 @@ function cycleKids(){
   KIDS = KIDS === "auto" ? "on" : KIDS === "on" ? "off" : "auto";
   $("kidsBtn").textContent = "Kids notes: " + KIDS.charAt(0).toUpperCase() + KIDS.slice(1);
 }
+let MEM_LOADED = null;   // memory file as last loaded, so a stale textarea can't be saved over an added note
 async function loadMemory(){
-  try{ const d = await api("GET", "/api/memory"); $("memText").value = d.text; $("memInfo").textContent = d.text.length + " / " + d.max + " characters"; }
+  try{ const d = await api("GET", "/api/memory"); MEM_LOADED = d.text; $("memText").value = d.text; $("memInfo").textContent = d.text.length + " / " + d.max + " characters"; }
   catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 async function saveMemory(){
@@ -1118,7 +1123,63 @@ async function saveMemory(){
     toast("Memory saved."); loadMemory();
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
-function openSheet(){ closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadBlindStats(); loadExperienceStats(); }
+const MEM_KIND = {verified_fix: "Verified fix", confirmed_issue: "Recurring issue you found helpful", rejected_pattern: "Recurring flag you found unhelpful"};
+async function loadMemProposals(){
+  const box = $("memProps");
+  try{
+    const d = await api("GET", "/api/memory/proposals");
+    box.textContent = "";
+    const list = (d && d.proposals) || [];
+    box.className = list.length ? "" : "hint";
+    if (!list.length){ box.textContent = "No suggestions yet."; return; }
+    for (const p of list){
+      const ev = p.evidence || {};
+      const card = document.createElement("div");
+      card.className = "memprop";
+      const head = document.createElement("div");
+      head.className = "hint";
+      const bits =[(ev.reviews || 0) + (ev.reviews === 1 ? " review" : " reviews")];
+      if (ev.fixed_and_reapproved) bits.push(ev.fixed_and_reapproved + " fixed and re-approved");
+      if (ev.helpful) bits.push(ev.helpful + " marked helpful");
+      if (ev.unhelpful) bits.push(ev.unhelpful + " marked unhelpful");
+      head.textContent = (MEM_KIND[p.kind] || p.kind) + " · " + bits.join(" · ") + (p.category ? " · " + p.category : "");
+      card.appendChild(head);
+      if (p.flags && p.flags.length){
+        const warn = document.createElement("div");
+        warn.className = "bad";
+        warn.textContent = "Check before adding: " + p.flags.join("; ");
+        card.appendChild(warn);
+      }
+      const ta = document.createElement("textarea");
+      ta.rows = 3; ta.style.width = "100%"; ta.maxLength = d.max_note_chars || 300; ta.value = p.text || "";
+      ta.setAttribute("aria-label", "Suggested note");
+      card.appendChild(ta);
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;gap:8px";
+      const add = document.createElement("button");
+      add.className = "mini"; add.textContent = "Add to memory";
+      add.onclick = () => decideMemProposal(p.id, "accept", ta.value);
+      const skip = document.createElement("button");
+      skip.className = "mini"; skip.textContent = "Dismiss";
+      skip.onclick = () => decideMemProposal(p.id, "reject");
+      row.appendChild(add); row.appendChild(skip);
+      card.appendChild(row);
+      box.appendChild(card);
+    }
+  }catch(e){ if (e.message!=="auth"){ box.className = "hint"; box.textContent = "Couldn't load suggestions: " + e.message; } }
+}
+async function decideMemProposal(id, action, text){
+  if (action === "accept" && $("memText").value !== (MEM_LOADED === null ? "" : MEM_LOADED)){
+    toast("Save or undo your memory file edits first."); return;
+  }
+  try{
+    await api("POST", "/api/memory/proposals", action === "accept" ? {id, action, text} : {id, action});
+    toast(action === "accept" ? "Added to memory." : "Suggestion dismissed.");
+    if (action === "accept") await loadMemory();
+    loadMemProposals();
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+function openSheet(){ closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
 async function loadExperienceStats(){
   try{

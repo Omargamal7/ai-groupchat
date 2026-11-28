@@ -9,7 +9,7 @@ groupchat.py                  # Thin CLI entrypoint & backward-compatible re-exp
 aigc/
 ├── config.py                 # Leaf constants, paths, config loading, AIGC_ORCHESTRATION flag
 ├── storage/                  # Thread JSON, upload handling, blindtest persistence
-├── intelligence/memory/      # Shared memory.md loading & keyword gating
+├── intelligence/memory/      # Shared memory.md loading & keyword gating; suggested notes (proposals.py)
 ├── execution/                # Workspace snapshot diffing (changed-files notes)
 ├── adapters/                 # CLI runners (codex, gemini/agy, claude), capabilities, model catalog
 ├── chat/                     # Prompt builder & App turn/verification orchestration
@@ -101,7 +101,7 @@ Provenance, commit hashes, SHA-256 digests, and licenses for local reference con
 
 ## Offline Evaluation Harness
 
-`aigc/evaluation/` is a stdlib-only, read-only analysis package. It is not imported by the app or the kernel, nothing under `aigc/core/` or `aigc/verification/` changed, and it never writes to `~/.ai-groupchat`. Run it with `python -m aigc.evaluation {report,benchmark,snapshot,export-inspect}`.
+`aigc/evaluation/` is a stdlib-only, read-only analysis package. The kernel never imports it, and the app imports only its read-only loaders (`sources.py`, for memory suggestions). Nothing under `aigc/core/` or `aigc/verification/` changed, and it never writes to `~/.ai-groupchat`. Run it with `python -m aigc.evaluation {report,benchmark,snapshot,export-inspect}`.
 
 - **`report`**: calibration (do the recorded `difficulty` / `uncertainty` / `risk` levels predict outcomes?) and a chronological replay of the Beta-Binomial scoring over `experience.jsonl`, joined with `traces/`. Files are read with their own tolerant reader (no `Experience` / `TraceStore`, whose constructors `mkdir`/`chmod`); symlinks, oversized files and malformed lines are skipped.
 - **Parity, not copies.** The replay reads the priors, `z`, `min_samples` and the success rule from `aigc.core.experience` and is tested against the real `score_candidates`.
@@ -109,6 +109,20 @@ Provenance, commit hashes, SHA-256 digests, and licenses for local reference con
 - **Sufficiency gate.** A prior change is suggested only with at least 30 reviewed outcomes per role, and only if the prior chosen on the first 70% beats the defaults on the held-out 30% by a clear margin (paired t >= 2). Otherwise the report says to keep the defaults. Nothing is ever applied.
 - **`benchmark`**: runs the real `assess()` over 36 generic tasks and compares it with (a) a golden snapshot, which changes only when a rule or threshold changes (regenerate deliberately with `snapshot --write`), and (b) intended labels, which are the author's judgment, so misses are listed for review rather than failed. Traces keep only `task_sha256`, so text-based rules cannot be re-run on historical tasks.
 - **`export-inspect`**: writes the benchmark as an Inspect-AI-style JSONL dataset. `inspect_ai` is not installed or imported, and the field names are unverified.
+
+## Memory Suggestions
+
+`aigc/intelligence/memory/proposals.py` turns verification history into suggested `memory.md` notes. Nothing is written until the user accepts one. It is deterministic (no model calls) and stdlib-only.
+
+- **Sources.** `experience.jsonl` rows carry no text, so the finding text comes from the `traces/` file each row points to. Both are read with `aigc.evaluation.sources`, which never creates or chmods anything. Rows whose trace was pruned (`TraceStore` keeps 200) are skipped and counted.
+- **Kinds.** Blocking findings from a run's first verdict are grouped by the word-set similarity of their `issue` (Jaccard >= 0.5, never the `location`) and counted once per trace. There are three kinds:
+  - *Verified fix*: the kernel corrected the draft, and the fix passed re-review and the deterministic checks with no 👎.
+  - *Confirmed issue*: 2 or more reviews, at least one 👍, none 👎.
+  - *Rejected pattern*: 2 or more reviews marked 👎, none 👍.
+
+  Mixed or unrated groups produce nothing. Verification started from the app always supplies a draft, which turns correction off, so verified fixes only come from kernel runs that write their own draft.
+- **Storage.** `GET /api/memory/proposals` recomputes the proposals on every call and writes nothing. `POST /api/memory/proposals` (`{id, action: accept|reject, text?}`) records the decision's word set in `memory_decisions.json` (0o600, atomic write). Neither accepted nor rejected suggestions come back, even after their earliest trace is pruned.
+- **Insertion.** An accepted note is sanitized: one line, no control or format characters, no leading `#`, `>` or list marker, and at most 300 characters. It is added as `- note` under a `### Learned` sub-heading at the end of the ALWAYS section, using the same section rules as `split_memory()`, so a trailing `## KIDS` can't swallow it. The write is atomic, and it is refused if `memory.md` would go over 20,000 characters. The Web UI won't add a note while the memory textarea has unsaved edits, because saving that stale text would erase the note.
 
 ## Intended Future Extension Points
 

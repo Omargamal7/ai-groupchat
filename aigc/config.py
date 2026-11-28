@@ -23,6 +23,7 @@ MEMORY_MAX = 20000
 BLINDTESTS_PATH = APP_DIR / "blindtests.json"   # votes from blind A/B tests
 EXPERIENCE_PATH = APP_DIR / "experience.jsonl"
 TRACES_DIR = APP_DIR / "traces"
+MEMORY_DECISIONS_PATH = APP_DIR / "memory_decisions.json"   # accepted/dismissed memory suggestions
 
 MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
 MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
