@@ -1,0 +1,184 @@
+"""History rendering, memo prompts, and group-chat prompt assembly."""
+
+from aigc import config
+from aigc.intelligence.memory.shared import memory_block
+from aigc.storage.uploads import chat_upload_dir, describe_attachment
+
+
+def history_text(m):
+    """Text of a message as the AIs see it. A blind test counts as the answer you picked (or the first good one)."""
+    if m.get("kind") == "compare":
+        meta = m.get("meta") or {}
+        vs = meta.get("variants") or []
+        vote = meta.get("vote")
+        if isinstance(vote, int) and 0 <= vote < len(vs) and vs[vote].get("ok"):
+            return vs[vote].get("text") or ""
+        return next((v.get("text") or "" for v in vs if v.get("ok")), "")
+    return m.get("text") or ""
+
+
+def _hist_block(m, user_name, chat_id):
+    who = user_name if m["role"] == "user" else config.AGENT_META.get(m["role"], {}).get("name", m["role"])
+    if m.get("kind") == "files":
+        who = "App note"
+    if m.get("kind") == "summary":
+        who += " (summary)"
+    body = history_text(m).strip()
+    imgs, has_att = [], False
+    for a in m.get("attachments") or []:
+        desc, img = describe_attachment(chat_id, a)
+        body += ("\n" if body else "") + desc
+        has_att = True
+        if img:
+            imgs.append(img)
+    return f"[{who}]\n{body}", imgs, has_att
+
+
+def _hist_window(msgs, user_name, chat_id, limit, stop_seq=0):
+    """Newest-first blocks that fit `limit` characters, never going back past stop_seq.
+    Returns (blocks newest first, images newest first, any attachments?, ran out of room?)."""
+    blocks, imgs, has_att, used = [], [], False, 0
+    for m in reversed(msgs):
+        if m["seq"] <= stop_seq:
+            break
+        block, im, att = _hist_block(m, user_name, chat_id)
+        if used + len(block) > limit and blocks:
+            return blocks, imgs, has_att, True
+        if used + len(block) > limit:
+            block = block[: max(200, limit)] + " …"
+        blocks.append(block)
+        imgs.extend(im)
+        has_att = has_att or att
+        used += len(block) + 2
+    return blocks, imgs, has_att, False
+
+
+def _memo_head(memo):
+    return "[Summary of the earlier part of this chat]\n" + (memo.get("text") or "").strip()
+
+
+def render_history(messages, user_name, budget, chat_id=None, memo=None):
+    """The newest messages that fit the character budget, oldest first. When older messages don't fit and the
+    thread has a running summary (memo), the summary stands in for them.
+    Returns (transcript, image paths used, any attachments?)."""
+    msgs = [m for m in messages if m.get("kind") in config.HISTORY_KINDS]
+    blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, budget)
+    memo = memo if isinstance(memo, dict) else {}
+    if cut and memo.get("text"):
+        head = _memo_head(memo)
+        blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, max(budget - len(head), budget // 2),
+                                                  stop_seq=int(memo.get("upto") or 0))
+        if cut:
+            blocks.append("[… some messages omitted …]")
+        blocks.append(head)
+    elif cut:
+        blocks.append("[… earlier messages omitted …]")
+    return "\n\n".join(reversed(blocks)), list(reversed(imgs[:config.MAX_IMAGES_PER_CALL])), has_att
+
+
+def memo_backlog(messages, user_name, budget, chat_id, memo):
+    """Messages that no longer fit the history window and aren't in the thread summary yet (oldest first)."""
+    msgs = [m for m in messages if m.get("kind") in config.HISTORY_KINDS]
+    memo = memo if isinstance(memo, dict) else {}
+    upto = int(memo.get("upto") or 0)
+    limit = max(budget - len(_memo_head(memo)), budget // 2) if memo.get("text") else budget
+    blocks, _, _, cut = _hist_window(msgs, user_name, chat_id, limit, stop_seq=upto)
+    if not cut:
+        return []
+    newer = [m for m in msgs if m["seq"] > upto]
+    return newer[: len(newer) - len(blocks)]
+
+
+def memo_prompt(user, old_summary, backlog_text):
+    rules = (f"You keep the running summary of a long group chat between {user} and AI assistants (GPT, Gemini, "
+             "Claude). Older messages are dropped from what the assistants see, so this summary is their only record "
+             "of them. Don't run commands or use tools.")
+    convo = (f"Current summary:\n<<<\n{old_summary or '(none yet)'}\n>>>\n\n"
+             f"Messages to fold in (oldest first):\n<<<\n{backlog_text}\n>>>\n\n"
+             f"Write the updated summary. Keep {user}'s goals, facts, decisions, open questions, and who suggested what "
+             "when it matters. Drop small talk. At most 500 words. Output only the summary.")
+    return rules, convo
+
+
+def brief_lines(goal, steering):
+    """Goal / Steering lines for the top of the prompt (kept out of the rolling history, so they never scroll off)."""
+    out = []
+    if config.clean_brief(goal):
+        out.append(f"Current goal (guidance only, Omar can change direction anytime): {config.clean_brief(goal)}")
+    if config.clean_brief(steering):
+        out.append(f"Current steering: {config.clean_brief(steering)}")
+    return "\n".join(out)
+
+
+def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering=""):
+    me = config.AGENT_META[aid]["name"]
+    user = cfg["user_name"] or "the user"
+    active = [
+        f"{config.AGENT_META[a]['name']} ({config.AGENT_META[a]['company']})"
+        for a in panel["order"]
+        if panel["agents"][a]["enabled"]
+    ]
+    if panel.get("full"):
+        tool_rule = (f"- FULL ACCESS is on for every assistant in this thread: you run directly on {user}'s device and may run "
+                     f"shell commands and create or edit files. Working folder: {cwd}. Follow the team operating rules below "
+                     "on when to act, and say exactly what you did.")
+    elif panel["agents"][aid]["mode"] == "cli":
+        where = f"the folder {cwd}" if panel.get("workdir") else "an empty working folder"
+        tool_rule = (f"- You are running as a command-line agent with read-only access to {where}. When it helps answer, "
+                     "you may inspect files there with your tools, but never modify anything.")
+    else:
+        tool_rule = "- This is a conversation, not a coding task: do not run commands or change files."
+    transcript, images, has_att = render_history(history, user, int(cfg.get("history_chars") or 16000), chat_id, memo)
+    att_rule = ""
+    if has_att:
+        att_rule = ("- Files the user attached appear in the chat with their saved paths; their text is included where possible. "
+                    + ("The attached images are included with this message." if aid == "gpt" else
+                       "Open attached images or PDFs with your file-reading tool when you need them.") + "\n")
+    brief = brief_lines(goal, steering)
+    system = (
+        f"You are {me}, one of the AI assistants in a live group chat.\n"
+        f"Participants: {user} (the human who owns this chat) and these AI assistants: {', '.join(active)}.\n"
+        + (brief + "\n" if brief else "")
+        + "Rules:\n"
+        f"- Write only your own next message as {me}. Never write lines for anyone else and don't start with your name.\n"
+        "- Talk naturally, like a group chat. Agree, disagree, correct, or build on what the others said and mention them by name "
+        "when you do. Don't repeat points someone already made.\n"
+        f"- {config.STYLES.get(cfg['style'], config.STYLES['concise'])}\n"
+        f"{tool_rule}\n"
+        f"{att_rule}"
+        + ("" if kind == "summary" else "- If you genuinely have nothing to add, reply with exactly: PASS")
+    ).rstrip() + "\n\n" + config.TEAM_RULES
+    if kind == "summary":
+        system += f"\n(This turn is a Sum up that {user} asked for: write the summary; PASS doesn't apply here.)"
+    mem = memory_block(cfg, history, user)
+    if mem:
+        system += "\n\n" + mem
+    if kind == "discuss":
+        instr = (f"{user} asked the assistants to keep discussing among themselves. As {me}, respond to the other "
+                 "assistants' latest points: push back where you disagree, add what's missing, or reply PASS.")
+    elif kind == "summary":
+        instr = (f"{user} tapped Sum up. Sum up the discussion since {user}'s latest message in three short parts:\n"
+                 "**Agree**: what the assistants agree on.\n"
+                 "**Differ**: where they disagree, naming who said what.\n"
+                 "**Answer**: one final answer that combines the best points.\n"
+                 "Stick to what was said in the chat; if you add something of your own, say so.")
+    else:
+        instr = f"Write {me}'s reply to {user}'s latest message."
+    convo = f"Group chat so far (oldest first):\n\n{transcript}\n\n---\n{instr}"
+    att = {"images": images, "dirs": [str(chat_upload_dir(chat_id).resolve())] if (has_att and chat_id) else []}
+    return system, convo, att
+
+
+def is_pass(text):
+    return (text or "").strip().strip(".").upper() == "PASS"
+
+
+def parse_targets(text):
+    found = []
+    for m in config.MENTION_RE.finditer(text or ""):
+        t = config.MENTION_ALIASES[m.group(1).lower()]
+        if t == "all":
+            return list(config.AGENT_IDS)
+        if t not in found:
+            found.append(t)
+    return found

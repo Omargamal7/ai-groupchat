@@ -164,6 +164,13 @@ Edit it in Settings > Shared memory.
   high-trust lab (no security lectures unless asked), coordinate before editing on group turns, no echoing,
   pass aggressively, verify or say it's unverified. On Sum up turns the AI is told PASS doesn't apply.
 
+## Orchestration kernel, Independent Verify, and Rollback (v1.8)
+
+- **Modular `aigc/` layout:** `groupchat.py` remains the CLI entrypoint while the codebase is structured under `aigc/` (`config`, `storage`, `intelligence/memory`, `execution`, `adapters`, `chat`, `interfaces/web`, and the isolated `aigc/core/` + `aigc/verification/` kernel). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- **Verify ▾ split button & per-reply `verify`:** Verify any AI reply independently (`reviewer != worker`, read-only enforced) using **Auto**, **Verify with Codex**, **Verify with Claude**, or **Verify with Gemini**. Each verified bubble renders separated **Deterministic Checks** and **Independent AI Review** findings, manifest SHA-256 binding prefix, and 👍 / 👎 feedback buttons.
+- **HTTP API endpoints:** `POST /api/verify`, `POST /api/verify/feedback`, `GET /api/experience` (Beta-Binomial LCB scores in `~/.ai-groupchat/experience.jsonl`), `GET /api/traces`, and `GET /api/trace?id=...` (redacted traces in `~/.ai-groupchat/traces/`, no raw prompt/draft bodies).
+- **Runtime rollback flag:** Set `AIGC_ORCHESTRATION=0` or `"orchestration_enabled": false` in `~/.ai-groupchat/config.json` to disable orchestration/verification (`POST /api/verify` returns HTTP `503`) while keeping all existing chat flows active. See [`docs/ROLLBACK.md`](docs/ROLLBACK.md).
+
 ## On Android: one-tap launcher and the app
 
 Android can stop Termux, and the chat server stops with it. Both of these bring it back by themselves.
