@@ -99,6 +99,17 @@ Provenance, commit hashes, SHA-256 digests, and licenses for local reference con
 - **Handshake only for capabilities.** `capabilities()` runs a cached (5 minute) handshake with no model call; `probe()` returns what the agent reported.
 - **Not implemented:** attachments, `output_schema`, streaming to the UI, and `usage` (ACP only reports context size).
 
+## Offline Evaluation Harness
+
+`aigc/evaluation/` is a stdlib-only, read-only analysis package. It is not imported by the app or the kernel, nothing under `aigc/core/` or `aigc/verification/` changed, and it never writes to `~/.ai-groupchat`. Run it with `python -m aigc.evaluation {report,benchmark,snapshot,export-inspect}`.
+
+- **`report`**: calibration (do the recorded `difficulty` / `uncertainty` / `risk` levels predict outcomes?) and a chronological replay of the Beta-Binomial scoring over `experience.jsonl`, joined with `traces/`. Files are read with their own tolerant reader (no `Experience` / `TraceStore`, whose constructors `mkdir`/`chmod`); symlinks, oversized files and malformed lines are skipped.
+- **Parity, not copies.** The replay reads the priors, `z`, `min_samples` and the success rule from `aigc.core.experience` and is tested against the real `score_candidates`.
+- **What the data can show.** Each row records the outcome only of the agent that ran, so the replay scores how well a prior *predicts* that agent's next outcome (Brier / log-loss). `z` and `min_samples` only reorder candidates and cannot be evaluated from this data.
+- **Sufficiency gate.** A prior change is suggested only with at least 30 reviewed outcomes per role, and only if the prior chosen on the first 70% beats the defaults on the held-out 30% by a clear margin (paired t >= 2). Otherwise the report says to keep the defaults. Nothing is ever applied.
+- **`benchmark`**: runs the real `assess()` over 36 generic tasks and compares it with (a) a golden snapshot, which changes only when a rule or threshold changes (regenerate deliberately with `snapshot --write`), and (b) intended labels, which are the author's judgment, so misses are listed for review rather than failed. Traces keep only `task_sha256`, so text-based rules cannot be re-run on historical tasks.
+- **`export-inspect`**: writes the benchmark as an Inspect-AI-style JSONL dataset. `inspect_ai` is not installed or imported, and the field names are unverified.
+
 ## Intended Future Extension Points
 
 No speculative stub modules exist in v1.8. Future integrations are intended to attach cleanly to existing contracts:
