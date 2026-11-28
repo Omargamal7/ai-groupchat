@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -630,6 +631,167 @@ class TestFailuresAndConcurrency(_ServerTestBase):
         self.assertEqual(seqs, [1, 2])
         self.assertEqual(state["messages"][1]["role"], "claude")
         self.assertIn("Complete", state["messages"][1]["text"])
+
+
+class TestV18VerificationAndApi(_ServerTestBase):
+    def test_verify_ui_controls_and_xss_safe_rendering(self):
+        _, _, data = self._raw_req("GET", "/index.html")
+        html = data.decode("utf-8")
+        for needle in ('id="verifyBtn"', 'id="verifyArrow"', 'id="verifyMenu"', "/api/verify", "/api/verify/feedback", "renderVerification"):
+            self.assertIn(needle, html)
+
+        # Ensure renderVerification and loadExperienceStats do not use innerHTML anywhere in their bodies
+        m = re.search(r"function renderVerification\(v\)\{(.*?)^function ", html, re.S | re.M)
+        self.assertIsNotNone(m, "renderVerification function not found in index.html")
+        self.assertNotIn("innerHTML", m.group(1))
+        self.assertIn("textContent", m.group(1))
+
+        m_exp = re.search(r"async function loadExperienceStats\(\)\{(.*?)^function ", html, re.S | re.M)
+        self.assertIsNotNone(m_exp, "loadExperienceStats function not found in index.html")
+        self.assertNotIn("innerHTML", m_exp.group(1))
+        self.assertIn("textContent", m_exp.group(1))
+
+    def test_verify_feedback_experience_and_traces_endpoints(self):
+        # 1. Create a user + GPT message using FakeCLISuite
+        secret_tok = "sk-secret-token-1234567890abcdef"
+        raw_draft = "Here is a verified answer.\n```python\nprint('ok')\n```"
+        self.fake_clis.set_scenario("gpt", {"mode": "ok", "text": raw_draft})
+        st, _, _ = self._api_post("/api/send", {"text": f"@gpt Review this with {secret_tok}"}, token=self.token)
+        self.assertEqual(st, 200)
+        state = self._wait_idle()
+        user_seq = state["messages"][0]["seq"]
+        gpt_seq = state["messages"][-1]["seq"]
+        rev_before = state["rev"]
+
+        # 2. Input validation on /api/verify
+        st, _, _ = self._api_post("/api/verify", {"seq": "bad"}, token=self.token)
+        self.assertEqual(st, 400)
+        st, _, _ = self._api_post("/api/verify", {"seq": 9999}, token=self.token)
+        self.assertEqual(st, 404)
+        st, _, _ = self._api_post("/api/verify", {"seq": user_seq}, token=self.token)
+        self.assertEqual(st, 400)
+        st, _, _ = self._api_post("/api/verify", {"seq": gpt_seq, "reviewer": "unknown"}, token=self.token)
+        self.assertEqual(st, 400)
+        st, _, _ = self._api_post("/api/verify", {"seq": gpt_seq, "reviewer": "gpt"}, token=self.token)
+        self.assertEqual(st, 400)
+
+        # 3. Explicit Verify with independent reviewer (claude != gpt)
+        fakes = FakeRunners()
+
+        def claude_review(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            combined = f"{rules}\n{convo}"
+            m = re.search(r'"artifact_manifest_sha256"\s*:\s*"([0-9a-f]{64})"', combined)
+            if not m:
+                m = re.search(r"\b([0-9a-f]{64})\b", combined)
+            manifest_sha = m.group(1) if m else ("0" * 64)
+            verdict = {
+                "schema_version": 1,
+                "artifact_manifest_sha256": manifest_sha,
+                "verdict": "approve",
+                "findings": [],
+                "checks": ["Verified balanced code fences and correctness"],
+            }
+            txt = json.dumps(verdict)
+            draft.append(txt)
+            return {"ok": True, "text": txt, "meta": {"model": "claude-sonnet-5-5"}}
+
+        fakes.set_sequence("claude", [claude_review])
+        with fakes.patched(self.gc):
+            st, _, vres = self._api_post("/api/verify", {"seq": gpt_seq, "reviewer": "claude"}, token=self.token)
+
+        self.assertEqual(st, 200, msg=f"Unexpected /api/verify response: {vres}")
+        self.assertTrue(vres["ok"])
+        self.assertTrue(vres["trace_id"])
+        self.assertEqual(vres["reviewer"], "claude")
+        self.assertNotEqual(vres["reviewer"], vres["worker"])
+        self.assertTrue(vres["deterministic"]["passed"])
+        self.assertEqual(vres["review"]["verdict"], "approve")
+        self.assertEqual(vres["review"]["artifact_manifest_sha256"], vres["manifest_sha256"])
+
+        # Message metadata and rev updated in state
+        _, _, st_after = self._api_get("/api/state?since=0", token=self.token)
+        self.assertGreater(st_after["rev"], rev_before)
+        vmeta = st_after["messages"][-1]["meta"]["verification"]
+        self.assertEqual(vmeta["trace_id"], vres["trace_id"])
+        self.assertEqual(vmeta["reviewer"], "claude")
+
+        # 4. Feedback endpoint
+        st, _, _ = self._api_post("/api/verify/feedback", {"trace_id": vres["trace_id"], "feedback": "invalid"}, token=self.token)
+        self.assertEqual(st, 400)
+        st, _, _ = self._api_post("/api/verify/feedback", {"trace_id": "missing-trace-xyz", "feedback": "up"}, token=self.token)
+        self.assertEqual(st, 404)
+        st, _, fbres = self._api_post("/api/verify/feedback", {"trace_id": vres["trace_id"], "feedback": "up"}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(fbres["ok"])
+
+        # 5. Experience & Traces endpoints
+        st, _, exp_res = self._api_get("/api/experience", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertIsInstance(exp_res, dict)
+        self.assertGreaterEqual(exp_res.get("total", 0), 1)
+        self.assertIn("candidates", exp_res)
+
+        st, _, traces_res = self._api_get("/api/traces", token=self.token)
+        self.assertEqual(st, 200)
+        self.assertTrue(any(t.get("trace_id") == vres["trace_id"] for t in traces_res["traces"]))
+
+        st, _, _ = self._api_get("/api/trace", token=self.token)
+        self.assertEqual(st, 400)
+        st, _, _ = self._api_get("/api/trace?id=does-not-exist", token=self.token)
+        self.assertEqual(st, 404)
+
+        st, _, tr_res = self._api_get(f"/api/trace?id={vres['trace_id']}", token=self.token)
+        self.assertEqual(st, 200)
+        serialized = json.dumps(tr_res)
+        self.assertNotIn(secret_tok, serialized)
+        self.assertNotIn(raw_draft, serialized)
+
+        # 6. Reject boolean seq on /api/verify
+        st, _, _ = self._api_post("/api/verify", {"seq": True}, token=self.token)
+        self.assertEqual(st, 400)
+
+        # 7. groupchat.py facade exports both v1.7 symbols and new v1.8 config symbols
+        for sym in ("EXPERIENCE_PATH", "TRACES_DIR", "VERIFY_POLICIES", "is_orchestration_enabled"):
+            self.assertTrue(hasattr(self.gc, sym), f"Missing groupchat export: {sym}")
+            self.assertIn(sym, self.gc.__all__)
+        self.assertGreaterEqual(len(self.gc.__all__), 107)
+
+    def test_verify_policy_always_auto_verifies_chat_turn(self):
+        st, _, cfg_res = self._api_post("/api/config", {"verify_policy": "always"}, token=self.token)
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg_res["verify_policy"], "always")
+
+        fakes = FakeRunners()
+        fakes.set_reply("gpt", "Here is the verified reply.", meta={"model": "gpt-5.4"})
+
+        def reviewer_fn(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            combined = f"{rules}\n{convo}"
+            m = re.search(r'"artifact_manifest_sha256"\s*:\s*"([0-9a-f]{64})"', combined)
+            mhash = m.group(1) if m else ("0" * 64)
+            verdict = {
+                "schema_version": 1,
+                "artifact_manifest_sha256": mhash,
+                "verdict": "approve",
+                "findings": [],
+                "checks": ["Auto-verified under always policy"],
+            }
+            txt = json.dumps(verdict)
+            draft.append(txt)
+            return {"ok": True, "text": txt, "meta": {"model": "claude-sonnet-5-5"}}
+
+        fakes.set_sequence("claude", [reviewer_fn])
+        fakes.set_sequence("gemini", [reviewer_fn])
+        with fakes.patched(self.gc):
+            st, _, _ = self._api_post("/api/send", {"text": "@gpt Answer clearly"}, token=self.token)
+            self.assertEqual(st, 200)
+            state = self._wait_idle()
+
+        gpt_msg = [m for m in state["messages"] if m["role"] == "gpt"][-1]
+        vmeta = (gpt_msg.get("meta") or {}).get("verification")
+        self.assertIsInstance(vmeta, dict)
+        self.assertEqual(vmeta["status"], "delivered")
+        self.assertEqual(vmeta["review"]["verdict"], "approve")
+        self.assertNotEqual(vmeta["reviewer"], "gpt")
 
 
 if __name__ == "__main__":

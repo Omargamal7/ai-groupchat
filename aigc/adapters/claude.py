@@ -17,7 +17,15 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     if sel.get("full"):
         cmd += ["--permission-mode", "bypassPermissions"]
     else:
-        cmd += ["--permission-mode", "dontAsk", "--tools", ",".join(tools + web)]   # read-only whitelist
+        cmd += [
+            "--permission-mode",
+            "dontAsk",
+            "--mcp-config",
+            '{"mcpServers":{}}',
+            "--disable-slash-commands",
+            "--tools",
+            ",".join(tools + web),
+        ]   # strict read-only whitelist
     if web:
         cmd += ["--allowedTools", ",".join(web)]       # web tools need approval; nothing else is pre-approved
     if sel["mode"] == "normal" and not sel.get("full"):
@@ -53,11 +61,18 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     meta = {"effort": sel["effort"]} if sel["effort"] else {}
     if result:
         text = (result.get("result") or "").strip()
-        models = list((result.get("modelUsage") or {}).keys())
+        usage = result.get("usage")
+        if isinstance(usage, dict) and usage:
+            meta["usage"] = dict(usage)
+        model_usage = result.get("modelUsage") or {}
+        models = list(model_usage.keys())
         if models:
             meta["model"] = models[0]
+            first_mu = model_usage.get(models[0]) or {}
+            meta["model_version"] = str(first_mu.get("canonicalModel") or models[0])
         elif sel["model"]:
             meta["model"] = sel["model"]
+            meta["model_version"] = sel["model"]
         if not result.get("is_error") and text:
             return {"ok": True, "text": text, "meta": meta}
         detail = text or tail(r["err"]) or "Claude returned an error."

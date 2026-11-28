@@ -8,8 +8,9 @@ import secrets
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any, Dict, Optional
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
 CHATS_DIR = APP_DIR / "chats"
@@ -20,6 +21,8 @@ CONFIG_PATH = APP_DIR / "config.json"
 MEMORY_PATH = APP_DIR / "memory.md"
 MEMORY_MAX = 20000
 BLINDTESTS_PATH = APP_DIR / "blindtests.json"   # votes from blind A/B tests
+EXPERIENCE_PATH = APP_DIR / "experience.jsonl"
+TRACES_DIR = APP_DIR / "traces"
 
 MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
 MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
@@ -125,9 +128,13 @@ DEFAULT_CONFIG = {
     "discuss_rounds": 1,                  # Keep discussing: rounds per click (0 = until Stop)
     "summary_agent": "claude",            # who writes "Sum up"
     "memo_agent": "claude",               # who summarizes the older part of long threads ("off" = just drop it)
+    "verify_policy": "auto",              # auto | manual | always
+    "orchestration_enabled": True,        # runtime feature flag (also AIGC_ORCHESTRATION env)
     "token": "",
     "current_chat": "",
 }
+
+VERIFY_POLICIES = ("auto", "manual", "always")
 
 IS_WIN = os.name == "nt"
 
@@ -188,6 +195,9 @@ def load_config() -> dict:
                     cfg[k] = v
         except (OSError, ValueError) as e:
             print(f"[warn] could not read {CONFIG_PATH}: {e} - using defaults", file=sys.stderr)
+    if cfg.get("verify_policy") not in VERIFY_POLICIES:
+        cfg["verify_policy"] = "auto"
+    cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))
     if not cfg.get("token"):
         cfg["token"] = secrets.token_urlsafe(18)
     atomic_write_json(CONFIG_PATH, cfg)
@@ -216,3 +226,15 @@ def clean_panel(p) -> dict:
 def clean_brief(v) -> str:
     """Goal / Steering value: a string on one line (whitespace collapsed), at most BRIEF_MAX characters."""
     return re.sub(r"\s+", " ", v if isinstance(v, str) else "").strip()[:BRIEF_MAX]
+
+
+def is_orchestration_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Check whether v1.8 orchestration/verification is enabled (env overrides config)."""
+    raw = os.environ.get("AIGC_ORCHESTRATION")
+    if raw is not None:
+        val = raw.strip().lower()
+        if val in ("0", "false", "off", "no"):
+            return False
+        if val in ("1", "true", "on", "yes"):
+            return True
+    return bool((cfg or {}).get("orchestration_enabled", True))

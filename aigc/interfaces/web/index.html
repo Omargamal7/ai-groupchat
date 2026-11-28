@@ -203,6 +203,29 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 .toast{position:fixed;left:50%;bottom:130px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:10px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:30;max-width:90vw}
 .toast.show{opacity:1}
 .lock{max-width:420px;margin:20vh auto;text-align:center;color:var(--muted);padding:0 20px}
+.vfy{margin-top:8px;border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--bg);font-size:12.5px}
+.vfy-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.vfy-badge{font-size:10.5px;font-weight:700;letter-spacing:.03em;border:1px solid currentColor;border-radius:6px;padding:1px 6px}
+.vfy-badge.ok{color:var(--ok)}
+.vfy-badge.warn{color:var(--claude)}
+.vfy-badge.bad{color:var(--err)}
+.vfy-who{color:var(--muted)}
+.vfy-hash{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--muted)}
+.vfy-fb{margin-left:auto;display:inline-flex;gap:4px}
+.vfy-fbtn{border:1px solid var(--line);background:transparent;border-radius:7px;padding:1px 6px;font-size:12px;line-height:1.3}
+.vfy-fbtn:hover{background:var(--soft)}
+.vfy-fbtn.on{border-color:var(--accent);background:var(--soft);font-weight:700}
+.vfy-det{margin-top:6px}
+.vfy-det>summary{cursor:pointer;color:var(--muted);font-size:12px}
+.vfy-sec{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
+.vfy-stitle{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-bottom:3px}
+.vfy-sum{margin:2px 0 4px}
+.vfy-chk{display:flex;gap:4px;align-items:baseline;margin:2px 0}
+.vfy-chk .ok{color:var(--ok);font-weight:700}
+.vfy-chk .bad{color:var(--err);font-weight:700}
+.vfy-sub{font-size:12px;color:var(--muted);margin:4px 0 2px}
+.vfy-list{margin:2px 0 4px;padding-left:1.2em}
+.vfy-finding{border-left:2px solid var(--line);padding-left:8px;margin:4px 0}
 </style>
 </head>
 <body>
@@ -237,6 +260,11 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
         <button class="main" id="sumBtn" title="One AI sums up where the others agree and differ">Sum up</button>
         <button class="arrow" id="sumArrow" title="Who sums up" aria-label="Who sums up" aria-haspopup="menu">▾</button>
         <div class="menu" id="sumMenu" role="menu"></div>
+      </div>
+      <div class="split">
+        <button class="main" id="verifyBtn" title="Independently verify the latest AI reply">Verify</button>
+        <button class="arrow" id="verifyArrow" title="Choose verifier" aria-label="Choose verifier" aria-haspopup="menu">▾</button>
+        <div class="menu" id="verifyMenu" role="menu"></div>
       </div>
       <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
       <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
@@ -327,6 +355,12 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
       <div class="sec">Blind tests</div>
       <div id="btStats" class="hint">No blind tests yet.</div>
 
+      <div class="sec">Verification &amp; orchestration</div>
+      <label class="switch"><input type="checkbox" id="orchOn"> <span>Enable independent verification &amp; orchestration</span></label>
+      <div class="field"><label for="verifyPolicy">Verification policy</label>
+        <select id="verifyPolicy"><option value="auto">Auto (selective by risk/uncertainty)</option><option value="manual">Manual (Verify button only)</option><option value="always">Always</option></select></div>
+      <div id="expStats" class="hint">No verification runs yet.</div>
+
       <div class="sec">CLIs &amp; sign-in</div>
       <div id="clis"></div>
       <button class="mini" id="healthBtn">Re-check</button>
@@ -354,6 +388,7 @@ try{
 
 let CFG = null, PANEL = null, MODELS = {}, since = 0, chatId = null, busy = false, pollTimer = null, polling = false, pickAid = null;
 let REV = null, JUMP = null;   // thread revision (redraw when a message changes) · message to scroll to after a search
+let VERIFIABLE_SEQS = [];
 const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
 const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
 
@@ -449,6 +484,11 @@ function addMsg(m){
     b.appendChild(box);
   }
   const tools = document.createElement("div"); tools.className = "tools";
+  if (!isUser && !meta.retrying && ["msg","summary"].includes(m.kind)){
+    VERIFIABLE_SEQS.push(m.seq);
+    const vbtn = document.createElement("button"); vbtn.textContent = "verify"; vbtn.title = "Independently verify this reply";
+    vbtn.onclick = ()=>verifyMessage(m.seq, null); tools.appendChild(vbtn);
+  }
   if (!isUser && !meta.retrying && ["msg","error","summary"].includes(m.kind)){
     const r = document.createElement("button"); r.textContent = "↻"; r.title = "Retry: ask " + (NAMES[m.role]||m.role) + " again, optionally with another model or effort";
     r.onclick = ()=>openRetry(m); tools.appendChild(r);
@@ -466,7 +506,126 @@ function addMsg(m){
         (v.kind === "pass" ? "<div>(had nothing to add)</div>" : v.kind === "error" ? '<div style="white-space:pre-wrap">'+esc(v.text)+'</div>' : '<div class="body">'+md(v.text)+'</div>') + '</div>').join("");
     b.appendChild(det);
   }
+  if (meta.verification && typeof meta.verification === "object"){
+    b.appendChild(renderVerification(meta.verification));
+  }
   row.appendChild(b); list.appendChild(row);
+}
+function renderVerification(v){
+  const box = document.createElement("div"); box.className = "vfy";
+  const head = document.createElement("div"); head.className = "vfy-head";
+  const rev = v.review && typeof v.review === "object" ? v.review : null;
+  const rawState = String((rev && rev.verdict) || v.status || "verified");
+  const badge = document.createElement("span");
+  let label = rawState.toUpperCase(), cls = "";
+  if (rawState === "approve" || rawState === "delivered"){ label = rawState === "approve" ? "APPROVED" : "VERIFIED"; cls = "ok"; }
+  else if (rawState === "request_changes"){ label = "CHANGES REQUESTED"; cls = "warn"; }
+  else if (rawState === "escalate" || rawState === "escalated"){ label = "ESCALATED"; cls = "warn"; }
+  else if (rawState === "blocked"){ label = "BLOCKED"; cls = "bad"; }
+  badge.className = "vfy-badge" + (cls ? " " + cls : "");
+  badge.textContent = label;
+  head.appendChild(badge);
+  const who = document.createElement("span"); who.className = "vfy-who";
+  const rName = v.reviewer ? (NAMES[v.reviewer] || String(v.reviewer)) : "auto";
+  who.textContent = "Reviewed by " + rName + (v.reviewer_model ? " (" + String(v.reviewer_model) + ")" : "");
+  head.appendChild(who);
+  if (v.manifest_sha256){
+    const h = document.createElement("code"); h.className = "vfy-hash";
+    h.textContent = "#" + String(v.manifest_sha256).slice(0, 12);
+    h.title = "Manifest SHA-256: " + String(v.manifest_sha256);
+    head.appendChild(h);
+  }
+  if (v.trace_id){
+    const fb = document.createElement("span"); fb.className = "vfy-fb";
+    for (const [val, icon, ttl] of [["up","👍","Mark verification helpful"],["down","👎","Mark verification unhelpful"]]){
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "vfy-fbtn" + (v.feedback === val ? " on" : "");
+      btn.textContent = icon; btn.title = ttl;
+      btn.onclick = ()=>sendVerifyFeedback(String(v.trace_id), val);
+      fb.appendChild(btn);
+    }
+    head.appendChild(fb);
+  }
+  box.appendChild(head);
+
+  const det = v.deterministic && typeof v.deterministic === "object" ? v.deterministic : {};
+  const detChecks = Array.isArray(det.checks) ? det.checks : [];
+  const findings = rev && Array.isArray(rev.findings) ? rev.findings : [];
+  const aiChecks = rev && Array.isArray(rev.checks) ? rev.checks : [];
+  const reasons = Array.isArray(v.escalation_reasons) ? v.escalation_reasons : [];
+
+  const details = document.createElement("details"); details.className = "vfy-det";
+  const sum = document.createElement("summary");
+  sum.textContent = "Deterministic: " + (det.passed === false ? "failed" : "passed") +
+    " · AI review: " + (rev ? (findings.length + " finding" + (findings.length === 1 ? "" : "s")) : (reasons.length ? reasons.length + " note" + (reasons.length === 1 ? "" : "s") : "none"));
+  details.appendChild(sum);
+
+  const secDet = document.createElement("div"); secDet.className = "vfy-sec";
+  const tDet = document.createElement("div"); tDet.className = "vfy-stitle"; tDet.textContent = "Deterministic Checks";
+  secDet.appendChild(tDet);
+  const sDet = document.createElement("div"); sDet.className = "vfy-sum";
+  sDet.textContent = (det.passed === false ? "FAILED" : "PASSED") + (det.summary ? " — " + String(det.summary) : "");
+  secDet.appendChild(sDet);
+  for (const chk of detChecks){
+    if (!chk || typeof chk !== "object") continue;
+    const rowC = document.createElement("div"); rowC.className = "vfy-chk";
+    const ic = document.createElement("span"); ic.className = chk.passed ? "ok" : "bad";
+    ic.textContent = chk.passed ? "✓" : "✗";
+    const nm = document.createElement("b"); nm.textContent = String(chk.name || "check");
+    rowC.appendChild(ic); rowC.appendChild(nm);
+    if (chk.detail){
+      const d = document.createElement("span"); d.textContent = "— " + String(chk.detail);
+      rowC.appendChild(d);
+    }
+    secDet.appendChild(rowC);
+  }
+  details.appendChild(secDet);
+
+  const secAi = document.createElement("div"); secAi.className = "vfy-sec";
+  const tAi = document.createElement("div"); tAi.className = "vfy-stitle"; tAi.textContent = "Independent AI Review";
+  secAi.appendChild(tAi);
+  if (rev){
+    if (aiChecks.length){
+      const subC = document.createElement("div"); subC.className = "vfy-sub"; subC.textContent = "Checks:";
+      secAi.appendChild(subC);
+      const ul = document.createElement("ul"); ul.className = "vfy-list";
+      for (const c of aiChecks){
+        const li = document.createElement("li"); li.textContent = String(c); ul.appendChild(li);
+      }
+      secAi.appendChild(ul);
+    }
+    if (findings.length){
+      const subF = document.createElement("div"); subF.className = "vfy-sub"; subF.textContent = "Findings:";
+      secAi.appendChild(subF);
+      for (const f of findings){
+        if (!f || typeof f !== "object") continue;
+        const fd = document.createElement("div"); fd.className = "vfy-finding";
+        const hdr = document.createElement("div");
+        const sev = document.createElement("b"); sev.textContent = "[" + String(f.severity || "note") + "] ";
+        const loc = document.createElement("span"); loc.textContent = String(f.location || "");
+        hdr.appendChild(sev); hdr.appendChild(loc); fd.appendChild(hdr);
+        if (f.issue){ const iss = document.createElement("div"); iss.textContent = String(f.issue); fd.appendChild(iss); }
+        if (f.fix){ const fx = document.createElement("div"); fx.className = "vfy-who"; fx.textContent = "Fix: " + String(f.fix); fd.appendChild(fx); }
+        secAi.appendChild(fd);
+      }
+    } else {
+      const okMsg = document.createElement("div"); okMsg.className = "vfy-sum"; okMsg.textContent = "No findings reported.";
+      secAi.appendChild(okMsg);
+    }
+  } else if (reasons.length){
+    const ulR = document.createElement("ul"); ulR.className = "vfy-list";
+    for (const r of reasons){
+      const li = document.createElement("li"); li.textContent = String(r); ulR.appendChild(li);
+    }
+    secAi.appendChild(ulR);
+  } else {
+    const noneMsg = document.createElement("div"); noneMsg.className = "vfy-sum"; noneMsg.textContent = "No AI review verdict recorded.";
+    secAi.appendChild(noneMsg);
+  }
+  details.appendChild(secAi);
+  box.appendChild(details);
+  return box;
 }
 function compareRow(m){
   const meta = m.meta || {}, vs = meta.variants || [], order = meta.order || [0,1], vote = meta.vote;
@@ -526,7 +685,7 @@ function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
 function setBusy(b){
   busy = b;
   $("stopBtn").style.display = b ? "" : "none";
-  for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","cmpBtn","sendBtn","newBtn"]) $(id).disabled = b;
+  for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","cmpBtn","sendBtn","newBtn"]) $(id).disabled = b;
   if (b) closeMenus();
 }
 
@@ -534,10 +693,10 @@ async function poll(){
   if (polling) return; polling = true; clearTimeout(pollTimer);
   try{
     const s = await api("GET", "/api/state?since=" + since);
-    if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; $("list").innerHTML = ""; polling = false; return poll(); }
+    if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; VERIFIABLE_SEQS = []; $("list").innerHTML = ""; polling = false; return poll(); }
     if (REV !== null && s.rev !== REV){      // a message changed in place (retry, vote): redraw, keep the scroll position
       const keep = $("main").scrollTop;
-      REV = s.rev; since = 0; $("list").innerHTML = ""; polling = false;
+      REV = s.rev; since = 0; VERIFIABLE_SEQS = []; $("list").innerHTML = ""; polling = false;
       await poll(); $("main").scrollTop = keep; return;
     }
     REV = s.rev;
@@ -788,6 +947,40 @@ async function sumUp(aid){
   try{ await api("POST", "/api/summary", {aid: a}); if (CFG) CFG.summary_agent = a; renderSum(); kick(); }
   catch(e){ if (e.message!=="auth") toast(e.message); }
 }
+const VERIFY_CHOICES = [
+  [null, "Auto (independent)"],
+  ["gpt", "Verify with Codex"],
+  ["claude", "Verify with Claude"],
+  ["gemini", "Verify with Gemini"]
+];
+function renderVerifyMenu(){
+  const menu = $("verifyMenu"); menu.innerHTML = '<div class="mh">Independent verifier</div>';
+  for (const [rev, lbl] of VERIFY_CHOICES) menu.appendChild(menuItem(false, lbl, ()=>verifyMessage(null, rev)));
+}
+async function verifyMessage(seq, reviewer){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  const targetSeq = seq || (VERIFIABLE_SEQS.length ? VERIFIABLE_SEQS[VERIFIABLE_SEQS.length - 1] : null);
+  if (!targetSeq){ toast("No AI reply to verify yet."); return; }
+  const body = reviewer ? {seq: targetSeq, reviewer} : {seq: targetSeq};
+  setBusy(true);
+  try{
+    const d = await api("POST", "/api/verify", body);
+    const v = (d.review && d.review.verdict) || d.status || "done";
+    toast("Verification: " + v);
+    kick();
+  }catch(e){
+    if (e.message !== "auth") toast(e.message);
+  }finally{
+    setBusy(false);
+  }
+}
+async function sendVerifyFeedback(traceId, feedback){
+  try{
+    await api("POST", "/api/verify/feedback", {trace_id: traceId, feedback});
+    toast(feedback === "up" ? "Marked helpful" : "Marked unhelpful");
+    kick();
+  }catch(e){ if (e.message !== "auth") toast(e.message); }
+}
 
 /* ---------- dialogs: Retry, Blind test ---------- */
 function openDlg(title, html){ closeMenus(); $("dlgTitle").textContent = title; $("dlgBody").innerHTML = html; $("dlgRoot").classList.add("open"); }
@@ -925,8 +1118,28 @@ async function saveMemory(){
     toast("Memory saved."); loadMemory();
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
-function openSheet(){ closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadBlindStats(); }
+function openSheet(){ closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadBlindStats(); loadExperienceStats(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
+async function loadExperienceStats(){
+  try{
+    const d = await api("GET", "/api/experience");
+    const box = $("expStats");
+    box.textContent = "";
+    const total = +(d && d.total) || 0;
+    if (!total){ box.textContent = "No verification runs yet."; return; }
+    const sum = document.createElement("div");
+    sum.textContent = "Total recorded runs: " + total;
+    box.appendChild(sum);
+    const cands = d.candidates || {};
+    for (const [aid, info] of Object.entries(cands)){
+      const line = document.createElement("div");
+      const sc = info && typeof info === "object" ? (info.lcb != null ? info.lcb : info.score) : info;
+      const n = info && typeof info === "object" && info.samples != null ? " (" + info.samples + " samples)" : "";
+      line.textContent = (NAMES[aid] || aid) + ": score " + Number(sc || 0).toFixed(2) + n;
+      box.appendChild(line);
+    }
+  }catch(e){}
+}
 function statLine(aid){
   const x = (CFG.health||{})[aid];
   if (!x) return CFG.health_busy ? "Checking…" : "Not checked yet.";
@@ -939,6 +1152,8 @@ function renderSettings(){
   $("userName").value = CFG.user_name; $("mode").value = CFG.mode; $("style").value = CFG.style; $("timeout").value = CFG.timeout_sec;
   $("memOn").checked = CFG.memory_on !== false; $("memKw").value = (CFG.memory_keywords||[]).join(", ");
   $("memoAgent").value = CFG.memo_agent || "claude";
+  $("orchOn").checked = CFG.orchestration_enabled !== false;
+  $("verifyPolicy").value = CFG.verify_policy || "auto";
   $("ver").textContent = "v" + CFG.version;
   $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
   const box = $("clis"); box.innerHTML = "";
@@ -990,13 +1205,17 @@ async function init(){
   $("discussArrow").onclick = e=>{ e.stopPropagation(); renderDiscuss(); toggleMenu("discussMenu"); };
   $("sumBtn").onclick = ()=>sumUp();
   $("sumArrow").onclick = e=>{ e.stopPropagation(); renderSum(); toggleMenu("sumMenu"); };
+  $("verifyBtn").onclick = ()=>verifyMessage(null, null);
+  $("verifyArrow").onclick = e=>{ e.stopPropagation(); renderVerifyMenu(); toggleMenu("verifyMenu"); };
   $("cmpBtn").onclick = openCompare;
   document.addEventListener("click", e=>{ if (!e.target.closest(".split")) closeMenus(); });
   $("searchBtn").onclick = openSearch; $("closeSearch").onclick = closeSearch; $("searchScrim").onclick = closeSearch;
   $("searchIn").addEventListener("input", ()=>{ clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
   $("dlgClose").onclick = closeDlg; $("dlgScrim").onclick = closeDlg;
   $("memoAgent").onchange = e=>saveCfg({memo_agent: e.target.value});
-  renderDiscuss(); renderSum();
+  $("orchOn").onchange = e=>saveCfg({orchestration_enabled: e.target.checked});
+  $("verifyPolicy").onchange = e=>saveCfg({verify_policy: e.target.value});
+  renderDiscuss(); renderSum(); renderVerifyMenu();
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
   $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
   $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat;

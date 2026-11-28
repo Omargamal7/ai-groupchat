@@ -1,6 +1,7 @@
 """Group chat application state, turn orchestration, retries, blind tests, and memos."""
 
 import copy
+import inspect
 import json
 import os
 import random
@@ -10,6 +11,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from aigc import config
 from aigc.adapters import catalog
@@ -56,6 +58,7 @@ class App:
         self.bg_runner = Runner()   # background jobs (thread summaries); Stop doesn't touch them
         self.state_lock = threading.Lock()
         self.stats_lock = threading.Lock()
+        self.verify_lock = threading.Lock()
         self.busy = False
         self.job = ""               # what a multi-step job is doing ("Round 2 of 5", "Summing up · Claude")
         self.memo_busy = False
@@ -229,6 +232,7 @@ class App:
         """One AI's turn in a round. Returns 'ok', 'pass', 'error' or 'stopped'."""
         res, meta, partial = self._run_agent(chat, aid, history, kind)
         meta["turn"] = kind
+        added_msg = None
         with self.state_lock:
             if self.runner.cancel.is_set() and not res.get("ok"):
                 if partial:      # Stop pressed mid-reply: keep what had streamed so far
@@ -239,13 +243,23 @@ class App:
                     chat.add(aid, "", kind="pass", meta=meta)
                     outcome = "pass"
                 else:
-                    chat.add(aid, res["text"], meta=meta)
+                    added_msg = chat.add(aid, res["text"], meta=meta)
                     outcome = "ok"
             else:
                 chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
                 outcome = "error"
             self._files_note(chat, aid, res, outcome)
-            return outcome
+        if (
+            outcome == "ok"
+            and added_msg is not None
+            and kind == "reply"
+            and not self.runner.cancel.is_set()
+            and config.is_orchestration_enabled(self.cfg)
+            and self.cfg.get("verify_policy") == "always"
+            and not (chat.panel or {}).get("full")
+        ):
+            self._auto_verify_message(chat, added_msg, history)
+        return outcome
 
     def _round_once(self, chat, responders, kind):
         if self.cfg.get("mode") == "parallel":
@@ -645,7 +659,14 @@ class App:
 
     def public_cfg(self):
         c = {k: v for k, v in self.cfg.items() if k != "token"}
-        c.update(meta=config.AGENT_META, health=self.health, health_busy=self.health_busy, version=config.VERSION)
+        c.update(
+            meta=config.AGENT_META,
+            health=self.health,
+            health_busy=self.health_busy,
+            version=config.VERSION,
+            orchestration_enabled=config.is_orchestration_enabled(self.cfg),
+            verify_policy=self.cfg.get("verify_policy", "auto"),
+        )
         return c
 
     def update_cfg(self, body):
@@ -668,11 +689,280 @@ class App:
                 self.cfg["summary_agent"] = body["summary_agent"]
             if body.get("memo_agent") in config.AGENT_IDS + ["off"]:
                 self.cfg["memo_agent"] = body["memo_agent"]
+            if body.get("verify_policy") in config.VERIFY_POLICIES:
+                self.cfg["verify_policy"] = body["verify_policy"]
+            if "orchestration_enabled" in body:
+                self.cfg["orchestration_enabled"] = bool(body["orchestration_enabled"])
             if isinstance(body.get("bins"), dict):
                 for a in config.AGENT_IDS:
                     if a in body["bins"]:
                         self.cfg["bins"][a] = str(body["bins"][a]).strip()[:300]
             self.save_cfg()
+
+    # -- v1.8 orchestration / independent verification
+    def _build_orchestrator(self, panel: Dict[str, Any], cwd: Path):
+        from aigc.adapters.capabilities import AdapterExecutionBackend
+        from aigc.core.experience import Experience
+        from aigc.core.orchestrator import Orchestrator
+        from aigc.core.router import Router
+        from aigc.core.trace import TraceStore
+
+        exp = Experience(config.EXPERIENCE_PATH)
+        trace_store = TraceStore(config.TRACES_DIR)
+
+        r_params = inspect.signature(Router.__init__).parameters
+        r_kwargs = {}
+        if "experience" in r_params:
+            r_kwargs["experience"] = exp
+        router = Router(**r_kwargs)
+
+        b_params = inspect.signature(AdapterExecutionBackend.__init__).parameters
+        avail = {
+            "cfg": self.cfg,
+            "panel": panel,
+            "runner": self.runner,
+            "cwd": cwd,
+            "timeout_sec": int(self.cfg.get("timeout_sec") or 300),
+        }
+        b_kwargs = {k: v for k, v in avail.items() if k in b_params}
+        backend = AdapterExecutionBackend(**b_kwargs)
+        return Orchestrator(backend=backend, router=router, experience=exp, trace_store=trace_store)
+
+    @staticmethod
+    def _format_verification_record(res: Dict[str, Any], worker: str, worker_model: str) -> Dict[str, Any]:
+        status = res.get("status") or ""
+        det = res.get("deterministic_report") or {}
+        verdict = res.get("verdict")
+        manifest_sha = res.get("manifest_sha256") or ""
+        return {
+            "trace_id": res.get("trace_id") or "",
+            "status": status,
+            "deterministic": det,
+            "review": verdict,
+            "first_verdict": res.get("first_verdict"),
+            "final_verdict": res.get("final_verdict"),
+            "manifest_sha256": manifest_sha,
+            "worker": res.get("worker") or worker,
+            "worker_model": res.get("worker_model") or worker_model,
+            "reviewer": res.get("reviewer") or "",
+            "reviewer_model": res.get("reviewer_model") or "",
+            "calls": int(res.get("calls") or 0),
+            "escalation_reasons": list(res.get("escalation_reasons") or []),
+            "latency_sec": res.get("latency_sec", 0.0),
+            "feedback": None,
+            "ts": time.time(),
+        }
+
+    def _auto_verify_message(self, chat, msg: Dict[str, Any], history: List[Dict[str, Any]]) -> None:
+        seq = msg["seq"]
+        worker = msg["role"]
+        draft = msg.get("text") or ""
+        worker_model = (msg.get("meta") or {}).get("model", "")
+        with self.state_lock:
+            prev_job = self.job
+            panel = copy.deepcopy(chat.panel)
+            panel["full"] = False
+            enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+            if worker not in enabled:
+                enabled.append(worker)
+            task = next(
+                (x.get("text") or "" for x in reversed(history) if x.get("role") == "user" and x.get("text")),
+                "",
+            )
+            if not task:
+                task = chat.goal or draft[:500] or "Verify AI response"
+            criteria = chat.steering or chat.goal or ""
+            cwd = config.WORK_DIR
+            if panel.get("workdir") and any(panel["agents"][a].get("mode") == "cli" for a in enabled):
+                cand = Path(os.path.expanduser(panel["workdir"]))
+                if cand.is_dir():
+                    cwd = cand
+        self._set_job(f"Verifying {config.AGENT_META[worker]['name']}")
+        try:
+            with self.verify_lock:
+                if self.runner.cancel.is_set():
+                    return
+                orch = self._build_orchestrator(panel, cwd)
+                res = orch.run(
+                    task=task,
+                    enabled=enabled,
+                    explicit_verify=True,
+                    draft=draft,
+                    criteria=criteria,
+                    preferred_worker=worker,
+                    preferred_reviewer=None,
+                    context={
+                        "chat_id": chat.id,
+                        "seq": seq,
+                        "explicit_verify": True,
+                        "verify_policy": "always",
+                        "worker_model": worker_model,
+                    },
+                )
+            if self.runner.cancel.is_set():
+                return
+            verification = self._format_verification_record(res, worker, worker_model)
+            with self.state_lock:
+                cur_msg = chat.find(seq)
+                if cur_msg is not None:
+                    cur_msg.setdefault("meta", {})["verification"] = verification
+                    chat.rev += 1
+                    chat.save()
+        except Exception:
+            pass
+        finally:
+            self._set_job(prev_job)
+
+    def verify_message(self, seq: int, reviewer: Optional[str] = None) -> Tuple[bool, Any]:
+        if not config.is_orchestration_enabled(self.cfg):
+            return False, {"code": 503, "error": "orchestration disabled"}
+        if reviewer is not None:
+            reviewer = str(reviewer).strip() or None
+        if reviewer is not None and reviewer not in config.AGENT_IDS:
+            return False, {"code": 400, "error": "reviewer must be gpt, gemini, or claude"}
+
+        with self.state_lock:
+            if self.busy:
+                return False, {"code": 409, "error": "The AIs are still replying. Wait or press Stop."}
+            m = self.chat.find(seq)
+            if not m:
+                return False, {"code": 404, "error": "Message not found."}
+            if m.get("role") not in config.AGENT_IDS or m.get("kind") not in ("msg", "summary"):
+                return False, {"code": 400, "error": "Only AI replies can be verified."}
+            worker = m["role"]
+            if reviewer and reviewer == worker:
+                return False, {"code": 400, "error": "Independent reviewer must differ from the message author."}
+            self._claim()
+            self.job = f"Verifying #{seq}"
+            chat = self.chat
+            panel = copy.deepcopy(chat.panel)
+            panel["full"] = False
+            draft = m.get("text") or ""
+            history = [x for x in chat.messages if x["seq"] < seq]
+            enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+            if worker not in enabled:
+                enabled.append(worker)
+            if reviewer and reviewer not in enabled:
+                enabled.append(reviewer)
+            task = next(
+                (x.get("text") or "" for x in reversed(history) if x.get("role") == "user" and x.get("text")),
+                "",
+            )
+            if not task:
+                task = chat.goal or draft[:500] or "Verify AI response"
+            criteria = chat.steering or chat.goal or ""
+            cwd = config.WORK_DIR
+            if panel.get("workdir") and any(panel["agents"][a].get("mode") == "cli" for a in enabled):
+                cand = Path(os.path.expanduser(panel["workdir"]))
+                if cand.is_dir():
+                    cwd = cand
+            worker_model = (m.get("meta") or {}).get("model", "")
+
+        try:
+            from aigc.core.budget import Blocked
+
+            orch = self._build_orchestrator(panel, cwd)
+            res = orch.run(
+                task=task,
+                enabled=enabled,
+                explicit_verify=True,
+                draft=draft,
+                criteria=criteria,
+                preferred_worker=worker,
+                preferred_reviewer=reviewer,
+                context={
+                    "chat_id": chat.id,
+                    "seq": seq,
+                    "explicit_verify": True,
+                    "verify_policy": self.cfg.get("verify_policy", "auto"),
+                    "worker_model": worker_model,
+                },
+            )
+        except Blocked as e:
+            return False, {"code": 409, "error": str(e)}
+        except Exception as e:
+            return False, {"code": 500, "error": f"Verification failed: {e}"}
+        finally:
+            with self.state_lock:
+                self.typing = []
+                self.drafts = {}
+                self.busy = False
+                self.job = ""
+
+        verification = self._format_verification_record(res, worker, worker_model)
+        status = verification["status"]
+        det = verification["deterministic"]
+        verdict = verification["review"]
+        manifest_sha = verification["manifest_sha256"]
+        with self.state_lock:
+            cur_msg = chat.find(seq)
+            if cur_msg is not None:
+                cur_msg.setdefault("meta", {})["verification"] = verification
+                chat.rev += 1
+                chat.save()
+
+        return True, {
+            "ok": status != "blocked",
+            "trace_id": verification["trace_id"],
+            "status": status,
+            "deterministic": det,
+            "review": verdict,
+            "manifest_sha256": manifest_sha,
+            "worker": verification["worker"],
+            "reviewer": verification["reviewer"],
+            "calls": verification["calls"],
+            "escalation_reasons": verification["escalation_reasons"],
+        }
+
+    def verify_feedback(self, trace_id: str, feedback: str) -> bool:
+        from aigc.core.experience import Experience
+
+        tid = str(trace_id or "").strip()
+        fb = str(feedback or "").strip().lower()
+        if not tid or fb not in ("up", "down"):
+            return False
+        exp_ok = Experience(config.EXPERIENCE_PATH).record_feedback(tid, fb)
+        msg_ok = False
+        with self.state_lock:
+            for m in self.chat.messages:
+                v = (m.get("meta") or {}).get("verification")
+                if isinstance(v, dict) and v.get("trace_id") == tid:
+                    v["feedback"] = fb
+                    self.chat.rev += 1
+                    self.chat.save()
+                    msg_ok = True
+        return bool(exp_ok or msg_ok)
+
+    def experience_summary(self) -> Dict[str, Any]:
+        from aigc.core.experience import Experience
+
+        exp = Experience(config.EXPERIENCE_PATH)
+        if hasattr(exp, "summary"):
+            out = dict(exp.summary())
+        else:
+            entries = exp.entries() if hasattr(exp, "entries") else []
+            out = {"total": len(entries), "entries": entries}
+        if "candidates" not in out and hasattr(exp, "score_candidates"):
+            scores = exp.score_candidates("", config.AGENT_IDS, role="worker")
+            out["candidates"] = {
+                aid: {"score": sc.score, "lcb": sc.lcb, "samples": sc.samples, "reason": sc.reason}
+                for aid, sc in scores.items()
+            }
+        return out
+
+    def list_traces(self, limit: int = 50) -> List[Dict[str, Any]]:
+        from aigc.core.trace import TraceStore
+
+        lim = max(1, min(200, int(limit or 50)))
+        return TraceStore(config.TRACES_DIR).list_recent(limit=lim)
+
+    def get_trace(self, trace_id: str) -> Optional[Dict[str, Any]]:
+        from aigc.core.trace import TraceStore
+
+        tid = str(trace_id or "").strip()
+        if not re.fullmatch(r"[\w.-]+", tid):
+            return None
+        return TraceStore(config.TRACES_DIR).get(tid)
 
     def new_chat(self):
         with self.state_lock:

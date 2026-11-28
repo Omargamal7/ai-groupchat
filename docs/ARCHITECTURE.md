@@ -1,0 +1,88 @@
+# Architecture — AI Group Chat v1.8
+
+AI Group Chat v1.8 splits the original `groupchat.py` monolith into a modular, Python 3.9+ standard-library-only `aigc/` package and introduces an isolated orchestration and independent verification kernel.
+
+## Package Layout & Dependency DAG
+
+```
+groupchat.py                  # Thin CLI entrypoint & backward-compatible re-export facade
+aigc/
+├── config.py                 # Leaf constants, paths, config loading, AIGC_ORCHESTRATION flag
+├── storage/                  # Thread JSON, upload handling, blindtest persistence
+├── intelligence/memory/      # Shared memory.md loading & keyword gating
+├── execution/                # Workspace snapshot diffing (changed-files notes)
+├── adapters/                 # CLI runners (codex, gemini/agy, claude), capabilities, model catalog
+├── chat/                     # Prompt builder & App turn/verification orchestration
+├── interfaces/web/           # Stdlib HTTP server (server.py) & single-file Web UI (index.html)
+├── core/                     # Independent orchestration kernel (stdlib + core/verification only)
+│   ├── contracts.py          # Pure dataclasses & typing.Protocol contracts
+│   ├── budget.py             # Global 4-call / 900s deadline & 2-call re-review reserve
+│   ├── state_machine.py      # Strict 10-state execution transitions
+│   ├── router.py             # Task classification, risk/uncertainty, cooldowns, candidate choice
+│   ├── experience.py         # Append-only 0o600 JSONL store & Beta-Binomial LCB scoring
+│   ├── trace.py              # Redacted ExecutionTrace & 0o700/0o600 TraceStore (pruned >200)
+│   └── orchestrator.py       # Explicit Verify & selective Auto verification loop
+└── verification/             # Separated deterministic & independent AI verification
+    ├── verdicts.py           # Strict 5-field ReviewVerdict schema & raw_decode parser
+    ├── validators.py         # Composable deterministic checks (non_empty, not_pass, max_length, balanced_code_fences)
+    ├── manifests.py          # Canonical SHA-256 artifact & validation binding
+    └── reviewers.py          # Anti-injection DATA-<hex> review_prompt & IndependentReviewer
+```
+
+### Strict Kernel Isolation
+
+`aigc/core/*` and `aigc/verification/*` depend **only** on Python 3.9+ stdlib and `aigc.core` / `aigc.verification`. They contain **zero** imports from `aigc.chat`, `aigc.interfaces`, `aigc.adapters`, `aigc.storage`, or `aigc.config`. All cross-layer interaction passes through `typing.Protocol` interfaces and stdlib dataclasses defined in `aigc/core/contracts.py` (`ExecutionBackend`, `RouterContract`, `ReviewerContract`, `ExperienceStore`, `VerificationCheck`).
+
+## Separated Verification & Artifact Binding
+
+Verification strictly separates deterministic checks from independent AI review:
+
+1. **Deterministic Checks (`aigc/verification/validators.py`)**:
+   - Composable `VerificationCheck` checks (`non_empty`, `not_pass`, `max_length`, `balanced_code_fences`) run via `run_deterministic_checks(...)`, producing a `DeterministicReport` with per-check `CheckResult` evidence.
+   - An AI approval verdict is rejected if `DeterministicReport.passed` is `False`.
+2. **Canonical Manifest Binding (`aigc/verification/manifests.py`)**:
+   - `build_manifest(...)` computes `artifact_manifest_sha256` using null-byte-delimited SHA-256 over canonical JSON of `task`, `criteria`, `draft`, workspace artifacts (`ARTIFACT_LIMIT = 512 KiB`, max 50 files, symlinks/special files rejected), and the `DeterministicReport`.
+   - `verify_artifact_binding(...)` ensures any post-review modification to the draft, task, criteria, or workspace invalidates prior verification.
+3. **Independent AI Review (`aigc/verification/reviewers.py`, `verdicts.py`)**:
+   - Explicit Verify always enforces `reviewer != worker`.
+   - `review_prompt(...)` wraps untrusted draft/artifact material inside a random `DATA-<hex>` / `END-DATA-<hex>` fence with an anti-injection preamble, tools-disabled wording, deterministic check results, and the strict 5-field JSON verdict schema (`schema_version`, `artifact_manifest_sha256`, `verdict`, `findings`, `checks`).
+   - `parse_verdict(...)` locates JSON via `JSONDecoder.raw_decode` and validates exact schema keys, `schema_version == 1`, matching `artifact_manifest_sha256`, bounded findings (`<= 30`), non-empty `checks`, and verdict/finding consistency (`approve` forbids blocking findings; `request_changes` / `escalate` require at least one blocking finding).
+
+## Global Budget & Re-Review Reserve
+
+`aigc/core/budget.py` enforces a global ceiling across every model call in an orchestration run (`Budget(max_calls=4, total_timeout=900)`):
+- Every model invocation (classification if model-based, drafting, review, correction, re-review) must call `budget.reserve(step_label)` and stays bounded by `budget.remaining()`.
+- Before entering `correcting` after `request_changes`, `Orchestrator` checks `budget.can_afford(2)` so a correction call is never spent unless budget remains for an independent re-review; otherwise it escalates/blocks cleanly (`Blocked`).
+
+## Read-Only Capability Enforcement
+
+Read-only execution is enforced through real CLI flags and capability inspection in `aigc/adapters/capabilities.py` (`provider_capabilities(aid, role, cfg, panel)`), rather than prompt instructions:
+- **Codex (`gpt`)**: `--sandbox read-only` (and `--output-schema` support).
+- **Claude (`claude`)**: `--permission-mode dontAsk --strict-mcp-config --mcp-config '{"mcpServers":{}}' --disable-slash-commands --tools <whitelist_or_empty>`.
+- **Gemini (`gemini` / `agy`)**: binary resolution + verified `agent.md` under `AGY_AGENTS_DIR` with read-only `tools:` frontmatter whitelist + runtime stream guard (`init.agent` and `step_update.tool_name`).
+- Any path where `full=True`, binary is missing, or preconditions fail yields `read_only_enforced=False` and is rejected by both `Router.choose` and `AdapterExecutionBackend.invoke(..., require_read_only=True)`.
+- Provider `usage` and `model_version` are extracted into `meta` when reported by the CLI.
+
+## State Machine
+
+`aigc/core/state_machine.py` enforces strict transitions across 10 states:
+- Active: `queued`, `assessing`, `drafting`, `checking`, `reviewing`, `correcting`, `rereviewing`
+- Terminal: `delivered`, `escalated`, `blocked`
+- `queued -> assessing -> drafting|reviewing|blocked`; `checking` gates entry to `reviewing`/`rereviewing`/`delivered`; `correcting` may only re-enter `checking` (once, followed by `rereviewing`) or terminate in `escalated`/`blocked`.
+
+## Experience Scoring & Redacted Traces
+
+- **Experience (`aigc/core/experience.py`)**: Appends 23-field records to `~/.ai-groupchat/experience.jsonl` (`0o600`). `score_candidates(...)` excludes `delivered_unreviewed` from quality ratios, keeps candidates with `< 3` reviewed samples neutral at `0.50`, and applies Beta-Binomial shrinkage (`alpha0=2.0, beta0=2.0`) plus a conservative Lower Confidence Bound (`lcb`). `record_feedback(trace_id, "up"|"down")` atomically updates feedback.
+- **Execution Traces (`aigc/core/trace.py`)**: `TraceStore` stores `ExecutionTrace` JSON files under `~/.ai-groupchat/traces/` (`0o700` dir, `0o600` files, pruned beyond 200 traces). `redact_text(...)` strips tokens/API keys/auth headers, and traces store `task_sha256` and diagnostic summaries without retaining raw prompt or draft bodies.
+
+## Upstream Provenance
+
+Provenance, commit hashes, SHA-256 digests, and licenses for local reference controllers (`arena-plurilog/ctl.py`, `orchestrator/orctl.py`) and pinned submodules under `imports/` (`AionUi`, `goose`, `hermes-agent`, `orchestration-research`) are recorded in `upstream.lock`.
+
+## Intended Future Extension Points
+
+No speculative stub modules exist in v1.8. Future integrations are intended to attach cleanly to existing contracts:
+- **New Model/Tool Backends**: Implement `ExecutionBackend` (`aigc/core/contracts.py`) to add new local or API-backed providers without altering `aigc/core/` or `aigc/verification/`.
+- **Custom Validators**: Implement `VerificationCheck` (`name`, `run(text, artifacts) -> CheckResult`) and pass into `Orchestrator(..., validators=...)` for domain-specific deterministic gates (e.g., syntax/lint/schema checks).
+- **Custom Routers / Policy Engines**: Implement `RouterContract` for adaptive routing or cost-aware policies.
+- **External Pull Workflows (e.g., Toddle Pull Handoff)**: Future scheduled/pull workflows can feed tasks and read-only artifacts into `Orchestrator.run(...)` or `App` handlers while keeping external network I/O outside `aigc/core/`.

@@ -116,6 +116,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "chat not found"})
             return self._send(200, md, "text/markdown; charset=utf-8",
                               {"Content-Disposition": f'attachment; filename="{name}"'})
+        if u.path == "/api/experience":
+            return self._send(200, app.experience_summary())
+        if u.path == "/api/traces":
+            try:
+                limit = int((q.get("limit") or ["50"])[0])
+            except ValueError:
+                limit = 50
+            return self._send(200, {"traces": app.list_traces(limit=limit)})
+        if u.path == "/api/trace":
+            tid = (q.get("id") or [""])[0].strip()
+            if not tid:
+                return self._send(400, {"error": "missing trace id"})
+            tr = app.get_trace(tid)
+            if tr is None:
+                return self._send(404, {"error": "trace not found"})
+            return self._send(200, {"trace": tr})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -205,6 +221,35 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/open":
             ok = app.open_chat(str(body.get("id") or ""))
             return self._send(200 if ok else 409, {"ok": ok})
+        if u.path == "/api/verify":
+            if not config.is_orchestration_enabled(app.cfg):
+                return self._send(503, {"error": "orchestration disabled"})
+            raw_seq = body.get("seq")
+            if isinstance(raw_seq, bool):
+                return self._send(400, {"error": "seq must be a message number"})
+            try:
+                seq = int(raw_seq)
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seq must be a message number"})
+            reviewer = body.get("reviewer")
+            if reviewer is not None:
+                reviewer = str(reviewer).strip() or None
+            if reviewer is not None and reviewer not in config.AGENT_IDS:
+                return self._send(400, {"error": "reviewer must be gpt, gemini, or claude"})
+            ok, res = app.verify_message(seq, reviewer=reviewer)
+            if not ok:
+                code = int(res.get("code") or 409) if isinstance(res, dict) else 409
+                err = res.get("error") if isinstance(res, dict) else str(res)
+                return self._send(code, {"ok": False, "error": err})
+            return self._send(200, res)
+        if u.path == "/api/verify/feedback":
+            tid = str(body.get("trace_id") or "").strip()
+            fb = str(body.get("feedback") or "").strip().lower()
+            if not tid or fb not in ("up", "down"):
+                return self._send(400, {"error": "trace_id and feedback ('up' or 'down') are required"})
+            if not app.verify_feedback(tid, fb):
+                return self._send(404, {"ok": False, "error": "trace not found"})
+            return self._send(200, {"ok": True, "trace_id": tid, "feedback": fb})
         return self._send(404, {"error": "not found"})
 
 
