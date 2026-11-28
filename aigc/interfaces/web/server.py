@@ -1,0 +1,309 @@
+"""HTTP server, request handler, static web UI serving, and CLI entrypoint."""
+
+import argparse
+import json
+import re
+import secrets
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from aigc import config
+from aigc.chat.app import App
+from aigc.intelligence.memory.shared import read_memory
+from aigc.storage.blindtests import blindtest_stats
+from aigc.storage.chats import list_chats, search_chats
+from aigc.storage.uploads import attachment_path
+
+INDEX_HTML = Path(__file__).with_name("index.html").read_bytes().decode("utf-8")
+
+APP = None  # set in main()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AIGroupChat/" + config.VERSION
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _app(self):
+        if APP is not None:
+            return APP
+        gc = sys.modules.get("groupchat")
+        return getattr(gc, "APP", None) if gc is not None else None
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(body, bytes):
+            data = body
+        elif ctype.startswith("application/json"):
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        else:
+            data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authed(self, q, app=None):
+        app = app or self._app()
+        tok = self.headers.get("X-Token") or (q.get("t") or [""])[0]
+        return secrets.compare_digest(tok, app.cfg["token"])
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 2_000_000:
+            return None
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except ValueError:
+            return None
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path in ("/", "/index.html"):
+            return self._send(200, INDEX_HTML, "text/html; charset=utf-8", {
+                "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:"})
+        if not u.path.startswith("/api/"):
+            return self._send(404, {"error": "not found"})
+        app = self._app()
+        if not self._authed(q, app):
+            return self._send(401, {"error": "Missing or wrong token. Open the link printed in the terminal."})
+        if u.path == "/api/state":
+            try:
+                since = int((q.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            return self._send(200, app.state(since))
+        if u.path == "/api/config":
+            return self._send(200, app.public_cfg())
+        if u.path == "/api/memory":
+            return self._send(200, {"text": read_memory(), "max": config.MEMORY_MAX})
+        if u.path == "/api/models":
+            if not app.models and not app.models_busy:
+                app.refresh_models()
+            return self._send(200, {"models": app.models, "busy": app.models_busy})
+        if u.path == "/api/search":
+            return self._send(200, {"hits": search_chats((q.get("q") or [""])[0])})
+        if u.path == "/api/blindtests":
+            return self._send(200, {"groups": blindtest_stats()})
+        if u.path == "/api/chats":
+            return self._send(200, {"chats": list_chats(), "current": app.chat.id})
+        if u.path == "/api/file":
+            chat_id, uid = (q.get("chat") or [""])[0], (q.get("id") or [""])[0]
+            a = app.find_attachment(chat_id, uid) if re.fullmatch(r"[\w-]+", chat_id or "") else None
+            try:
+                path = attachment_path(chat_id, a) if a else None
+            except ValueError:
+                path = None
+            if not path or not path.exists():
+                return self._send(404, {"error": "file not found"})
+            inline = a.get("kind") in ("image", "pdf")
+            fname = re.sub(r'["\\\r\n]', "_", a.get("name", "file"))
+            return self._send(200, path.read_bytes(), a.get("mime") or "application/octet-stream", {
+                "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{fname}"'})
+        if u.path == "/api/export":
+            name, md = app.export_md((q.get("id") or [""])[0])
+            if not md:
+                return self._send(404, {"error": "chat not found"})
+            return self._send(200, md, "text/markdown; charset=utf-8",
+                              {"Content-Disposition": f'attachment; filename="{name}"'})
+        if u.path == "/api/experience":
+            return self._send(200, app.experience_summary())
+        if u.path == "/api/traces":
+            try:
+                limit = int((q.get("limit") or ["50"])[0])
+            except ValueError:
+                limit = 50
+            return self._send(200, {"traces": app.list_traces(limit=limit)})
+        if u.path == "/api/trace":
+            tid = (q.get("id") or [""])[0].strip()
+            if not tid:
+                return self._send(400, {"error": "missing trace id"})
+            tr = app.get_trace(tid)
+            if tr is None:
+                return self._send(404, {"error": "trace not found"})
+            return self._send(200, {"trace": tr})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        app = self._app()
+        if not self._authed(q, app):
+            return self._send(401, {"error": "Missing or wrong token."})
+        if u.path == "/api/upload":
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > config.MAX_UPLOAD:
+                self.close_connection = True
+                return self._send(413, {"error": f"Files must be 1 byte to {config.MAX_UPLOAD // (1024 * 1024)} MB."})
+            name = unquote(self.headers.get("X-Filename") or "file")
+            data = self.rfile.read(n)
+            return self._send(200, app.save_upload(name, data))
+        body = self._body()
+        if body is None:
+            return self._send(400, {"error": "bad request body"})
+        if u.path == "/api/send":
+            text = str(body.get("text") or "").strip()
+            ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
+            if not text and not ids:
+                return self._send(400, {"error": "Empty message."})
+            ok, err = app.start_turn(text, "reply", ids, str(body.get("kids") or "auto"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/discuss":
+            try:
+                rounds = max(0, min(100, int(body.get("rounds", app.cfg.get("discuss_rounds", 1)))))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "rounds must be a number (0 = until Stop)"})
+            app.update_cfg({"discuss_rounds": rounds})      # the button repeats your last choice
+            ok, err = app.start_turn("", "discuss", rounds=rounds)
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/summary":
+            ok, err = app.start_summary(str(body.get("aid") or app.cfg.get("summary_agent") or "claude"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/retry":
+            try:
+                seq = int(body.get("seq"))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seq must be a message number"})
+            ok, err = app.start_retry(seq, body.get("model"), body.get("effort"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/compare":
+            ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
+            ok, err = app.start_compare(str(body.get("text") or ""), ids, str(body.get("kids") or "auto"),
+                                        str(body.get("aid") or ""), body.get("a"), body.get("b"))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/vote":
+            try:
+                seq = int(body.get("seq"))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seq must be a message number"})
+            ok, err = app.vote(seq, str(body.get("pick") or ""))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+        if u.path == "/api/stop":
+            app.stop()
+            return self._send(200, {"ok": True})
+        if u.path == "/api/panel":
+            return self._send(200, {"panel": app.update_panel(body)})
+        if u.path == "/api/brief":
+            for k in ("goal", "steering"):
+                if k in body and not isinstance(body[k], str):
+                    return self._send(400, {"error": f"{k} must be a string"})
+            return self._send(200, app.update_brief(body))
+        if u.path == "/api/config":
+            try:
+                app.update_cfg(body)
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, app.public_cfg())
+        if u.path == "/api/memory":
+            t = str(body.get("text") or "")
+            if len(t) > config.MEMORY_MAX:
+                return self._send(400, {"error": f"Memory is over {config.MEMORY_MAX} characters. Shorten it."})
+            config.MEMORY_PATH.write_text(t, encoding="utf-8")
+            return self._send(200, {"ok": True, "text": t})
+        if u.path == "/api/health":
+            app.check_health()
+            return self._send(200, {"ok": True})
+        if u.path == "/api/models/refresh":
+            app.refresh_models()
+            return self._send(200, {"ok": True})
+        if u.path == "/api/new":
+            return self._send(200 if app.new_chat() else 409, {"ok": True})
+        if u.path == "/api/open":
+            ok = app.open_chat(str(body.get("id") or ""))
+            return self._send(200 if ok else 409, {"ok": ok})
+        if u.path == "/api/verify":
+            if not config.is_orchestration_enabled(app.cfg):
+                return self._send(503, {"error": "orchestration disabled"})
+            raw_seq = body.get("seq")
+            if isinstance(raw_seq, bool):
+                return self._send(400, {"error": "seq must be a message number"})
+            try:
+                seq = int(raw_seq)
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seq must be a message number"})
+            reviewer = body.get("reviewer")
+            if reviewer is not None:
+                reviewer = str(reviewer).strip() or None
+            if reviewer is not None and reviewer not in config.AGENT_IDS:
+                return self._send(400, {"error": "reviewer must be gpt, gemini, or claude"})
+            ok, res = app.verify_message(seq, reviewer=reviewer)
+            if not ok:
+                code = int(res.get("code") or 409) if isinstance(res, dict) else 409
+                err = res.get("error") if isinstance(res, dict) else str(res)
+                return self._send(code, {"ok": False, "error": err})
+            return self._send(200, res)
+        if u.path == "/api/verify/feedback":
+            tid = str(body.get("trace_id") or "").strip()
+            fb = str(body.get("feedback") or "").strip().lower()
+            if not tid or fb not in ("up", "down"):
+                return self._send(400, {"error": "trace_id and feedback ('up' or 'down') are required"})
+            if not app.verify_feedback(tid, fb):
+                return self._send(404, {"ok": False, "error": "trace not found"})
+            return self._send(200, {"ok": True, "trace_id": tid, "feedback": fb})
+        return self._send(404, {"error": "not found"})
+
+
+def lan_ips():
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return sorted(i for i in ips if not i.startswith("127."))
+
+
+def main():
+    global APP
+    ap = argparse.ArgumentParser(description="AI group chat on your own ChatGPT / Google AI Pro / Claude subscriptions")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 = reachable from your phone on the same Wi-Fi)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--open", action="store_true", help="open the browser automatically")
+    ap.add_argument("--new-token", action="store_true", help="rotate the access token")
+    args = ap.parse_args()
+
+    APP = App()
+    gc = sys.modules.get("groupchat")
+    if gc is not None:
+        gc.APP = APP
+    if args.new_token:
+        APP.cfg["token"] = secrets.token_urlsafe(18)
+        APP.save_cfg()
+    APP.check_health()
+    APP.refresh_models()
+
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.daemon_threads = True
+    tok = APP.cfg["token"]
+    if args.host in ("127.0.0.1", "localhost"):
+        hosts = ["127.0.0.1"]
+    elif args.host == "0.0.0.0":
+        hosts = ["127.0.0.1"] + lan_ips()
+    else:
+        hosts = [args.host]
+    print(f"AI Group Chat {config.VERSION}  ·  data: {config.APP_DIR}")
+    for h in hosts:
+        print(f"  open: http://{h}:{args.port}/?t={tok}")
+    print("Ctrl+C to quit.", flush=True)
+    if args.open:
+        import webbrowser
+        webbrowser.open(f"http://127.0.0.1:{args.port}/?t={tok}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        APP.runner.stop_all()
+        srv.server_close()
