@@ -793,6 +793,63 @@ class TestV18VerificationAndApi(_ServerTestBase):
         self.assertEqual(vmeta["review"]["verdict"], "approve")
         self.assertNotEqual(vmeta["reviewer"], "gpt")
 
+    def test_domain_checks_are_opt_in_via_config(self):
+        broken = "Here is the script.\n```python\ndef f(:\n    pass\n```"
+        self.fake_clis.set_scenario("gpt", {"mode": "ok", "text": broken})
+
+        # Off by default: config exposes an empty list, unknown/duplicate names are dropped on write.
+        _, _, cfg_res = self._api_get("/api/config", token=self.token)
+        self.assertEqual(cfg_res["domain_checks"], [])
+        st, _, cfg_res = self._api_post(
+            "/api/config", {"domain_checks": ["py_compile", "bogus", "PY_COMPILE"]}, token=self.token
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(cfg_res["domain_checks"], ["py_compile"])
+        self.assertEqual(self.app.cfg["domain_checks"], ["py_compile"])
+
+        st, _, _ = self._api_post("/api/send", {"text": "@gpt Write a script"}, token=self.token)
+        self.assertEqual(st, 200)
+        gpt_seq = self._wait_idle()["messages"][-1]["seq"]
+
+        fakes = FakeRunners()
+
+        def claude_review(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            m = re.search(r'"artifact_manifest_sha256"\s*:\s*"([0-9a-f]{64})"', f"{rules}\n{convo}")
+            txt = json.dumps(
+                {
+                    "schema_version": 1,
+                    "artifact_manifest_sha256": m.group(1) if m else "0" * 64,
+                    "verdict": "approve",
+                    "findings": [],
+                    "checks": ["looked at it"],
+                }
+            )
+            draft.append(txt)
+            return {"ok": True, "text": txt, "meta": {"model": "claude-sonnet-5-5"}}
+
+        def verify():
+            fakes.set_sequence("claude", [claude_review])
+            with fakes.patched(self.gc):
+                st, _, res = self._api_post("/api/verify", {"seq": gpt_seq, "reviewer": "claude"}, token=self.token)
+            self.assertEqual(st, 200, msg=f"Unexpected /api/verify response: {res}")
+            return res
+
+        enabled = verify()["deterministic"]
+        names = [c["name"] for c in enabled["checks"]]
+        self.assertIn("py_compile", names)
+        self.assertFalse(enabled["passed"])
+        self.assertIn("py_compile", enabled["summary"])
+
+        # Switching it off restores the four default checks, and the same reply passes them.
+        st, _, cfg_res = self._api_post("/api/config", {"domain_checks": []}, token=self.token)
+        self.assertEqual(cfg_res["domain_checks"], [])
+        disabled = verify()["deterministic"]
+        self.assertEqual(
+            [c["name"] for c in disabled["checks"]],
+            ["non_empty", "not_pass", "max_length", "balanced_code_fences"],
+        )
+        self.assertTrue(disabled["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

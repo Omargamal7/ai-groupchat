@@ -63,6 +63,15 @@ Read-only execution is enforced through real CLI flags and capability inspection
 - Any path where `full=True`, binary is missing, or preconditions fail yields `read_only_enforced=False` and is rejected by both `Router.choose` and `AdapterExecutionBackend.invoke(..., require_read_only=True)`.
 - Provider `usage` and `model_version` are extracted into `meta` when reported by the CLI.
 
+## Opt-in Domain Checks
+
+Besides the four default deterministic checks, `aigc/verification/validators.py` ships three checks that run only when named in the `domain_checks` config list (`py_compile`, `ast_valid`, `json_valid`; default `[]`). With the list empty, behavior is identical to before. They inspect closed fenced blocks of their language plus artifacts with a matching suffix (`.py` / `.json`) that carry `content`, using the stdlib only:
+- **`py_compile`**: writes each snippet into a throwaway `tempfile.TemporaryDirectory()` and compiles it in a child `python -I` with a minimal environment, no stdin, and a timeout. It never executes the snippet.
+- **`ast_valid`**: parses in-process (so a top-level `return` passes where `py_compile` fails). Constructed in code, it can also reject named calls (`eval`, `os.system`) and top-level imports (`subprocess`); the config switch uses no deny-lists.
+- **`json_valid`**: strict parse (`NaN`/`Infinity` rejected) plus an optional schema subset: `type`, `enum`, `required`, `properties`, `additionalProperties`, `items`. Other keywords are ignored.
+
+Failure semantics: a reply with nothing of the check's language returns `passed=True, executed=False`, so it can never fail an unrelated reply. More than 8 sources or any source over 512 KiB fails. A `py_compile` timeout fails the reply; failing to start the child interpreter reports `passed=True, executed=False`. The orchestrator is built per request, so a `POST /api/config` change applies to the next verification without a restart.
+
 ## State Machine
 
 `aigc/core/state_machine.py` enforces strict transitions across 10 states:
