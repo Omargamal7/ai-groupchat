@@ -88,6 +88,17 @@ Failure semantics: a reply with nothing of the check's language returns `passed=
 
 Provenance, commit hashes, SHA-256 digests, and licenses for local reference controllers (`arena-plurilog/ctl.py`, `orchestrator/orctl.py`) and pinned submodules under `imports/` (`AionUi`, `goose`, `hermes-agent`, `orchestration-research`) are recorded in `upstream.lock`.
 
+## ACP / Goose ExecutionBackend
+
+`aigc/adapters/acp.py` implements `ExecutionBackend` for any Agent Client Protocol agent over stdio, plus `goose_acp_backend()` for `goose acp`. It lives entirely in the adapters layer: `aigc/core/` and `aigc/verification/` are unchanged, and the Router and Orchestrator use it as-is (see `tests/test_acp_backend.py`). **It is not wired into the chat UI or `AGENT_IDS` yet**; it is a library backend, usable under any `aid` via `AcpExecutionBackend(aid, command)` or `CompositeExecutionBackend({aid: backend})`.
+
+- **Text only.** Each `invoke()` starts one agent subprocess (own process group, stderr drained) and runs `initialize` (no `fs`/`terminal` capabilities), `session/new` (no MCP servers), `session/set_mode` to the read-only mode, `session/prompt`, then deletes the session and stops the process. Tool use is never granted.
+- **Runtime guard.** Every `session/request_permission` is rejected, other agent requests (`fs/*`, `terminal/*`) get JSON-RPC `-32601`, and the first `tool_call` update aborts the run (`aborted` set, text discarded, process killed). A wall-clock timeout sends `session/cancel` and kills the process group.
+- **Read-only is not assumed.** The kernel passes `require_read_only=True` for every worker, corrector and reviewer, and `Router.choose` drops any agent without `read_only_enforced`. This backend claims it only when the operator vouched for the agent's underlying provider (`trusted_providers`, default empty; `"*"` trusts any), the live session advertises the read-only mode (`chat` for Goose), and the mode switch is confirmed. Otherwise `capabilities()` returns `read_only_enforced=False` with a reason, and `invoke(..., require_read_only=True)` raises `Blocked`.
+- **Why Goose defaults to "not enforced".** Goose's `chat` mode ("no tool calls") limits Goose's own extensions. When its provider is itself a tool-using agent (for example `claude-acp`), Goose has no `chat` mapping for it, so chat mode does not confine that agent. Only list providers that call a model API directly.
+- **Handshake only for capabilities.** `capabilities()` runs a cached (5 minute) handshake with no model call; `probe()` returns what the agent reported.
+- **Not implemented:** attachments, `output_schema`, streaming to the UI, and `usage` (ACP only reports context size).
+
 ## Intended Future Extension Points
 
 No speculative stub modules exist in v1.8. Future integrations are intended to attach cleanly to existing contracts:
