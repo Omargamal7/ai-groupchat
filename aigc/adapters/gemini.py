@@ -17,6 +17,7 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         cmd += ["--effort", sel["effort"]]
     cmd += ["-p", rules + "\n\n" + convo]   # agy takes the prompt from -p; stdin stays closed
     result = {}
+    init_meta = {}
 
     def on_line(line):
         ev = _json_line(line)
@@ -24,7 +25,9 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             return None
         kind = ev.get("event")
         if kind == "init":
-            got = (ev.get("init") or {}).get("agent")
+            init_data = ev.get("init") or {}
+            init_meta.update(init_data)
+            got = init_data.get("agent")
             if not full and got != agent:   # never run Antigravity's unrestricted default agent
                 return f"Antigravity started agent {got!r} instead of the read-only {agent!r}; stopped for safety."
         elif kind == "step_update":
@@ -42,6 +45,12 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
 
     r = runner.call("gemini", cmd, None, timeout, cwd, on_line)
     meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
+    usage = result.get("stats") or result.get("usage")
+    if isinstance(usage, dict) and usage:
+        meta["usage"] = dict(usage)
+    model_ver = init_meta.get("model") or result.get("model") or sel.get("model") or ""
+    if model_ver:
+        meta["model_version"] = str(model_ver)
     if r["aborted"]:
         return {"ok": False, "error": r["aborted"], "timed_out": False, "meta": meta}
     text = (result.get("response") or "").strip()

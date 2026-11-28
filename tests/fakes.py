@@ -1,9 +1,11 @@
 """Test isolation helpers, fake CLI executables, and fake RUNNERS harness."""
 
+import fcntl
 import json
 import os
 import stat
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -56,33 +58,52 @@ def isolated_env(tmp_root):
 
 
 _FAKE_CLI_SCRIPT = r'''#!/usr/bin/env python3
+import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 BIN_NAME = Path(sys.argv[0]).name
 AID = {"codex": "gpt", "codex-termux": "gpt", "agy": "gemini", "claude": "claude"}[BIN_NAME]
 DIR = Path(__file__).resolve().parent
-SCENARIOS_FILE = DIR / "scenarios.json"
+SCENARIO_FILE = DIR / f"scenario-{AID}.json"
+LOCK_FILE = DIR / f"scenario-{AID}.lock"
 CALLS_FILE = DIR / "calls.jsonl"
 
 
 def next_scenario():
-    if not SCENARIOS_FILE.exists():
-        return {"mode": "ok", "text": f"Default fake reply from {AID}."}
-    data = json.loads(SCENARIOS_FILE.read_text(encoding="utf-8"))
-    entry = data.get(AID)
-    if isinstance(entry, list):
-        if not entry:
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            if not SCENARIO_FILE.exists():
+                return {"mode": "ok", "text": f"Default fake reply from {AID}."}
+            entry = json.loads(SCENARIO_FILE.read_text(encoding="utf-8"))
+            if isinstance(entry, list):
+                if not entry:
+                    return {"mode": "ok", "text": f"Default fake reply from {AID}."}
+                item = entry.pop(0)
+                fd, tmp = tempfile.mkstemp(dir=str(DIR), prefix=f".tmp-sc-{AID}-", suffix=".json")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                        json.dump(entry, tf, indent=2)
+                        tf.flush()
+                    os.replace(tmp, SCENARIO_FILE)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                return item
+            if isinstance(entry, dict):
+                return entry
             return {"mode": "ok", "text": f"Default fake reply from {AID}."}
-        item = entry.pop(0)
-        SCENARIOS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        return item
-    if isinstance(entry, dict):
-        return entry
-    return {"mode": "ok", "text": f"Default fake reply from {AID}."}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def log_call(argv, stdin_data):
@@ -94,7 +115,12 @@ def log_call(argv, stdin_data):
         "cwd": os.getcwd(),
     }
     with open(CALLS_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def arg_value(argv, flag):
@@ -273,9 +299,9 @@ class FakeCLISuite:
     def __init__(self, root_dir):
         self.bin_dir = Path(root_dir) / "fakebin"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
-        self.scenarios_path = self.bin_dir / "scenarios.json"
         self.calls_path = self.bin_dir / "calls.jsonl"
         self.scenarios = {}
+        self._lock = threading.Lock()
 
         for name in ("codex", "codex-termux", "agy", "claude"):
             p = self.bin_dir / name
@@ -286,10 +312,37 @@ class FakeCLISuite:
         wake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         wake.chmod(wake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-        self._flush()
+    def _scenario_path(self, aid):
+        return self.bin_dir / f"scenario-{aid}.json"
 
-    def _flush(self):
-        self.scenarios_path.write_text(json.dumps(self.scenarios, indent=2), encoding="utf-8")
+    def _lock_path(self, aid):
+        return self.bin_dir / f"scenario-{aid}.lock"
+
+    def _flush_aid(self, aid):
+        sc_path = self._scenario_path(aid)
+        lock_path = self._lock_path(aid)
+        payload = self.scenarios.get(aid)
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                if payload is None:
+                    if sc_path.exists():
+                        sc_path.unlink()
+                    return
+                fd, tmp = tempfile.mkstemp(dir=str(self.bin_dir), prefix=f".tmp-sc-{aid}-", suffix=".json")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                        json.dump(payload, tf, indent=2)
+                        tf.flush()
+                    os.replace(tmp, sc_path)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def bins_cfg(self):
         return {
@@ -299,12 +352,14 @@ class FakeCLISuite:
         }
 
     def set_scenario(self, aid, scenario):
-        self.scenarios[aid] = scenario
-        self._flush()
+        with self._lock:
+            self.scenarios[aid] = scenario
+            self._flush_aid(aid)
 
     def set_queue(self, aid, scenarios):
-        self.scenarios[aid] = list(scenarios)
-        self._flush()
+        with self._lock:
+            self.scenarios[aid] = list(scenarios)
+            self._flush_aid(aid)
 
     def clear_calls(self):
         if self.calls_path.exists():
@@ -332,21 +387,26 @@ class FakeRunners:
         def fn(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             draft.replace(text) if aid == "gpt" else draft.append(text)
             return {"ok": True, "text": text, "meta": dict(meta or {})}
-        self.handlers[aid] = fn
+        with self.lock:
+            self.handlers[aid] = fn
 
     def set_sequence(self, aid, outcomes):
         items = list(outcomes)
 
         def fn(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
-            if callable(items[0]):
-                act = items.pop(0) if len(items) > 1 else items[0]
-                return act(runner, binp, sel, cwd, rules, convo, timeout, draft, att)
-            res = dict(items.pop(0) if len(items) > 1 else items[0])
+            with self.lock:
+                if not items:
+                    return {"ok": False, "error": f"FakeRunners sequence exhausted for {aid}", "meta": {}}
+                head = items.pop(0) if len(items) > 1 else items[0]
+            if callable(head):
+                return head(runner, binp, sel, cwd, rules, convo, timeout, draft, att)
+            res = dict(head)
             if res.get("ok") and res.get("text"):
                 draft.append(res["text"])
             return res
 
-        self.handlers[aid] = fn
+        with self.lock:
+            self.handlers[aid] = fn
 
     def set_blocking(self, aid, partial, started_evt, release_evt, final_text="Done"):
         def fn(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
@@ -360,7 +420,8 @@ class FakeRunners:
             draft.append(final_text)
             return {"ok": True, "text": final_text, "meta": {}}
 
-        self.handlers[aid] = fn
+        with self.lock:
+            self.handlers[aid] = fn
 
     def _run(self, aid):
         def runner_fn(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
@@ -375,7 +436,7 @@ class FakeRunners:
                     "timeout": timeout,
                     "att": dict(att),
                 })
-            fn = self.handlers.get(aid)
+                fn = self.handlers.get(aid)
             if fn:
                 return fn(runner, binp, sel, cwd, rules, convo, timeout, draft, att)
             text = f"Fake {aid} response"

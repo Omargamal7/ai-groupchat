@@ -13,12 +13,19 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     config.TMP_DIR.mkdir(parents=True, exist_ok=True)
     fd, last_path = tempfile.mkstemp(dir=str(config.TMP_DIR), prefix="codex-last-", suffix=".txt")
     os.close(fd)
+    schema_path = None
+    if isinstance(sel.get("output_schema"), dict):
+        sfd, schema_path = tempfile.mkstemp(dir=str(config.TMP_DIR), prefix="codex-schema-", suffix=".json")
+        with os.fdopen(sfd, "w", encoding="utf-8") as sf:
+            json.dump(sel["output_schema"], sf)
     cmd = [binp, "exec"]
     for img in att["images"]:
         cmd += ["-i", img]          # each value is followed by a flag, so `-i`'s multi-value parsing stops there
     cmd += ["--json", "--skip-git-repo-check", "--ephemeral"] + (
         ["--dangerously-bypass-approvals-and-sandbox"] if sel.get("full") else ["--sandbox", "read-only"]) + [
             "--color", "never", "-C", str(cwd), "-o", last_path]
+    if schema_path:
+        cmd += ["--output-schema", schema_path]
     if sel["model"]:
         cmd += ["-m", sel["model"]]
     if sel["effort"]:
@@ -29,6 +36,8 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         cmd += ["-c", "model_instructions_file=" + json.dumps(gpt_instructions_file(sel["web"]))]
     cmd.append("-")  # prompt comes from stdin
     errors = []
+    usage = {}
+    model_info = {"model_version": ""}
 
     def on_line(line):
         ev = _json_line(line)
@@ -36,10 +45,16 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             return None
         t = ev.get("type", "")
         item = ev.get("item") or {}
+        if ev.get("model") and not model_info["model_version"]:
+            model_info["model_version"] = str(ev["model"])
+        elif isinstance(ev.get("thread"), dict) and ev["thread"].get("model") and not model_info["model_version"]:
+            model_info["model_version"] = str(ev["thread"]["model"])
         if t == "item.started" and item.get("type") in config.CODEX_STATUS:
             draft.status(config.CODEX_STATUS[item["type"]])
         elif t == "item.completed" and item.get("type") == "agent_message" and item.get("text"):
             draft.replace(item["text"])     # Codex sends whole messages, not token deltas
+        elif t == "turn.completed" and isinstance(ev.get("usage"), dict):
+            usage.update(ev["usage"])
         elif t == "turn.failed":
             errors.append(str((ev.get("error") or {}).get("message") or ev))
         elif t == "error":
@@ -52,12 +67,19 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     except OSError:
         text = ""
     finally:
-        try:
-            os.remove(last_path)
-        except OSError:
-            pass
+        for p_rm in (last_path, schema_path):
+            if p_rm:
+                try:
+                    os.remove(p_rm)
+                except OSError:
+                    pass
     text = text or draft.text.strip()
     meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
+    if usage:
+        meta["usage"] = dict(usage)
+    model_ver = model_info["model_version"] or sel.get("model") or ""
+    if model_ver:
+        meta["model_version"] = model_ver
     if r["rc"] == 0 and text:
         return {"ok": True, "text": text, "meta": meta}
     errs = errors or [l.strip() for l in r["err"].splitlines() if "ERROR" in l]

@@ -1,5 +1,6 @@
-"""Provider CLI adapters, runner plumbing, and model catalogs."""
+"""Provider CLI adapters, runner plumbing, capabilities, and model catalogs."""
 
+from .capabilities import AdapterExecutionBackend, all_capabilities, provider_capabilities
 from .catalog import RUNNERS, fetch_models, parse_model_list
 from .claude import run_claude
 from .codex import run_gpt
@@ -36,4 +37,7 @@ __all__ = [
     "RUNNERS",
     "parse_model_list",
     "fetch_models",
+    "provider_capabilities",
+    "all_capabilities",
+    "AdapterExecutionBackend",
 ]

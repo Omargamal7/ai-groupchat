@@ -1,11 +1,12 @@
 """Golden prompt regression tests and unit tests for pure groupchat helpers."""
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from tests.fakes import isolated_env
+from tests.fakes import REPO_ROOT, isolated_env
 from tests.make_golden import GOLDEN_PATH, collect_golden_data
 
 
@@ -15,12 +16,20 @@ class GoldenPromptsTest(unittest.TestCase):
         golden = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
         actual = collect_golden_data()
 
-        self.assertEqual(
-            actual["index_html"]["sha256"],
-            "e5c2fe615b80cfced0e150430a8a4ae11f6eb922f0c1b1426a52ca36334ca5de",
-        )
-        self.assertEqual(actual["index_html"]["byte_length"], 68638)
+        index_path = REPO_ROOT / "aigc" / "interfaces" / "web" / "index.html"
+        self.assertTrue(index_path.is_file(), f"Missing UI file: {index_path}")
+        raw_index = index_path.read_bytes()
+        expected_index = {
+            "sha256": hashlib.sha256(raw_index).hexdigest(),
+            "byte_length": len(raw_index),
+        }
+
+        self.assertIsInstance(golden.get("index_html"), dict)
+        self.assertRegex(golden["index_html"].get("sha256", ""), r"^[0-9a-f]{64}$")
+        self.assertGreater(golden["index_html"].get("byte_length", 0), 0)
         self.assertEqual(actual["index_html"], golden["index_html"])
+        self.assertEqual(actual["index_html"], expected_index)
+        self.assertEqual(len(golden["cases"]), 15)
         self.assertEqual(set(actual["cases"].keys()), set(golden["cases"].keys()))
         for name in sorted(golden["cases"]):
             with self.subTest(case=name):
