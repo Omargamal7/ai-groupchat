@@ -305,7 +305,9 @@ class FakeCLISuite:
 
         for name in ("codex", "codex-termux", "agy", "claude"):
             p = self.bin_dir / name
-            p.write_text(_FAKE_CLI_SCRIPT, encoding="utf-8")
+            # Use this interpreter's absolute path: Termux has no /usr/bin/env.
+            script = _FAKE_CLI_SCRIPT.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1)
+            p.write_text(script, encoding="utf-8")
             p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         wake = self.bin_dir / "termux-wake-lock"
