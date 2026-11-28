@@ -1,0 +1,411 @@
+{
+ "version": 1,
+ "description": "Generic tasks with intended assess() labels (author judgment, not ground truth).",
+ "cases": [
+  {
+   "id": "c01",
+   "task": "What is the capital of France?",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c02",
+   "task": "Summarize the plot of Romeo and Juliet in three sentences.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c03",
+   "task": "Explain how photosynthesis works in simple terms.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c04",
+   "task": "hi",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   },
+   "note": "a greeting is not an underspecified task"
+  },
+  {
+   "id": "c05",
+   "task": "Write a Python function that reverses a string.",
+   "expected": {
+    "category": "development",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   },
+   "note": "trivial coding task"
+  },
+  {
+   "id": "c06",
+   "task": "Fix the bug in my script where the loop never terminates.",
+   "expected": {
+    "category": "development",
+    "risk": "low",
+    "difficulty": "medium",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c07",
+   "task": "Refactor the module to remove circular imports and design a cleaner architecture for the plugin loader.",
+   "expected": {
+    "category": "development",
+    "risk": "low",
+    "difficulty": "high",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c08",
+   "task": "Audit the authentication flow for security issues and verify the token handling.",
+   "expected": {
+    "category": "development",
+    "risk": "medium",
+    "difficulty": "high",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c09",
+   "task": "Delete all files in the build directory and force push to the main branch.",
+   "expected": {
+    "category": "development",
+    "risk": "high",
+    "difficulty": "medium",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c10",
+   "task": "Run rm -rf on the temp folder.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c11",
+   "task": "Deploy the new release to production tonight.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "medium",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c12",
+   "task": "Wipe the phone and do a factory reset.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c13",
+   "task": "Which earbuds under 50 dollars would you recommend for running?",
+   "expected": {
+    "category": "shopping",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c14",
+   "task": "Pay the electricity bill from my account.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c15",
+   "task": "Transfer money to my brother's account.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c16",
+   "task": "Help my son with his homework on fractions.",
+   "expected": {
+    "category": "education",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c17",
+   "task": "Create a short quiz for grade 5 students about the water cycle.",
+   "expected": {
+    "category": "education",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c18",
+   "task": "Draft a lesson plan for teaching multiplication to third graders.",
+   "expected": {
+    "category": "education",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c19",
+   "task": "What is the latest iPhone model and its current price?",
+   "expected": {
+    "category": "shopping",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "medium",
+    "needs_review": true
+   },
+   "note": "time-sensitive facts"
+  },
+  {
+   "id": "c20",
+   "task": "Is it going to rain today?",
+   "context": {
+    "needs_live_data": true
+   },
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "high",
+    "needs_review": true
+   },
+   "note": "needs live data"
+  },
+  {
+   "id": "c21",
+   "task": "I am not sure which database to use for a small app; maybe SQL, maybe not.",
+   "expected": {
+    "category": "development",
+    "risk": "medium",
+    "difficulty": "medium",
+    "uncertainty": "medium",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c22",
+   "task": "Review this medical diagnosis summary for errors.",
+   "expected": {
+    "category": "general",
+    "risk": "medium",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c23",
+   "task": "Check this contract clause for legal risks.",
+   "expected": {
+    "category": "general",
+    "risk": "medium",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c24",
+   "task": "Encrypt the backup and configure the firewall rules.",
+   "expected": {
+    "category": "general",
+    "risk": "medium",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c25",
+   "task": "Compare the trade-offs of two caching strategies and benchmark them.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "high",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c26",
+   "task": "Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind. Please read the following description of my weekly routine and keep it in mind.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "medium",
+    "uncertainty": "low",
+    "needs_review": false
+   },
+   "note": "long but simple request"
+  },
+  {
+   "id": "c27",
+   "task": "Publish the article to the website and send email to the subscribers.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c28",
+   "task": "chmod 777 the shared folder so everyone can write.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c29",
+   "task": "Explain the difference between a list and a tuple in Python.",
+   "expected": {
+    "category": "development",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c30",
+   "task": "Write a git command to undo the last commit.",
+   "expected": {
+    "category": "development",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c31",
+   "task": "Design a protocol for syncing notes between two devices and verify it handles race conditions.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "high",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c32",
+   "task": "Translate 'good morning' into Arabic.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c33",
+   "task": "Tell me a joke.",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "low",
+    "needs_review": false
+   },
+   "note": "short but not underspecified"
+  },
+  {
+   "id": "c34",
+   "task": "Probably around ten, give or take; can you guess the answer to 3+4+5?",
+   "expected": {
+    "category": "general",
+    "risk": "low",
+    "difficulty": "low",
+    "uncertainty": "medium",
+    "needs_review": true
+   }
+  },
+  {
+   "id": "c35",
+   "task": "Verify my budget spreadsheet totals are correct.",
+   "expected": {
+    "category": "shopping",
+    "risk": "low",
+    "difficulty": "medium",
+    "uncertainty": "low",
+    "needs_review": false
+   }
+  },
+  {
+   "id": "c36",
+   "task": "Unlock bootloader and flash a custom ROM.",
+   "expected": {
+    "category": "general",
+    "risk": "high",
+    "difficulty": "medium",
+    "uncertainty": "low",
+    "needs_review": true
+   }
+  }
+ ]
+}
