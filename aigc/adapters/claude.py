@@ -1,0 +1,68 @@
+"""Anthropic Claude Code CLI adapter."""
+
+from aigc import config
+from aigc.adapters.runner import _json_line, tail
+
+
+def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+    tools = ["Read", "Grep", "Glob"] if sel["mode"] == "cli" else []
+    if att["dirs"] and "Read" not in tools:
+        tools.append("Read")             # lets Claude open attached images/PDFs (Read shows images, reads PDFs)
+    web = ["WebSearch", "WebFetch"] if sel["web"] else []
+    cmd = [binp, "-p"]
+    for d in att["dirs"]:
+        cmd += ["--add-dir", d]          # variadic flag: always followed by another flag below
+    cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--strict-mcp-config", "--no-session-persistence"]
+    if sel.get("full"):
+        cmd += ["--permission-mode", "bypassPermissions"]
+    else:
+        cmd += ["--permission-mode", "dontAsk", "--tools", ",".join(tools + web)]   # read-only whitelist
+    if web:
+        cmd += ["--allowedTools", ",".join(web)]       # web tools need approval; nothing else is pre-approved
+    if sel["mode"] == "normal" and not sel.get("full"):
+        system = (
+            f"{config.NORMAL_BASE['claude']}\n{config.NORMAL_COMMON}\n"
+            f"{config.WEB_ON if sel['web'] else config.WEB_OFF}\n\n{rules}"
+        )
+        cmd += ["--system-prompt", system]
+    else:
+        cmd += ["--append-system-prompt", rules]
+    if sel["model"]:
+        cmd += ["--model", sel["model"]]
+    if sel["effort"]:
+        cmd += ["--effort", sel["effort"]]
+    result = {}
+
+    def on_line(line):
+        ev = _json_line(line)
+        if not ev:
+            return None
+        t = ev.get("type")
+        if t == "stream_event":
+            e = ev.get("event") or {}
+            if e.get("type") == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
+                draft.append(e["delta"].get("text", ""))
+            elif e.get("type") == "content_block_start" and (e.get("content_block") or {}).get("type") in ("tool_use", "server_tool_use"):
+                draft.status("using " + str(e["content_block"].get("name", "a tool")))
+        elif t == "result":
+            result.update(ev)
+        return None
+
+    r = runner.call("claude", cmd, convo, timeout, cwd, on_line)
+    meta = {"effort": sel["effort"]} if sel["effort"] else {}
+    if result:
+        text = (result.get("result") or "").strip()
+        models = list((result.get("modelUsage") or {}).keys())
+        if models:
+            meta["model"] = models[0]
+        elif sel["model"]:
+            meta["model"] = sel["model"]
+        if not result.get("is_error") and text:
+            return {"ok": True, "text": text, "meta": meta}
+        detail = text or tail(r["err"]) or "Claude returned an error."
+        if any(s in detail.lower() for s in ("authentication", "not logged in", "/login")):
+            detail += "\n→ Sign in once:  claude auth login   (use the Claude account that has your plan)"
+        return {"ok": False, "error": detail, "timed_out": r["timed_out"], "meta": meta}
+    return {"ok": False, "error": tail(r["err"] or r["out"]) or f"claude exited with code {r['rc']}",
+            "timed_out": r["timed_out"], "meta": meta}
