@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from aigc import config
 from aigc.chat.app import App
+from aigc.intelligence.memory import proposals as memory_proposals
 from aigc.intelligence.memory.shared import read_memory
 from aigc.storage.blindtests import blindtest_stats
 from aigc.storage.chats import list_chats, search_chats
@@ -87,6 +88,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, app.public_cfg())
         if u.path == "/api/memory":
             return self._send(200, {"text": read_memory(), "max": config.MEMORY_MAX})
+        if u.path == "/api/memory/proposals":
+            return self._send(200, memory_proposals.list_proposals())
         if u.path == "/api/models":
             if not app.models and not app.models_busy:
                 app.refresh_models()
@@ -210,6 +213,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": f"Memory is over {config.MEMORY_MAX} characters. Shorten it."})
             config.MEMORY_PATH.write_text(t, encoding="utf-8")
             return self._send(200, {"ok": True, "text": t})
+        if u.path == "/api/memory/proposals":
+            pid = str(body.get("id") or "").strip()
+            action = str(body.get("action") or "").strip().lower()
+            text = body.get("text")
+            if not pid or action not in ("accept", "reject"):
+                return self._send(400, {"error": "id and action ('accept' or 'reject') are required"})
+            if text is not None and not isinstance(text, str):
+                return self._send(400, {"error": "text must be a string"})
+            try:
+                return self._send(200, memory_proposals.decide(pid, action, text))
+            except LookupError as e:
+                return self._send(404, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
         if u.path == "/api/health":
             app.check_health()
             return self._send(200, {"ok": True})
