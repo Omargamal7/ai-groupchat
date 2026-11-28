@@ -851,5 +851,107 @@ class TestV18VerificationAndApi(_ServerTestBase):
         self.assertTrue(disabled["passed"])
 
 
+class TestMemoryProposalsApi(_ServerTestBase):
+    QUOTE = "The command does not quote the file path, so paths with spaces break."
+    CITE = "The reply cites a documentation page that does not exist."
+
+    def _verified_reply(self, n, issue):
+        """One GPT reply, verified by Claude, which escalates with `issue`. Returns the trace id."""
+        def review(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            combined = f"{rules}\n{convo}"
+            m = re.search(r'"artifact_manifest_sha256"\s*:\s*"([0-9a-f]{64})"', combined) or re.search(
+                r"\b([0-9a-f]{64})\b", combined)
+            txt = json.dumps({
+                "schema_version": 1,
+                "artifact_manifest_sha256": m.group(1) if m else "0" * 64,
+                "verdict": "escalate",
+                "findings": [{"severity": "blocking", "location": f"step {n}", "issue": issue, "fix": "Quote it."}],
+                "checks": ["Read the command"],
+            })
+            draft.append(txt)
+            return {"ok": True, "text": txt, "meta": {"model": "claude-sonnet-5-5"}}
+
+        self.fake_clis.set_scenario("gpt", {"mode": "ok", "text": f"Run: cat my notes {n}.txt"})
+        st, _, _ = self._api_post("/api/send", {"text": f"@gpt how do I print notes {n}?"}, token=self.token)
+        self.assertEqual(st, 200)
+        seq = self._wait_idle()["messages"][-1]["seq"]
+        fakes = FakeRunners()
+        fakes.set_sequence("claude", [review])
+        with fakes.patched(self.gc):
+            st, _, vres = self._api_post("/api/verify", {"seq": seq, "reviewer": "claude"}, token=self.token)
+        self.assertEqual(st, 200, msg=f"Unexpected /api/verify response: {vres}")
+        self.assertEqual(vres["status"], "escalated")
+        return vres["trace_id"]
+
+    def _proposals(self):
+        st, _, res = self._api_get("/api/memory/proposals", token=self.token)
+        self.assertEqual(st, 200)
+        return res["proposals"]
+
+    def _decide(self, body):
+        return self._api_post("/api/memory/proposals", body, token=self.token)
+
+    def test_ui_lists_suggestions_without_innerhtml(self):
+        _, _, data = self._raw_req("GET", "/index.html")
+        html = data.decode("utf-8")
+        for needle in ('id="memProps"', "/api/memory/proposals", "decideMemProposal", "MEM_LOADED"):
+            self.assertIn(needle, html)
+        m = re.search(r"async function loadMemProposals\(\)\{(.*?)^(?:async )?function ", html, re.S | re.M)
+        self.assertIsNotNone(m, "loadMemProposals function not found in index.html")
+        self.assertNotIn("innerHTML", m.group(1))
+        self.assertIn("textContent", m.group(1))
+
+    def test_listing_on_a_fresh_home_writes_nothing(self):
+        before = sorted(str(p) for p in self.gc.APP_DIR.rglob("*"))
+        self.assertEqual(self._proposals(), [])
+        self.assertEqual(sorted(str(p) for p in self.gc.APP_DIR.rglob("*")), before)
+        st, _, _ = self._api_get("/api/memory/proposals")
+        self.assertEqual(st, 401)
+        st, _, _ = self._api_post("/api/memory/proposals", {"id": "x", "action": "reject"})
+        self.assertEqual(st, 401)
+
+    def test_suggestions_from_rated_verifications_accept_and_reject(self):
+        quote = [self._verified_reply(1, self.QUOTE), self._verified_reply(2, self.QUOTE)]
+        self.assertEqual(self._proposals(), [], "recurring, but nobody marked a review helpful yet")
+        st, _, _ = self._api_post("/api/verify/feedback", {"trace_id": quote[0], "feedback": "up"}, token=self.token)
+        self.assertEqual(st, 200)
+        [p] = self._proposals()
+        self.assertEqual(p["kind"], "confirmed_issue")
+        self.assertEqual(sorted(p["evidence"]["trace_ids"]), sorted(quote))
+        self.assertEqual(p["evidence"]["helpful"], 1)
+
+        for body in ({}, {"id": p["id"]}, {"id": p["id"], "action": "maybe"},
+                     {"id": p["id"], "action": "accept", "text": 5}, {"id": p["id"], "action": "accept", "text": " "}):
+            st, _, _ = self._decide(body)
+            self.assertEqual(st, 400, body)
+        st, _, _ = self._decide({"id": "nope", "action": "accept"})
+        self.assertEqual(st, 404)
+
+        # Accepted with an edit; it lands under ALWAYS even though KIDS is the last section.
+        self._api_post("/api/memory", {"text": "## ALWAYS\nI use Termux.\n\n## KIDS\nKid notes.\n"}, token=self.token)
+        st, _, acc = self._decide({"id": p["id"], "action": "accept", "text": "Quote file paths in shell commands."})
+        self.assertEqual(st, 200, acc)
+        st, _, mem = self._api_get("/api/memory", token=self.token)
+        always, kids = self.gc.split_memory(mem["text"])
+        self.assertIn("- Quote file paths in shell commands.", always)
+        self.assertEqual(kids, "Kid notes.")
+        self.assertIn("Quote file paths in shell commands.", self.gc.memory_block(self.app.cfg, [], "Omar"))
+        self.assertEqual(self._proposals(), [])
+        st, _, _ = self._decide({"id": p["id"], "action": "reject"})
+        self.assertEqual(st, 404)
+
+        # Two reviews marked unhelpful for the same flag: offered as a rejected pattern, then dismissed.
+        cite = [self._verified_reply(3, self.CITE), self._verified_reply(4, self.CITE)]
+        for tid in cite:
+            self._api_post("/api/verify/feedback", {"trace_id": tid, "feedback": "down"}, token=self.token)
+        [r] = self._proposals()
+        self.assertEqual(r["kind"], "rejected_pattern")
+        st, _, res = self._decide({"id": r["id"], "action": "reject"})
+        self.assertEqual(st, 200, res)
+        self.assertEqual(self._proposals(), [])
+        st, _, mem_after = self._api_get("/api/memory", token=self.token)
+        self.assertEqual(mem_after["text"], mem["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

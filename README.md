@@ -123,6 +123,23 @@ Edit it in Settings > Shared memory.
 - The file is plain text on your device and is never uploaded anywhere except inside each AI's prompt.
 - Keep it short: it is resent with every reply, so it counts against your plan limits like any other text.
 
+**Suggested notes.** Settings > Shared memory also lists notes suggested from your verification history. Nothing is
+added until you press **Add to memory**. You can edit the text first, or press **Dismiss**, and a dismissed
+suggestion is not offered again.
+
+- **Verified fix**: a reviewer asked for a change, the draft was corrected, and the fix passed an independent
+  re-review and the checks. The Verify button reviews a finished reply and never rewrites it, so these only come
+  from kernel runs that write their own draft.
+- **Recurring issue you found helpful**: the same problem was flagged in at least 2 reviews, at least one marked 👍
+  and none 👎.
+- **Recurring flag you found unhelpful**: the same problem was flagged in at least 2 reviews you marked 👎.
+- Added notes go under ALWAYS (in a `### Learned` block), so every AI gets them with every reply.
+- Suggestions are worked out again from `experience.jsonl` and `traces/` each time you open Settings, and no AI is
+  called. Only your decisions are saved, in `memory_decisions.json`. Only the newest 200 traces are kept, so older
+  reviews can't be suggested.
+- The review text was written by an AI, so read a suggestion before adding it. Suggestions with links or with
+  "ignore instructions" wording are marked.
+
 ## Rounds, Sum up, Retry, Blind test, Search, long threads (v1.6)
 
 - **Keep discussing ▾**: a split button. Click it to run your last choice again; the ▾ arrow picks 1, 2, 3, 5 or 10
