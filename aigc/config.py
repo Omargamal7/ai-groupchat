@@ -130,11 +130,25 @@ DEFAULT_CONFIG = {
     "memo_agent": "claude",               # who summarizes the older part of long threads ("off" = just drop it)
     "verify_policy": "auto",              # auto | manual | always
     "orchestration_enabled": True,        # runtime feature flag (also AIGC_ORCHESTRATION env)
+    "domain_checks": [],                  # opt-in verification checks: py_compile | ast_valid | json_valid
     "token": "",
     "current_chat": "",
 }
 
 VERIFY_POLICIES = ("auto", "manual", "always")
+DOMAIN_CHECK_NAMES = ("py_compile", "ast_valid", "json_valid")   # keep in sync with validators.DOMAIN_CHECKS
+
+
+def normalize_domain_checks(raw: Any) -> list:
+    """Known check names from `raw`, deduplicated, in the order given; anything else is dropped."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list = []
+    for n in raw:
+        n = str(n).strip().lower()
+        if n in DOMAIN_CHECK_NAMES and n not in out:
+            out.append(n)
+    return out
 
 IS_WIN = os.name == "nt"
 
@@ -198,6 +212,7 @@ def load_config() -> dict:
     if cfg.get("verify_policy") not in VERIFY_POLICIES:
         cfg["verify_policy"] = "auto"
     cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))
+    cfg["domain_checks"] = normalize_domain_checks(cfg.get("domain_checks"))
     if not cfg.get("token"):
         cfg["token"] = secrets.token_urlsafe(18)
     atomic_write_json(CONFIG_PATH, cfg)

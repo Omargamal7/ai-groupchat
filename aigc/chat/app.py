@@ -693,6 +693,8 @@ class App:
                 self.cfg["verify_policy"] = body["verify_policy"]
             if "orchestration_enabled" in body:
                 self.cfg["orchestration_enabled"] = bool(body["orchestration_enabled"])
+            if "domain_checks" in body:
+                self.cfg["domain_checks"] = config.normalize_domain_checks(body["domain_checks"])
             if isinstance(body.get("bins"), dict):
                 for a in config.AGENT_IDS:
                     if a in body["bins"]:
@@ -726,7 +728,16 @@ class App:
         }
         b_kwargs = {k: v for k, v in avail.items() if k in b_params}
         backend = AdapterExecutionBackend(**b_kwargs)
-        return Orchestrator(backend=backend, router=router, experience=exp, trace_store=trace_store)
+        # Domain checks are opt-in; with none selected validators stays None so the defaults are unchanged.
+        validators = None
+        selected = config.normalize_domain_checks(self.cfg.get("domain_checks"))
+        if selected:
+            from aigc.verification.validators import DEFAULT_CHECKS, domain_checks
+
+            validators = list(DEFAULT_CHECKS) + domain_checks(selected)
+        return Orchestrator(
+            backend=backend, router=router, experience=exp, trace_store=trace_store, validators=validators
+        )
 
     @staticmethod
     def _format_verification_record(res: Dict[str, Any], worker: str, worker_model: str) -> Dict[str, Any]:
