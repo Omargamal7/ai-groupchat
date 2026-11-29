@@ -1,5 +1,7 @@
 """Shared user memory loading and ALWAYS/KIDS section gating."""
 
+import re
+
 from aigc import config
 
 MEM_STATE = {"kids": "auto"}     # per-message override: auto | on | off
@@ -39,7 +41,8 @@ def memory_block(cfg, history, user):
             break
     mode = MEM_STATE.get("kids", "auto")
     use_kids = mode == "on" or (mode == "auto" and any(
-        str(k).strip().lower() in last for k in (cfg.get("memory_keywords") or []) if str(k).strip()))
+        re.search(r"(?<!\w)" + re.escape(str(k).strip().lower()) + r"(?!\w)", last)
+        for k in (cfg.get("memory_keywords") or []) if str(k).strip()))
     parts = [t for t in (always, kids if use_kids else "") if t]
     if not parts:
         return ""
