@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -97,6 +98,14 @@ class Handler(BaseHTTPRequestHandler):
         if not u.path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
         app = self._app()
+        if u.path == "/api/server-proof":
+            nonce = (q.get("nonce") or [""])[0]
+            if self.client_address[0] not in ("127.0.0.1", "::1") or not re.fullmatch(r"[0-9a-f]{64}", nonce):
+                return self._send(400, {"error": "invalid local proof challenge"})
+            proof = hmac.new(app.cfg["token"].encode("utf-8"),
+                             ("AIGC-SERVER-v1:" + nonce).encode("ascii"),
+                             hashlib.sha256).hexdigest()
+            return self._send(200, proof, "text/plain; charset=ascii")
         if not self._authed(q, app):
             return self._send(401, {"error": "Missing or wrong token. Open the link printed in the terminal."})
         if u.path == "/api/state":

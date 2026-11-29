@@ -53,8 +53,32 @@ if [ "$up" -ne 1 ]; then
   [ -n "$GC_NO_OPEN" ] && exit 1
 fi
 
-TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$DATA_DIR/config.json" 2>/dev/null)"
-URL="$BASE/?t=$TOKEN"
+# Prove that the listener knows the private token before releasing it in a URL.
+# Do not send the token in the proof request, and do not follow redirects.
+URL="$(python3 - "$DATA_DIR/config.json" "$PORT" <<'PYPROOF'
+import hashlib, hmac, http.client, json, secrets, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        token = json.load(f)["token"]
+    port = int(sys.argv[2])
+    nonce = secrets.token_hex(32)
+    expected = hmac.new(token.encode(), ("AIGC-SERVER-v1:" + nonce).encode("ascii"),
+                        hashlib.sha256).hexdigest()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", "/api/server-proof?nonce=" + nonce)
+        response = conn.getresponse()
+        proof = response.read(65).decode("ascii")
+        if response.status != 200 or not hmac.compare_digest(proof, expected):
+            raise ValueError("identity mismatch")
+    finally:
+        conn.close()
+    print(f"http://127.0.0.1:{port}/?t={token}")
+except Exception:
+    print("Server identity could not be verified. Restart the trusted AI Group Chat server; no token was sent.", file=sys.stderr)
+    sys.exit(1)
+PYPROOF
+)" || exit 1
 
 if [ -n "$GC_NO_OPEN" ]; then
   echo "$URL"

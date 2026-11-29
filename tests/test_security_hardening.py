@@ -90,3 +90,47 @@ class SecurityHTTPTests(_ServerTestBase):
             self.assertIn("PRIVATE_SENTINEL", read("unrelated"))
         finally:
             MEM_STATE["kids"] = old
+
+    def test_server_identity_proof_without_transmitting_token(self):
+        import hashlib, hmac
+        nonce = "a" * 64
+        status, _, body = self._raw_req("GET", "/api/server-proof?nonce=" + nonce)
+        self.assertEqual(status, 200)
+        self.assertEqual(body.decode("ascii"), hmac.new(self.token.encode(),
+            ("AIGC-SERVER-v1:" + nonce).encode("ascii"), hashlib.sha256).hexdigest())
+        status, _, _ = self._raw_req("GET", "/api/server-proof?nonce=invalid")
+        self.assertEqual(status, 400)
+        status, _, _ = self._raw_req("GET", "/api/state")
+        self.assertEqual(status, 401)
+
+    def test_launcher_refuses_unrelated_listener(self):
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = []
+        class Impostor(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, dict(self.headers)))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"0"*64)
+            def log_message(self, *args):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Impostor)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            from aigc import config
+            env = dict(os.environ, GC_PORT=str(srv.server_address[1]), GC_DC_LOOP="",
+                       GC_LOG=str(self.tmp_path/"no-launch.log"),
+                       AI_GROUPCHAT_HOME=str(config.APP_DIR))
+            result = subprocess.run([str(ROOT/"launch.sh"), "--print"], env=env,
+                                    capture_output=True, text=True, timeout=12)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("identity could not be verified", result.stderr)
+            self.assertNotIn(self.token, result.stdout+result.stderr+repr(seen))
+            self.assertTrue(any(path.startswith("/api/server-proof?nonce=") for path,_ in seen))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(3)

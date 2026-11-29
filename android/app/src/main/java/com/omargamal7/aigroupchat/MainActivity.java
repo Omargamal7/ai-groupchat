@@ -154,7 +154,7 @@ public class MainActivity extends Activity {
     /** Show the chat: load the saved URL at once if the server answers, otherwise start it. */
     private void connect() {
         io.execute(() -> {
-            boolean up = serverUp();
+            boolean up = serverUp(chatUrl);
             ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (up && chatUrl != null) {
@@ -171,7 +171,7 @@ public class MainActivity extends Activity {
     /** Back from the background: if the server died meanwhile, bring it back and reload. */
     private void checkStillUp() {
         io.execute(() -> {
-            boolean up = serverUp();
+            boolean up = serverUp(chatUrl);
             if (!up) ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 pageLoaded = false;
@@ -239,10 +239,21 @@ public class MainActivity extends Activity {
             if (line.startsWith("http://127.0.0.1:") && line.contains("?t=") && !line.endsWith("?t=")) url = line;
         }
         if (url != null) {
-            boolean changed = !url.equals(chatUrl);
-            chatUrl = url;
-            prefs.edit().putString("chat_url", url).apply();
-            if (!pageLoaded || changed) showChat(url);
+            final String candidate = url;
+            io.execute(() -> {
+                boolean trusted = serverUp(candidate);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!trusted) {
+                        showStatus("Local server identity could not be verified. Restart the trusted server.", true);
+                        return;
+                    }
+                    boolean changed = !candidate.equals(chatUrl);
+                    chatUrl = candidate;
+                    prefs.edit().putString("chat_url", candidate).apply();
+                    if (!pageLoaded || changed) showChat(candidate);
+                });
+            });
             return;
         }
         if (quiet && pageLoaded) return;   // background check failed but the page works: leave it
@@ -254,20 +265,13 @@ public class MainActivity extends Activity {
         return s != null && !s.trim().isEmpty();
     }
 
-    /** True if anything answers on the server port. Call off the main thread. */
-    private static boolean serverUp() {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(SERVER).openConnection();
-            c.setConnectTimeout(1500);
-            c.setReadTimeout(3000);
-            c.setUseCaches(false);
-            return c.getResponseCode() > 0;
-        } catch (Exception e) {
-            return false;
-        } finally {
-            if (c != null) c.disconnect();
-        }
+    /** Verify the listener before loading a token-bearing URL. Call off the main thread. */
+    private static boolean serverUp(String url) {
+        if (url == null) return false;
+        Uri uri = Uri.parse(url);
+        if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost())
+                || uri.getPort() != 8765) return false;
+        return ServerIdentity.verify(SERVER, uri.getQueryParameter("t"));
     }
 
     @Override
@@ -510,9 +514,11 @@ public class MainActivity extends Activity {
             data = buf.toByteArray();
         }
         if (data.length == 0) throw new IOException(getString(R.string.share_empty));
+        if (!ServerIdentity.verify(SERVER, token)) throw new IOException("Local server identity could not be verified.");
         HttpURLConnection c = (HttpURLConnection) new URL(SERVER + "api/upload").openConnection();
         try {
             c.setRequestMethod("POST");
+            c.setInstanceFollowRedirects(false);
             c.setDoOutput(true);
             c.setConnectTimeout(3000);
             c.setReadTimeout(60000);
