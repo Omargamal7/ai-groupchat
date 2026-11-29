@@ -367,6 +367,7 @@ def main():
     ap.add_argument("--lan-chat", action="store_true", help="allow remote normal-mode text chat and Stop; all other writes local-only")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--open", action="store_true", help="open the browser automatically")
+    ap.add_argument("--no-print-token", action="store_true", help="omit bearer token from startup logs (launcher mode)")
     ap.add_argument("--new-token", action="store_true", help="rotate the access token")
     args = ap.parse_args()
 
@@ -392,7 +393,7 @@ def main():
         hosts = [args.host]
     print(f"AI Group Chat {config.VERSION}  ·  data: {config.APP_DIR}")
     for h in hosts:
-        print(f"  open: http://{h}:{args.port}/?t={tok}")
+        print(f"  listening: http://{h}:{args.port}/" if args.no_print_token else f"  open: http://{h}:{args.port}/?t={tok}")
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("LAN uses plaintext HTTP. Use trusted networks or an encrypted tunnel; remote writes are restricted.")
     print("Ctrl+C to quit.", flush=True)

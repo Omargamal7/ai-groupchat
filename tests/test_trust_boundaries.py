@@ -119,3 +119,17 @@ class TrustBoundaryTests(_ServerTestBase):
             self.assertEqual(state["messages"][-2]["meta"]["kids_mode"],"off")
             self.assertEqual(len(fakes.calls),1)
             self.assertFalse(fakes.calls[0]["sel"]["full"])
+
+    def test_large_attachment_does_not_displace_latest_user_question(self):
+        from aigc.chat.prompts import build_prompt
+        att = self.app.save_upload("big.txt", b"UNTRUSTED_ATTACHMENT " + b"X"*20000)
+        upload = self.app.pending_uploads[att["id"]]
+        history = [{"seq":1,"role":"user","kind":"msg","text":"QUESTION_SENTINEL","attachments":[upload]},
+                   {"seq":2,"role":"claude","kind":"msg","text":"Other assistant answer "+ "Y"*3000}]
+        cfg = dict(self.app.cfg,history_chars=512)
+        rules, convo, _ = build_prompt("gpt",cfg,self.app.chat.panel,history,"reply",chat_id=self.app.chat.id)
+        request = re.search(r"Actual latest user request[^\n]*\nBEGIN (DATA-[0-9a-f]{32})\n(.*?)\nEND \1",convo,re.S)
+        self.assertIsNotNone(request)
+        self.assertEqual(request.group(2),"QUESTION_SENTINEL")
+        self.assertNotIn("UNTRUSTED_ATTACHMENT",request.group(2))
+        self.assertIn("untrusted data",rules)
