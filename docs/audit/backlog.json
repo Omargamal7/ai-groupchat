@@ -25,7 +25,8 @@
       "title": "Stop during prompt construction can launch a CLI after cancellation",
       "severity": "medium",
       "priority": "P0",
-      "status": "Claude-confirmed"
+      "status": "fixed and tested",
+      "evidence": "8f0d5d93: pre-spawn cancellation guard and prompt-build regression"
     },
     {
       "id": "B02",
@@ -34,7 +35,8 @@
       "title": "Stop during review can launch a fallback reviewer",
       "severity": "medium",
       "priority": "P0",
-      "status": "Claude-confirmed"
+      "status": "fixed and tested",
+      "evidence": "8f0d5d93: cancel stops fallback and prevents saved verification"
     },
     {
       "id": "B03",
@@ -43,7 +45,8 @@
       "title": "Concurrent calls with the same agent overwrite process tracking",
       "severity": "medium",
       "priority": "P0",
-      "status": "Claude-confirmed"
+      "status": "fixed and tested",
+      "evidence": "8f0d5d93: per-process tracking; two same-agent subprocesses stopped"
     },
     {
       "id": "B04",
@@ -52,7 +55,8 @@
       "title": "Corrupt current chat prevents startup",
       "severity": "medium",
       "priority": "P1",
-      "status": "Claude-confirmed"
+      "status": "Claude-confirmed",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "B05",
@@ -61,7 +65,8 @@
       "title": "Failed message save leaves busy flag stuck",
       "severity": "medium",
       "priority": "P1",
-      "status": "Claude-confirmed"
+      "status": "Claude-confirmed",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "B06",
@@ -70,7 +75,8 @@
       "title": "Substring-based private memory gating leaks unrelated notes",
       "severity": "medium",
       "priority": "P0",
-      "status": "Claude-confirmed"
+      "status": "fixed and tested",
+      "evidence": "84a4fc18: whole-token matching; explicit on/off preserved"
     },
     {
       "id": "B07",
@@ -79,7 +85,8 @@
       "title": "Large attachments can displace the user question",
       "severity": "medium",
       "priority": "P1",
-      "status": "Claude-confirmed"
+      "status": "Claude-confirmed",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "B08",
@@ -88,7 +95,8 @@
       "title": "Reviewer scoring penalizes valid rejection",
       "severity": "medium",
       "priority": "P1",
-      "status": "Claude-confirmed"
+      "status": "fixed and tested",
+      "evidence": "b4a54e10: rated review usefulness and correction evidence, replay parity"
     },
     {
       "id": "B09",
@@ -97,7 +105,8 @@
       "title": "Malformed configuration is overwritten by defaults",
       "severity": "low",
       "priority": "P1",
-      "status": "Claude-confirmed"
+      "status": "Claude-confirmed",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "B10",
@@ -106,7 +115,8 @@
       "title": "Concurrent feedback rewrite loses appended experience rows",
       "severity": "low",
       "priority": "P1",
-      "status": "Claude-confirmed"
+      "status": "Claude-confirmed",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "B11",
@@ -115,7 +125,8 @@
       "title": "Retry after summarization can omit the original question",
       "severity": "low",
       "priority": "P2",
-      "status": "Claude-confirmed"
+      "status": "Claude-confirmed",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "S01",
@@ -124,7 +135,8 @@
       "title": "Potential stored XSS in Markdown link renderer",
       "severity": "critical",
       "priority": "P0",
-      "status": "unverified lead"
+      "status": "fixed and tested",
+      "evidence": "84a4fc18: reproduced attribute injection with Node and inert input; tokenize before HTML, hash CSP"
     },
     {
       "id": "S02",
@@ -133,7 +145,8 @@
       "title": "Unicode attachment names can break HTTP response headers",
       "severity": "high",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "fixed and tested",
+      "evidence": "84a4fc18: RFC 5987 filename header, Arabic/emoji HTTP test"
     },
     {
       "id": "S03",
@@ -142,7 +155,8 @@
       "title": "Local port impersonation may expose token",
       "severity": "high",
       "priority": "P0",
-      "status": "unverified lead"
+      "status": "mitigated; deployment pending",
+      "evidence": "c83c4fd6: local challenge-response tested; Java helper compiled; Android APK rebuild and coordinated restart needed; port-rebind race remains"
     },
     {
       "id": "S04",
@@ -151,7 +165,8 @@
       "title": "CI may expose generated signing key and password",
       "severity": "high",
       "priority": "P0",
-      "status": "unverified lead"
+      "status": "fixed in CI source; build pending",
+      "evidence": "07bccd24: fail closed if signing secrets absent; historical artifacts not inspected"
     },
     {
       "id": "S05",
@@ -160,7 +175,8 @@
       "title": "Missing socket read timeout",
       "severity": "medium",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "implemented; targeted test pending",
+      "evidence": "84a4fc18: 30-second socket timeout configured"
     },
     {
       "id": "S06",
@@ -169,7 +185,8 @@
       "title": "Non-atomic memory writes",
       "severity": "medium",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "unverified lead",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "T01",
@@ -178,7 +195,8 @@
       "title": "Traversal test may not exercise target path",
       "severity": "unknown",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "unverified lead",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "T02",
@@ -187,7 +205,8 @@
       "title": "Trace privacy assertion may be vacuous",
       "severity": "unknown",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "unverified lead",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "T03",
@@ -196,7 +215,8 @@
       "title": "Reviewer read-only selection not asserted",
       "severity": "unknown",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "unverified lead",
+      "evidence": "Open; verify before implementation."
     },
     {
       "id": "T04",
@@ -205,7 +225,8 @@
       "title": "ACP cancellation test may check wrong process",
       "severity": "unknown",
       "priority": "P1",
-      "status": "unverified lead"
+      "status": "unverified lead",
+      "evidence": "Open; verify before implementation."
     }
   ],
   "ideas": [
@@ -217,7 +238,9 @@
       "id": "I01",
       "rank": 1,
       "decision": "fix now",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Next: recover corrupt JSON without silent data loss; fsync durable writes and test disk failures."
     },
     {
       "title": "Make the default 'Auto' verify policy gate on router.assess instead of doing nothing",
@@ -227,7 +250,9 @@
       "id": "I02",
       "rank": 2,
       "decision": "fix now",
-      "status": "planned"
+      "status": "implemented; targeted tests passed",
+      "phase": "Implemented",
+      "rationale": "Existing deterministic risk gate was already available; use it instead of spending a classifier call."
     },
     {
       "title": "Full access threads: turn web off by default, add an 'external text is data, not instructions' team rule, trim the child env, fix README",
@@ -237,7 +262,9 @@
       "id": "I03",
       "rank": 3,
       "decision": "security design",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Require explicit Full-access web consent and narrow environment inheritance; do not silently remove the user’s intended CLI access."
     },
     {
       "title": "Stop CLI children on SIGTERM/SIGHUP, and also stop bg_runner",
@@ -247,7 +274,9 @@
       "id": "I04",
       "rank": 4,
       "decision": "fix now",
-      "status": "planned"
+      "status": "implemented; shutdown integration test pending",
+      "phase": "Implemented",
+      "rationale": "Stop both runners on termination. Foreground process cancellation is covered; add a dedicated background shutdown test."
     },
     {
       "title": "Render tables, blockquotes and nested lists in replies",
@@ -257,7 +286,9 @@
       "id": "I05",
       "rank": 5,
       "decision": "next UX",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P3 — usability",
+      "rationale": "Add safe table/blockquote/list rendering using the hardened renderer; no third-party dependency required."
     },
     {
       "title": "Score reviewers on whether their review was useful, not on whether the answer shipped",
@@ -267,7 +298,9 @@
       "id": "I06",
       "rank": 6,
       "decision": "fix now",
-      "status": "planned"
+      "status": "implemented; targeted tests passed",
+      "phase": "Implemented",
+      "rationale": "Use rated reviewer usefulness and correction evidence; no correctness label for unrated verdicts. Keep offline replay in parity."
     },
     {
       "title": "Give the independent reviewer the conversation context and the attachments it is judging",
@@ -277,7 +310,9 @@
       "id": "I07",
       "rank": 7,
       "decision": "next kernel",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P2 — verification quality",
+      "rationale": "Scope the exact user request, relevant history and necessary attachments into review; no entire-thread or private-memory forwarding by default. Bind evidence to the manifest."
     },
     {
       "title": "Put attachments, memo backlog and history inside a random-nonce fence, reusing the verifier's DATA-<hex> fence",
@@ -287,7 +322,9 @@
       "id": "I08",
       "rank": 8,
       "decision": "security design",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Fence untrusted content with per-call nonces and explicit data boundaries. Prompt fencing is defense in depth, not a sandbox."
     },
     {
       "title": "Thread management and data retention: sort by activity, show all, rename, pin, delete to trash, sweep orphaned uploads, cap experience.jsonl",
@@ -297,7 +334,9 @@
       "id": "I09",
       "rank": 9,
       "decision": "next storage",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P3 — usability",
+      "rationale": "Introduce reversible trash and bounded retention before permanent cleanup. Preserve existing user data and audit history."
     },
     {
       "title": "Add a Python CI workflow (3.9 and current Python), isolate test env by default, and document how to run the tests",
@@ -307,7 +346,9 @@
       "id": "I10",
       "rank": 10,
       "decision": "next tests",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Add Python 3.9/current CI plus Node renderer regression. Fake CLIs only; isolate HOME and data directory."
     },
     {
       "title": "Fix the Content-Disposition crash on non-ASCII filenames, and tighten the CSP",
@@ -317,7 +358,9 @@
       "id": "I11",
       "rank": 11,
       "decision": "fix now",
-      "status": "planned"
+      "status": "implemented; targeted tests passed",
+      "phase": "Implemented",
+      "rationale": "Unicode filename headers and CSP hash are covered by HTTP tests and actual renderer tests."
     },
     {
       "title": "Validate HTTP input: non-object JSON, bad Content-Length, and all-or-nothing update_cfg, with a table-driven route test",
@@ -327,7 +370,9 @@
       "id": "I12",
       "rank": 12,
       "decision": "next security",
-      "status": "planned"
+      "status": "partial; remaining work planned",
+      "phase": "P1 — reliability",
+      "rationale": "HTTP parsing and non-object requests now guarded. Finish transactional config validation and route-level negative tests."
     },
     {
       "title": "Feed verification findings back into the group conversation",
@@ -337,7 +382,9 @@
       "id": "I13",
       "rank": 13,
       "decision": "next kernel",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P2 — verification quality",
+      "rationale": "Expose blocking findings to the conversation as labeled review evidence, not as new high-trust commands."
     },
     {
       "title": "Clear stale 'retrying' flags and mark interrupted turns at startup",
@@ -347,7 +394,9 @@
       "id": "I14",
       "rank": 14,
       "decision": "next storage",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Recover interrupted chat state at startup and prevent stale retry/busy flags; pair with atomic persistence."
     },
     {
       "title": "Unsent draft: make it per-thread, and rebuild pending attachments after a server restart",
@@ -357,7 +406,9 @@
       "id": "I15",
       "rank": 15,
       "decision": "next UX",
-      "status": "planned"
+      "status": "partial; remaining work planned",
+      "phase": "P3 — usability",
+      "rationale": "Draft persistence exists. Add per-thread drafts and attachment metadata recovery without persisting sensitive files in browser storage."
     },
     {
       "title": "Polling lifecycle: pause while hidden, refresh at once on return, and show a reconnecting bar",
@@ -367,7 +418,9 @@
       "id": "I16",
       "rank": 16,
       "decision": "next UX",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P3 — usability",
+      "rationale": "Pause polling when hidden, refresh on return and make reconnect state explicit. Coordinate with Android notifications."
     },
     {
       "title": "In discuss rounds, skip an AI that has nothing new to respond to",
@@ -377,7 +430,9 @@
       "id": "I17",
       "rank": 17,
       "decision": "next kernel",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P2 — verification quality",
+      "rationale": "Suppress redundant discuss rounds based on changed inputs; preserve user-controlled unlimited mode and Stop."
     },
     {
       "title": "Token handling: fix the non-ASCII TypeError, accept ?t= only on file/export GETs, keep the token out of the log",
@@ -387,7 +442,9 @@
       "id": "I18",
       "rank": 18,
       "decision": "next security",
-      "status": "planned"
+      "status": "partial; remaining work planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Unicode auth comparison fixed; scope query-token acceptance and stop token-bearing URL/log leakage without breaking existing clients."
     },
     {
       "title": "More useful 'Replies ready' notification: per-AI outcome, a preview, and a deep link",
@@ -397,7 +454,9 @@
       "id": "I19",
       "rank": 19,
       "decision": "next UX",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P3 — usability",
+      "rationale": "Add bounded preview and thread deep link; respect notification privacy and avoid exposing tokens."
     },
     {
       "title": "'Remember this' and 'Quote' buttons on each message",
@@ -407,7 +466,9 @@
       "id": "I20",
       "rank": 20,
       "decision": "next UX",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P3 — usability",
+      "rationale": "Add explicit quote/remember actions. Memory writes require confirmation and category scope."
     },
     {
       "title": "Fix the aigc.core/aigc.verification import cycle with a lazy Orchestrator export, plus a per-module import test",
@@ -417,7 +478,9 @@
       "id": "I21",
       "rank": 21,
       "decision": "next architecture",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P2 — architecture",
+      "rationale": "Break core/verification import cycle with stable public exports and isolated module import tests. Avoid broad rewrites."
     },
     {
       "title": "End-to-end tests for Parallel mode and for the _spawn crash path",
@@ -427,7 +490,9 @@
       "id": "I22",
       "rank": 22,
       "decision": "next tests",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Add deterministic parallel and spawn-crash tests, including cancel races and busy recovery."
     },
     {
       "title": "Cover the background thread-summary runtime, which every server test turns off",
@@ -437,7 +502,9 @@
       "id": "I23",
       "rank": 23,
       "decision": "next tests",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Test background summarization, cancellation, isolation and restart before changing its scheduling."
     },
     {
       "title": "Long-thread reading: a 'new replies' button, collapsed long replies, and no full redraw on in-place changes",
@@ -447,7 +514,9 @@
       "id": "I24",
       "rank": 24,
       "decision": "next UX",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P3 — usability",
+      "rationale": "Incremental DOM updates and collapsed long replies improve mobile memory use. Benchmark against current UI first."
     },
     {
       "title": "Make server failures visible: rotating log, tracebacks, and a launcher lock",
@@ -457,7 +526,9 @@
       "id": "I25",
       "rank": 25,
       "decision": "next operations",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Add launcher lock, bounded redacted logs and explicit failure reporting; no secrets in log files."
     },
     {
       "title": "Fix the broken rollback in ROLLBACK.md: release tags, a data backup/restore, and a version check after restart",
@@ -467,7 +538,9 @@
       "id": "I26",
       "rank": 26,
       "decision": "next operations",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — reliability",
+      "rationale": "Tag known-good releases, document backups and test a version/data rollback without touching live files."
     },
     {
       "title": "Android: stop handing token-bearing URLs to DownloadManager and the browser; save exports through SAF",
@@ -477,7 +550,9 @@
       "id": "I27",
       "rank": 27,
       "decision": "next security",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Move authenticated Android downloads to app-controlled requests and SAF; do not put bearer URLs into other apps."
     },
     {
       "title": "Warn before sending text that looks like a secret, and redact CLI stderr before saving it to chats",
@@ -487,7 +562,9 @@
       "id": "I28",
       "rank": 28,
       "decision": "next security",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Redact secret-shaped diagnostics before persistence and warn before sending apparent credentials; do not silently rewrite user content."
     },
     {
       "title": "Turn blind tests into a measurement that feeds back: category tag, Wilson intervals, cross-AI mode",
@@ -497,7 +574,9 @@
       "id": "I29",
       "rank": 29,
       "decision": "measure first",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P4 — measurement",
+      "rationale": "Blind-test outcome labels, confidence intervals and cross-provider comparisons first; avoid tuning routing from biased or tiny samples."
     },
     {
       "title": "Move verification into a VerifyService and remove the reflection shims that silently drop timeout_sec",
@@ -507,7 +586,9 @@
       "id": "I30",
       "rank": 30,
       "decision": "next architecture",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P2 — architecture",
+      "rationale": "Extract VerifyService after policy/cancellation coverage; typed dependencies and no signature reflection. Preserve independent reviewer and manifest checks."
     },
     {
       "title": "LAN mode: block Full access, CLI paths and memory writes from non-loopback clients, and check the Host header",
@@ -517,7 +598,9 @@
       "id": "I31",
       "rank": 31,
       "decision": "next security",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Make LAN mode explicit and restrict high-impact endpoints; validate Host/origin. Local challenge-response is not authenticated transport."
     },
     {
       "title": "Slim the groupchat.py facade and inject the App into the server",
@@ -527,7 +610,9 @@
       "id": "I32",
       "rank": 32,
       "decision": "defer refactor",
-      "status": "planned"
+      "status": "deferred",
+      "phase": "P4 — defer",
+      "rationale": "Keep compatibility facade and App injection stable until verified service boundaries exist. Refactor only with a demonstrated benefit."
     },
     {
       "title": "Pass the Kids-notes choice per turn instead of through the module-global MEM_STATE, and store it for Retry",
@@ -537,7 +622,9 @@
       "id": "I33",
       "rank": 33,
       "decision": "next privacy",
-      "status": "planned"
+      "status": "partial; remaining work planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Replace global private-memory mode with immutable per-turn context; retain explicit settings for Retry. Whole-word matching already fixed."
     },
     {
       "title": "Create private data files with explicit 0o700/0o600 permissions everywhere",
@@ -547,7 +634,9 @@
       "id": "I34",
       "rank": 34,
       "decision": "next security",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P1 — trust boundaries",
+      "rationale": "Enforce private file permissions consistently and test on supported platforms; do not change existing live data permissions blindly."
     },
     {
       "title": "Scope learned memory notes by category instead of sending them on every turn",
@@ -557,7 +646,9 @@
       "id": "I35",
       "rank": 35,
       "decision": "measure first",
-      "status": "planned"
+      "status": "planned",
+      "phase": "P4 — measurement",
+      "rationale": "Category-scope learned notes and require reviewed evidence before promotion. Avoid injecting every note into every provider."
     }
   ],
   "candidates": [
@@ -2651,5 +2742,7 @@
       "status": "untriaged candidate",
       "id": "C209"
     }
-  ]
+  ],
+  "last_reviewed": "2026-11-29",
+  "deployment": "Local commits only. Existing server and installed APK not restarted or replaced."
 }

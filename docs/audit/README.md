@@ -6,75 +6,75 @@ Baseline: `d73029d8` · 2026-11-29
 
 **21 tracked findings · 35 ranked ideas · 209 raw finder candidates**
 
-[Visual dashboard](dashboard.html) · [Machine-readable backlog](backlog.json) · [Review workflow](WORKFLOW.md)
+[Visual dashboard](dashboard.html) · [Machine-readable backlog](backlog.json) · [Review workflow](WORKFLOW.md) · [Architecture decisions](ARCHITECTURE-DECISIONS.md)
 
 Audit coverage: 6 of 10 slices finished according to the original review. The candidate inventory is extracted from completed finder records; it is not deduplicated semantically and does not represent confirmed defects. Source line numbers refer to the audit baseline.
 
 ## Priority findings
 
-| id | priority | status | severity | file | line | title |
-| --- | --- | --- | --- | --- | --- | --- |
-| B01 | P0 | Claude-confirmed | medium | aigc/chat/app.py | 201 | Stop during prompt construction can launch a CLI after cancellation |
-| B02 | P0 | Claude-confirmed | medium | aigc/verification/reviewers.py | 137 | Stop during review can launch a fallback reviewer |
-| B03 | P0 | Claude-confirmed | medium | aigc/adapters/runner.py | 152 | Concurrent calls with the same agent overwrite process tracking |
-| B04 | P1 | Claude-confirmed | medium | aigc/storage/chats.py | 69 | Corrupt current chat prevents startup |
-| B05 | P1 | Claude-confirmed | medium | aigc/config.py | 196 | Failed message save leaves busy flag stuck |
-| B06 | P0 | Claude-confirmed | medium | aigc/intelligence/memory/shared.py | 41 | Substring-based private memory gating leaks unrelated notes |
-| B07 | P1 | Claude-confirmed | medium | aigc/storage/uploads.py | 77 | Large attachments can displace the user question |
-| B08 | P1 | Claude-confirmed | medium | aigc/core/experience.py | 203 | Reviewer scoring penalizes valid rejection |
-| B09 | P1 | Claude-confirmed | low | aigc/config.py | 211 | Malformed configuration is overwritten by defaults |
-| B10 | P1 | Claude-confirmed | low | aigc/core/experience.py | 159 | Concurrent feedback rewrite loses appended experience rows |
-| B11 | P2 | Claude-confirmed | low | aigc/chat/prompts.py | 69 | Retry after summarization can omit the original question |
-| S01 | P0 | unverified lead | critical | aigc/interfaces/web/index.html | 421 | Potential stored XSS in Markdown link renderer |
-| S02 | P1 | unverified lead | high | aigc/interfaces/web/server.py | 115 | Unicode attachment names can break HTTP response headers |
-| S03 | P0 | unverified lead | high | android/app/src/main/java/com/omargamal7/aigroupchat/MainActivity.java | 160 | Local port impersonation may expose token |
-| S04 | P0 | unverified lead | high | .github/workflows/android.yml | 50 | CI may expose generated signing key and password |
-| S05 | P1 | unverified lead | medium | aigc/interfaces/web/server.py | 26 | Missing socket read timeout |
-| S06 | P1 | unverified lead | medium | aigc/interfaces/web/server.py | 214 | Non-atomic memory writes |
-| T01 | P1 | unverified lead | unknown | tests/test_http_e2e.py | 253 | Traversal test may not exercise target path |
-| T02 | P1 | unverified lead | unknown | tests/test_http_e2e.py | 747 | Trace privacy assertion may be vacuous |
-| T03 | P1 | unverified lead | unknown | tests/fakes.py | 431 | Reviewer read-only selection not asserted |
-| T04 | P1 | unverified lead | unknown | tests/test_acp_backend.py | 257 | ACP cancellation test may check wrong process |
+| id | priority | status | severity | file | line | title | evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| B01 | P0 | fixed and tested | medium | aigc/chat/app.py | 201 | Stop during prompt construction can launch a CLI after cancellation | 8f0d5d93: pre-spawn cancellation guard and prompt-build regression |
+| B02 | P0 | fixed and tested | medium | aigc/verification/reviewers.py | 137 | Stop during review can launch a fallback reviewer | 8f0d5d93: cancel stops fallback and prevents saved verification |
+| B03 | P0 | fixed and tested | medium | aigc/adapters/runner.py | 152 | Concurrent calls with the same agent overwrite process tracking | 8f0d5d93: per-process tracking; two same-agent subprocesses stopped |
+| B04 | P1 | Claude-confirmed | medium | aigc/storage/chats.py | 69 | Corrupt current chat prevents startup | Open; verify before implementation. |
+| B05 | P1 | Claude-confirmed | medium | aigc/config.py | 196 | Failed message save leaves busy flag stuck | Open; verify before implementation. |
+| B06 | P0 | fixed and tested | medium | aigc/intelligence/memory/shared.py | 41 | Substring-based private memory gating leaks unrelated notes | 84a4fc18: whole-token matching; explicit on/off preserved |
+| B07 | P1 | Claude-confirmed | medium | aigc/storage/uploads.py | 77 | Large attachments can displace the user question | Open; verify before implementation. |
+| B08 | P1 | fixed and tested | medium | aigc/core/experience.py | 203 | Reviewer scoring penalizes valid rejection | b4a54e10: rated review usefulness and correction evidence, replay parity |
+| B09 | P1 | Claude-confirmed | low | aigc/config.py | 211 | Malformed configuration is overwritten by defaults | Open; verify before implementation. |
+| B10 | P1 | Claude-confirmed | low | aigc/core/experience.py | 159 | Concurrent feedback rewrite loses appended experience rows | Open; verify before implementation. |
+| B11 | P2 | Claude-confirmed | low | aigc/chat/prompts.py | 69 | Retry after summarization can omit the original question | Open; verify before implementation. |
+| S01 | P0 | fixed and tested | critical | aigc/interfaces/web/index.html | 421 | Potential stored XSS in Markdown link renderer | 84a4fc18: reproduced attribute injection with Node and inert input; tokenize before HTML, hash CSP |
+| S02 | P1 | fixed and tested | high | aigc/interfaces/web/server.py | 115 | Unicode attachment names can break HTTP response headers | 84a4fc18: RFC 5987 filename header, Arabic/emoji HTTP test |
+| S03 | P0 | mitigated; deployment pending | high | android/app/src/main/java/com/omargamal7/aigroupchat/MainActivity.java | 160 | Local port impersonation may expose token | c83c4fd6: local challenge-response tested; Java helper compiled; Android APK rebuild and coordinated restart needed; port-rebind race remains |
+| S04 | P0 | fixed in CI source; build pending | high | .github/workflows/android.yml | 50 | CI may expose generated signing key and password | 07bccd24: fail closed if signing secrets absent; historical artifacts not inspected |
+| S05 | P1 | implemented; targeted test pending | medium | aigc/interfaces/web/server.py | 26 | Missing socket read timeout | 84a4fc18: 30-second socket timeout configured |
+| S06 | P1 | unverified lead | medium | aigc/interfaces/web/server.py | 214 | Non-atomic memory writes | Open; verify before implementation. |
+| T01 | P1 | unverified lead | unknown | tests/test_http_e2e.py | 253 | Traversal test may not exercise target path | Open; verify before implementation. |
+| T02 | P1 | unverified lead | unknown | tests/test_http_e2e.py | 747 | Trace privacy assertion may be vacuous | Open; verify before implementation. |
+| T03 | P1 | unverified lead | unknown | tests/fakes.py | 431 | Reviewer read-only selection not asserted | Open; verify before implementation. |
+| T04 | P1 | unverified lead | unknown | tests/test_acp_backend.py | 257 | ACP cancellation test may check wrong process | Open; verify before implementation. |
 
 ## Ranked improvements
 
-| id | rank | impact | effort | decision | status | title |
-| --- | --- | --- | --- | --- | --- | --- |
-| I01 | 1 | high | S | fix now | planned | Recover from corrupt JSON at startup (current chat and config.json), and fsync atomic writes |
-| I02 | 2 | high | S | fix now | planned | Make the default 'Auto' verify policy gate on router.assess instead of doing nothing |
-| I03 | 3 | high | S | security design | planned | Full access threads: turn web off by default, add an 'external text is data, not instructions' team rule, trim the child env, fix README |
-| I04 | 4 | high | S | fix now | planned | Stop CLI children on SIGTERM/SIGHUP, and also stop bg_runner |
-| I05 | 5 | high | S | next UX | planned | Render tables, blockquotes and nested lists in replies |
-| I06 | 6 | high | M | fix now | planned | Score reviewers on whether their review was useful, not on whether the answer shipped |
-| I07 | 7 | high | M | next kernel | planned | Give the independent reviewer the conversation context and the attachments it is judging |
-| I08 | 8 | high | M | security design | planned | Put attachments, memo backlog and history inside a random-nonce fence, reusing the verifier's DATA-<hex> fence |
-| I09 | 9 | high | M | next storage | planned | Thread management and data retention: sort by activity, show all, rename, pin, delete to trash, sweep orphaned uploads, cap experience.jsonl |
-| I10 | 10 | high | M | next tests | planned | Add a Python CI workflow (3.9 and current Python), isolate test env by default, and document how to run the tests |
-| I11 | 11 | medium | S | fix now | planned | Fix the Content-Disposition crash on non-ASCII filenames, and tighten the CSP |
-| I12 | 12 | medium | S | next security | planned | Validate HTTP input: non-object JSON, bad Content-Length, and all-or-nothing update_cfg, with a table-driven route test |
-| I13 | 13 | medium | S | next kernel | planned | Feed verification findings back into the group conversation |
-| I14 | 14 | medium | S | next storage | planned | Clear stale 'retrying' flags and mark interrupted turns at startup |
-| I15 | 15 | medium | S | next UX | planned | Unsent draft: make it per-thread, and rebuild pending attachments after a server restart |
-| I16 | 16 | medium | S | next UX | planned | Polling lifecycle: pause while hidden, refresh at once on return, and show a reconnecting bar |
-| I17 | 17 | medium | S | next kernel | planned | In discuss rounds, skip an AI that has nothing new to respond to |
-| I18 | 18 | medium | S | next security | planned | Token handling: fix the non-ASCII TypeError, accept ?t= only on file/export GETs, keep the token out of the log |
-| I19 | 19 | medium | S | next UX | planned | More useful 'Replies ready' notification: per-AI outcome, a preview, and a deep link |
-| I20 | 20 | medium | S | next UX | planned | 'Remember this' and 'Quote' buttons on each message |
-| I21 | 21 | medium | S | next architecture | planned | Fix the aigc.core/aigc.verification import cycle with a lazy Orchestrator export, plus a per-module import test |
-| I22 | 22 | medium | S | next tests | planned | End-to-end tests for Parallel mode and for the _spawn crash path |
-| I23 | 23 | medium | S | next tests | planned | Cover the background thread-summary runtime, which every server test turns off |
-| I24 | 24 | medium | M | next UX | planned | Long-thread reading: a 'new replies' button, collapsed long replies, and no full redraw on in-place changes |
-| I25 | 25 | medium | M | next operations | planned | Make server failures visible: rotating log, tracebacks, and a launcher lock |
-| I26 | 26 | medium | M | next operations | planned | Fix the broken rollback in ROLLBACK.md: release tags, a data backup/restore, and a version check after restart |
-| I27 | 27 | medium | M | next security | planned | Android: stop handing token-bearing URLs to DownloadManager and the browser; save exports through SAF |
-| I28 | 28 | medium | M | next security | planned | Warn before sending text that looks like a secret, and redact CLI stderr before saving it to chats |
-| I29 | 29 | medium | M | measure first | planned | Turn blind tests into a measurement that feeds back: category tag, Wilson intervals, cross-AI mode |
-| I30 | 30 | medium | M | next architecture | planned | Move verification into a VerifyService and remove the reflection shims that silently drop timeout_sec |
-| I31 | 31 | medium | S | next security | planned | LAN mode: block Full access, CLI paths and memory writes from non-loopback clients, and check the Host header |
-| I32 | 32 | low | M | defer refactor | planned | Slim the groupchat.py facade and inject the App into the server |
-| I33 | 33 | low | S | next privacy | planned | Pass the Kids-notes choice per turn instead of through the module-global MEM_STATE, and store it for Retry |
-| I34 | 34 | low | S | next security | planned | Create private data files with explicit 0o700/0o600 permissions everywhere |
-| I35 | 35 | low | M | measure first | planned | Scope learned memory notes by category instead of sending them on every turn |
+| id | rank | impact | effort | phase | status | title | rationale |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| I01 | 1 | high | S | P1 — reliability | planned | Recover from corrupt JSON at startup (current chat and config.json), and fsync atomic writes | Next: recover corrupt JSON without silent data loss; fsync durable writes and test disk failures. |
+| I02 | 2 | high | S | Implemented | implemented; targeted tests passed | Make the default 'Auto' verify policy gate on router.assess instead of doing nothing | Existing deterministic risk gate was already available; use it instead of spending a classifier call. |
+| I03 | 3 | high | S | P1 — trust boundaries | planned | Full access threads: turn web off by default, add an 'external text is data, not instructions' team rule, trim the child env, fix README | Require explicit Full-access web consent and narrow environment inheritance; do not silently remove the user’s intended CLI access. |
+| I04 | 4 | high | S | Implemented | implemented; shutdown integration test pending | Stop CLI children on SIGTERM/SIGHUP, and also stop bg_runner | Stop both runners on termination. Foreground process cancellation is covered; add a dedicated background shutdown test. |
+| I05 | 5 | high | S | P3 — usability | planned | Render tables, blockquotes and nested lists in replies | Add safe table/blockquote/list rendering using the hardened renderer; no third-party dependency required. |
+| I06 | 6 | high | M | Implemented | implemented; targeted tests passed | Score reviewers on whether their review was useful, not on whether the answer shipped | Use rated reviewer usefulness and correction evidence; no correctness label for unrated verdicts. Keep offline replay in parity. |
+| I07 | 7 | high | M | P2 — verification quality | planned | Give the independent reviewer the conversation context and the attachments it is judging | Scope the exact user request, relevant history and necessary attachments into review; no entire-thread or private-memory forwarding by default. Bind evidence to the manifest. |
+| I08 | 8 | high | M | P1 — trust boundaries | planned | Put attachments, memo backlog and history inside a random-nonce fence, reusing the verifier's DATA-<hex> fence | Fence untrusted content with per-call nonces and explicit data boundaries. Prompt fencing is defense in depth, not a sandbox. |
+| I09 | 9 | high | M | P3 — usability | planned | Thread management and data retention: sort by activity, show all, rename, pin, delete to trash, sweep orphaned uploads, cap experience.jsonl | Introduce reversible trash and bounded retention before permanent cleanup. Preserve existing user data and audit history. |
+| I10 | 10 | high | M | P1 — reliability | planned | Add a Python CI workflow (3.9 and current Python), isolate test env by default, and document how to run the tests | Add Python 3.9/current CI plus Node renderer regression. Fake CLIs only; isolate HOME and data directory. |
+| I11 | 11 | medium | S | Implemented | implemented; targeted tests passed | Fix the Content-Disposition crash on non-ASCII filenames, and tighten the CSP | Unicode filename headers and CSP hash are covered by HTTP tests and actual renderer tests. |
+| I12 | 12 | medium | S | P1 — reliability | partial; remaining work planned | Validate HTTP input: non-object JSON, bad Content-Length, and all-or-nothing update_cfg, with a table-driven route test | HTTP parsing and non-object requests now guarded. Finish transactional config validation and route-level negative tests. |
+| I13 | 13 | medium | S | P2 — verification quality | planned | Feed verification findings back into the group conversation | Expose blocking findings to the conversation as labeled review evidence, not as new high-trust commands. |
+| I14 | 14 | medium | S | P1 — reliability | planned | Clear stale 'retrying' flags and mark interrupted turns at startup | Recover interrupted chat state at startup and prevent stale retry/busy flags; pair with atomic persistence. |
+| I15 | 15 | medium | S | P3 — usability | partial; remaining work planned | Unsent draft: make it per-thread, and rebuild pending attachments after a server restart | Draft persistence exists. Add per-thread drafts and attachment metadata recovery without persisting sensitive files in browser storage. |
+| I16 | 16 | medium | S | P3 — usability | planned | Polling lifecycle: pause while hidden, refresh at once on return, and show a reconnecting bar | Pause polling when hidden, refresh on return and make reconnect state explicit. Coordinate with Android notifications. |
+| I17 | 17 | medium | S | P2 — verification quality | planned | In discuss rounds, skip an AI that has nothing new to respond to | Suppress redundant discuss rounds based on changed inputs; preserve user-controlled unlimited mode and Stop. |
+| I18 | 18 | medium | S | P1 — trust boundaries | partial; remaining work planned | Token handling: fix the non-ASCII TypeError, accept ?t= only on file/export GETs, keep the token out of the log | Unicode auth comparison fixed; scope query-token acceptance and stop token-bearing URL/log leakage without breaking existing clients. |
+| I19 | 19 | medium | S | P3 — usability | planned | More useful 'Replies ready' notification: per-AI outcome, a preview, and a deep link | Add bounded preview and thread deep link; respect notification privacy and avoid exposing tokens. |
+| I20 | 20 | medium | S | P3 — usability | planned | 'Remember this' and 'Quote' buttons on each message | Add explicit quote/remember actions. Memory writes require confirmation and category scope. |
+| I21 | 21 | medium | S | P2 — architecture | planned | Fix the aigc.core/aigc.verification import cycle with a lazy Orchestrator export, plus a per-module import test | Break core/verification import cycle with stable public exports and isolated module import tests. Avoid broad rewrites. |
+| I22 | 22 | medium | S | P1 — reliability | planned | End-to-end tests for Parallel mode and for the _spawn crash path | Add deterministic parallel and spawn-crash tests, including cancel races and busy recovery. |
+| I23 | 23 | medium | S | P1 — reliability | planned | Cover the background thread-summary runtime, which every server test turns off | Test background summarization, cancellation, isolation and restart before changing its scheduling. |
+| I24 | 24 | medium | M | P3 — usability | planned | Long-thread reading: a 'new replies' button, collapsed long replies, and no full redraw on in-place changes | Incremental DOM updates and collapsed long replies improve mobile memory use. Benchmark against current UI first. |
+| I25 | 25 | medium | M | P1 — reliability | planned | Make server failures visible: rotating log, tracebacks, and a launcher lock | Add launcher lock, bounded redacted logs and explicit failure reporting; no secrets in log files. |
+| I26 | 26 | medium | M | P1 — reliability | planned | Fix the broken rollback in ROLLBACK.md: release tags, a data backup/restore, and a version check after restart | Tag known-good releases, document backups and test a version/data rollback without touching live files. |
+| I27 | 27 | medium | M | P1 — trust boundaries | planned | Android: stop handing token-bearing URLs to DownloadManager and the browser; save exports through SAF | Move authenticated Android downloads to app-controlled requests and SAF; do not put bearer URLs into other apps. |
+| I28 | 28 | medium | M | P1 — trust boundaries | planned | Warn before sending text that looks like a secret, and redact CLI stderr before saving it to chats | Redact secret-shaped diagnostics before persistence and warn before sending apparent credentials; do not silently rewrite user content. |
+| I29 | 29 | medium | M | P4 — measurement | planned | Turn blind tests into a measurement that feeds back: category tag, Wilson intervals, cross-AI mode | Blind-test outcome labels, confidence intervals and cross-provider comparisons first; avoid tuning routing from biased or tiny samples. |
+| I30 | 30 | medium | M | P2 — architecture | planned | Move verification into a VerifyService and remove the reflection shims that silently drop timeout_sec | Extract VerifyService after policy/cancellation coverage; typed dependencies and no signature reflection. Preserve independent reviewer and manifest checks. |
+| I31 | 31 | medium | S | P1 — trust boundaries | planned | LAN mode: block Full access, CLI paths and memory writes from non-loopback clients, and check the Host header | Make LAN mode explicit and restrict high-impact endpoints; validate Host/origin. Local challenge-response is not authenticated transport. |
+| I32 | 32 | low | M | P4 — defer | deferred | Slim the groupchat.py facade and inject the App into the server | Keep compatibility facade and App injection stable until verified service boundaries exist. Refactor only with a demonstrated benefit. |
+| I33 | 33 | low | S | P1 — trust boundaries | partial; remaining work planned | Pass the Kids-notes choice per turn instead of through the module-global MEM_STATE, and store it for Retry | Replace global private-memory mode with immutable per-turn context; retain explicit settings for Retry. Whole-word matching already fixed. |
+| I34 | 34 | low | S | P1 — trust boundaries | planned | Create private data files with explicit 0o700/0o600 permissions everywhere | Enforce private file permissions consistently and test on supported platforms; do not change existing live data permissions blindly. |
+| I35 | 35 | low | M | P4 — measurement | planned | Scope learned memory notes by category instead of sending them on every turn | Category-scope learned notes and require reviewed evidence before promotion. Avoid injecting every note into every provider. |
 
 ## Finder candidate inventory
 

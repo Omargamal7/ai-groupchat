@@ -1,0 +1,32 @@
+# Architecture decisions and next implementation phases
+
+## Decision
+
+Retain the modular, standard-library Python application and independent kernel. The installed app is a small local chat orchestrator, not a generic multi-agent framework. Existing interfaces already support routing, budget enforcement, manifest-bound verification, experience replay, memory proposals and ACP. Do not merge the vendored frameworks into the runtime or replace the kernel without a measured failure case.
+
+Use the audit tracker as the source of truth: every one of the 35 ranked ideas has a disposition, rationale and phase. The 209 recovered finder candidates are leads, not 209 proven bugs.
+
+## Implementation sequence
+
+| Phase | Main objective | Gate before moving on |
+|---|---|---|
+| P0 | Deploy the verified security/cancellation patch set safely | Backup data; run regression tests; restart trusted server before rebuilding/installing native client; confirm signing secrets exist |
+| P1 | Persistence, trust boundaries, and regression coverage | Fault-injection tests for corrupt files and failed writes; atomic durable storage; isolation; explicit Full-access web consent; secure Android downloads and LAN policy |
+| P2 | Verification quality and service boundaries | Relevant history and artifacts bound to review; deterministic checks; no unauthorized fallback after Stop; explicit typed VerifyService; independent reviewers |
+| P3 | Mobile usability and lifecycle | Per-thread drafts, recovery, tables, polling, notifications and incremental UI; benchmark RAM and latency on Termux |
+| P4 | Measurement before learning or expansion | Sufficient rated outcomes, held-out replay, blind comparisons and a defined cost budget; scope learned memory |
+| Deferred | Broad facade rewrites or importing full frameworks | Only when a test or measured bottleneck justifies them |
+
+## Design constraints
+
+- **No architecture rewrite:** use the existing ExecutionBackend, RouterContract, VerificationCheck and experience interfaces. ACP/Goose remains opt-in until UI integration, provider trust and cancellation are tested.
+- **No quota-heavy verifier fan-out:** the existing risk assessment runs locally. Auto can use a reviewer for eligible high-risk/uncertain replies; Manual remains the no-automatic-review option.
+- **Review quality is not approval rate:** rated usefulness and a verified correction are proxy signals, not proof that a reviewer is objectively correct. Keep unrated cases neutral and measure before changing priors.
+- **Context privacy:** whole-word private-memory gating is an immediate mitigation, not complete intent recognition. Move private memory choice into per-turn state, scope context passed to reviewers, and distinguish attachments from instructions.
+- **Deployment security:** the local HMAC proof prevents an unrelated port listener from simply receiving the launch URL. It does not eliminate an adversarial port-rebind race or replace authenticated transport. Old running server lacks proof; restart it first. Full Android APK integration requires build and on-device validation. Existing historical signing artifacts need a separate access review, not automatic deletion or signing key rotation.
+- **Storage first:** corrupt chat/config recovery, failed-save busy recovery, concurrent experience feedback writes and atomic memory writes remain open. Fix in isolated tests with no live chat migration or destruction.
+- **Keep the project auditable:** atomic commits; fake provider tests; no raw transcripts or private runtime data in Git. Update backlog.json, regenerate dashboard and keep unverified candidates distinct.
+
+## Remaining architecture evaluations
+
+See the [ranked improvements table](README.md#ranked-improvements) for all 35 dispositions and individual rationale. The next engineering batch should be P1, not a full rerun of the original costly audit.
