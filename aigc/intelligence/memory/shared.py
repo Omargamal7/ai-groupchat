@@ -30,7 +30,7 @@ def split_memory(text):
     return "\n".join(always).strip(), "\n".join(kids).strip()
 
 
-def memory_block(cfg, history, user):
+def memory_block(cfg, history, user, kids_mode=None):
     if cfg.get("memory_on") is False:
         return ""
     always, kids = split_memory(read_memory())
@@ -39,7 +39,7 @@ def memory_block(cfg, history, user):
         if m.get("role") == "user" and m.get("kind") == "msg":
             last = (m.get("text") or "").lower()
             break
-    mode = MEM_STATE.get("kids", "auto")
+    mode = MEM_STATE.get("kids", "auto") if kids_mode is None else kids_mode
     use_kids = mode == "on" or (mode == "auto" and any(
         re.search(r"(?<!\w)" + re.escape(str(k).strip().lower()) + r"(?!\w)", last)
         for k in (cfg.get("memory_keywords") or []) if str(k).strip()))

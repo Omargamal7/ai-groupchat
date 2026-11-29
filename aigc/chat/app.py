@@ -18,7 +18,6 @@ from aigc.adapters import catalog
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
 from aigc.execution.workspaces import diff_snapshots, files_note, snapshot_dir
-from aigc.intelligence.memory.shared import MEM_STATE
 from aigc.storage.blindtests import setting_label
 from aigc.storage.chats import Chat
 from aigc.storage.uploads import chat_upload_dir, extract_pdf_text, sniff
@@ -182,11 +181,10 @@ class App:
                 return False, "Empty message."
             if kind == "reply":
                 try:
-                    self._add_user(text, atts)
+                    self._add_user(text, atts, meta={"kids_mode": kids if kids in ("auto", "on", "off") else "auto"})
                 except OSError:
                     return False, "Could not save the message. Check available storage and retry."
             self._claim()
-            MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
             chat = self.chat
         self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1)
         return True, ""
@@ -209,6 +207,8 @@ class App:
         binp = resolve_bin(aid, cfg)
         t0 = time.time()
         sel = dict(panel["agents"][aid], full=bool(panel.get("full")))
+        if sel["full"]:
+            sel["web"] = bool(sel.get("full_web", False))
         cwd = config.WORK_DIR
         folder_err = ""
         if (sel["mode"] == "cli" or sel["full"]) and panel.get("workdir"):
@@ -224,7 +224,11 @@ class App:
         elif folder_err:
             res = {"ok": False, "error": folder_err, "meta": {}}
         else:
-            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering)
+            kids_mode = next(((m.get("meta") or {}).get("kids_mode", "auto") for m in reversed(history)
+                              if m.get("role") == "user" and m.get("kind") == "msg"), "off")
+            if kids_mode not in ("auto", "on", "off"):
+                kids_mode = "off"
+            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering, kids_mode=kids_mode)
             before = snapshot_dir(cwd) if sel["full"] else None
             if self.runner.cancel.is_set():
                 res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
@@ -456,11 +460,10 @@ class App:
             if not text.strip() and not atts:
                 return False, "Write the question to test in the message box first."
             try:
-                self._add_user(text, atts, meta={"blind_test": aid})
+                self._add_user(text, atts, meta={"blind_test": aid, "kids_mode": kids if kids in ("auto", "on", "off") else "auto"})
             except OSError:
                 return False, "Could not save the message. Check available storage and retry."
             self._claim()
-            MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
             chat = self.chat
         self._spawn(chat, self._compare, aid, variants)
         return True, ""
@@ -583,13 +586,17 @@ class App:
             for a in config.AGENT_IDS:
                 src = (body.get("agents") or {}).get(a)
                 if isinstance(src, dict):
-                    for k in ("enabled", "model", "effort", "mode", "web"):
+                    for k in ("enabled", "model", "effort", "mode", "web", "full_web"):
                         if k in src:
                             p["agents"][a][k] = src[k]
             if "workdir" in body:
                 p["workdir"] = body["workdir"]
             if "full" in body:
-                p["full"] = bool(body["full"])
+                new_full = body["full"] is True
+                if new_full != p["full"]:
+                    for a in config.AGENT_IDS:
+                        p["agents"][a]["full_web"] = False
+                p["full"] = new_full
             self.chat.panel = config.clean_panel(p)
             self.chat.save()
             return self.chat.panel

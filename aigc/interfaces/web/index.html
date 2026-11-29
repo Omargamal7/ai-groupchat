@@ -759,7 +759,7 @@ function renderLineup(){
   const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
   fa.textContent = PANEL.full ? "Full access" : "Read-only";
   fa.title = "Full access lets all three AIs run commands and edit files on this device on every turn in this thread";
-  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking.")) return; setPanel({full: !PANEL.full}); };
+  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
   box.appendChild(fa);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
@@ -842,8 +842,8 @@ function renderPicker(){
     gemini:{normal:"Runs as a custom Antigravity agent whose system prompt is a plain chat assistant.", cli:"Antigravity's default agent in the folder below; it can't change anything without approval."},
     claude:{normal:"Claude Code's system prompt is fully replaced with a chat-assistant prompt; no file or shell tools.", cli:"Claude Code as shipped, in the folder below; anything that would ask for permission is refused."}};
   $("pkModeDesc").textContent = MODE_DESC[a][s.mode || "normal"];
-  $("pkWebWrap").style.display = a === "gemini" ? "none" : "";
-  $("pkWeb").checked = s.web !== false;
+  $("pkWebWrap").style.display = a === "gemini" && !PANEL.full ? "none" : "";
+  $("pkWeb").checked = PANEL.full ? s.full_web === true : s.web !== false;
   $("pkDirWrap").style.display = s.mode === "cli" ? "" : "none";
   if (document.activeElement !== $("pkDir")) $("pkDir").value = PANEL.workdir || "";
   const models = cat.models || [];
@@ -1316,7 +1316,7 @@ async function init(){
   $("pkDone").onclick = closePicker; $("pickScrim").onclick = closePicker;
   $("pkOn").onchange = e=>setPanel({agents:{[pickAid]:{enabled:e.target.checked}}});
   $("pkMode").onchange = e=>setPanel({agents:{[pickAid]:{mode:e.target.value}}});
-  $("pkWeb").onchange = e=>setPanel({agents:{[pickAid]:{web:e.target.checked}}});
+  $("pkWeb").onchange = e=>setPanel({agents:{[pickAid]:{[PANEL.full ? "full_web" : "web"]:e.target.checked}}});
   $("pkDir").onchange = e=>setPanel({workdir:e.target.value.trim()});
   $("pkModel").onchange = e=>{
     const v = e.target.value;
