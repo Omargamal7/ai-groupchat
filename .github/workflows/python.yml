@@ -1,0 +1,45 @@
+name: Python and renderer regression tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'aigc/**'
+      - 'tests/**'
+      - 'groupchat.py'
+      - 'launch.sh'
+      - 'docs/audit/**'
+      - '.github/workflows/python.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Isolated fake-provider suite and real JS renderer tests
+        shell: bash
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/home" "$work/data"
+          HOME="$work/home" AI_GROUPCHAT_HOME="$work/data" \
+            PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -t . -v
+      - name: Verify deterministic audit artifacts
+        run: |
+          python docs/audit/render.py
+          git diff --exit-code -- docs/audit

@@ -118,7 +118,7 @@ Edit it in Settings > Shared memory.
 
 - `## ALWAYS`: sent with every reply.
 - `## KIDS`: sent only when your latest message contains one of the keywords (editable in Settings), or when the
-  **Kids notes** button under the composer is set to **On**. Cycle it Auto / On / Off per message.
+  **Kids notes** button under the composer is set to **On**. Cycle it Auto / On / Off per message. The choice is stored with the user message; retry uses the original choice. Older chats without this metadata use Auto.
 - Switch the whole feature off with the checkbox in Settings. File limit: 20,000 characters.
 - The file is plain text on your device and is never uploaded anywhere except inside each AI's prompt.
 - Keep it short: it is resent with every reply, so it counts against your plan limits like any other text.
@@ -165,7 +165,7 @@ suggestion is not offered again.
 - **Full access applies to every turn again.** With Full access on, all three AIs get the same full tool access on
   every turn: messages to one AI (`@claude …`), messages to the whole room, Keep discussing rounds and retries.
   With it off, the normal read-only setup applies. (v1.6.1 kept turns that went to several AIs read-only; that
-  limit is gone.) Exceptions that stay read-only on purpose: **Sum up** and **Blind test**.
+  limit is gone.) Exceptions that stay read-only on purpose: **Sum up** and **Blind test**. Full-access web search is off until explicitly enabled per AI in its settings; switching Full access off and back on resets that consent. This controls the app and provider web-tool options, not network access by unrestricted shell commands.
 - **Changed-files note on every Full access turn.** Before and after each Full access turn the app lists the working
   folder (`lstat`, up to 5,000 entries, `.git` not walked into) and adds a line such as *"Files changed in … during
   Claude's turn: created notes.md; modified db.py."* The next AIs see that line in their history. It costs no AI call.
@@ -249,3 +249,11 @@ See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-o
 - [Audit job tracker and visual overview](docs/audit/README.md)
 - [Architectural decisions and implementation phases](docs/audit/ARCHITECTURE-DECISIONS.md)
 - [Audit continuation workflow](docs/audit/WORKFLOW.md)
+
+### Network and test safety
+
+The server binds to loopback by default. Binding to a LAN address (for example --host 0.0.0.0) allows authenticated read-only viewing using the numeric IP in the printed URL. To permit normal read-only text chat and Stop remotely, explicitly add --lan-chat. Full-access or CLI-mode turns, settings, uploads, memory writes and other mutations remain local-only. LAN HTTP is plaintext; use a trusted network or an authenticated encrypted tunnel. Header tokens are required for API calls except GET file/export links.
+
+The Android client saves local authenticated downloads through the system document picker; it does not send bearer URLs to DownloadManager or external browsers. This requires rebuilding the native app.
+
+Run the isolated regression suite with python -m unittest discover -s tests -t . -v (Node.js is needed for renderer regression tests). CI tests Python 3.9 and 3.14 with fake providers, not subscription logins.
