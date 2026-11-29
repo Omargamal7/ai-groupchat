@@ -190,26 +190,65 @@ TEAM_RULES = """TEAM OPERATING RULES (STRICT):
 SUMMARY_SETTINGS = {"mode": "normal", "web": False, "full": False}   # Sum up never needs tools
 
 
-def atomic_write_json(path: Path, data) -> None:
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Private, durable replacement; the old file survives errors before replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        # Once replace succeeded, failure to sync a directory must not be
+        # reported as a rolled-back write. Some platforms do not support it.
+        try:
+            dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def atomic_write_json(path: Path, data) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def preserve_corrupt(path: Path, raw: bytes) -> Path:
+    backup = path.with_name(path.name + ".corrupt-" + secrets.token_hex(8))
+    atomic_write_bytes(backup, raw)
+    print(f"[warn] preserved invalid {path.name} as {backup.name}", file=sys.stderr)
+    return backup
 
 
 def load_config() -> dict:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
+        # I/O errors are not evidence of corruption. Do not overwrite unreadable data.
+        raw = CONFIG_PATH.read_bytes()
         try:
-            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            saved = json.loads(raw)
+            if not isinstance(saved, dict):
+                raise ValueError("configuration must be an object")
             for k, v in saved.items():
-                if k == "bins" and isinstance(v, dict):
-                    cfg["bins"].update({a: str(v.get(a, "")) for a in AGENT_IDS})
+                if k == "bins":
+                    if isinstance(v, dict):
+                        cfg["bins"].update({a: str(v.get(a, "")) for a in AGENT_IDS})
                 elif k in cfg:
                     cfg[k] = v
-        except (OSError, ValueError) as e:
-            print(f"[warn] could not read {CONFIG_PATH}: {e} - using defaults", file=sys.stderr)
+        except (ValueError, UnicodeError):
+            preserve_corrupt(CONFIG_PATH, raw)
     if cfg.get("verify_policy") not in VERIFY_POLICIES:
         cfg["verify_policy"] = "auto"
     cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))

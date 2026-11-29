@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 import threading
 import unicodedata
 from datetime import datetime, timezone
@@ -307,18 +306,13 @@ def list_proposals() -> Dict[str, Any]:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-mem-", suffix=".md")   # mkstemp: 0o600
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    config.atomic_write_text(path, text)
+
+
+def replace_memory(text: str) -> None:
+    """Serialize manual writes with proposal acceptance."""
+    with _LOCK:
+        _atomic_write_text(config.MEMORY_PATH, text)
 
 
 def _record(p: Dict[str, Any], decision: str) -> None:

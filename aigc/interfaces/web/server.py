@@ -239,12 +239,17 @@ class Handler(BaseHTTPRequestHandler):
                 app.update_cfg(body)
             except (TypeError, ValueError) as e:
                 return self._send(400, {"error": str(e)})
+            except OSError:
+                return self._send(503, {"error": "Could not save settings. Check available storage and retry."})
             return self._send(200, app.public_cfg())
         if u.path == "/api/memory":
             t = str(body.get("text") or "")
             if len(t) > config.MEMORY_MAX:
                 return self._send(400, {"error": f"Memory is over {config.MEMORY_MAX} characters. Shorten it."})
-            config.MEMORY_PATH.write_text(t, encoding="utf-8")
+            try:
+                memory_proposals.replace_memory(t)
+            except OSError:
+                return self._send(503, {"error": "Could not save memory. Check available storage and retry."})
             return self._send(200, {"ok": True, "text": t})
         if u.path == "/api/memory/proposals":
             pid = str(body.get("id") or "").strip()
