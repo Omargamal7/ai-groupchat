@@ -867,6 +867,12 @@ class TestUiQuickWins(_ServerTestBase):
         self.assertIn('<button class="mini cpy" type="button">Copy</button><pre><code>', html)
         self.assertIn('navigator.clipboard.writeText', html)
 
+    def test_android_back_hooks(self):
+        _, _, data = self._raw_req("GET", "/index.html")
+        html = data.decode("utf-8")
+        self.assertIn('addEventListener("popstate", onBack)', html)
+        self.assertIn("history.pushState({gcOverlay: 1}", html)
+
 
 class TestMemoryProposalsApi(_ServerTestBase):
     QUOTE = "The command does not quote the file path, so paths with spaces break."
