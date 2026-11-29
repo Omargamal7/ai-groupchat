@@ -906,9 +906,12 @@ async function send(){
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 function clearComposer(){
-  const ta = $("input"); ta.value = ""; autosize();
+  const ta = $("input"); ta.value = ""; autosize(); saveDraft();
   PENDING.forEach(f=>{ if (f.preview && f.preview.startsWith("blob:")) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
 }
+
+// The unsent text survives reloads and restarts. Attachments don't: unsent uploads live only in server memory.
+function saveDraft(){ try{ const v = $("input").value; if (v) localStorage.setItem("gc_draft", v); else localStorage.removeItem("gc_draft"); }catch(e){} }
 
 /* ---------- split buttons: Keep discussing ▾ / Sum up ▾ ---------- */
 const ROUND_CHOICES = [[1,"1 round"],[2,"2 rounds"],[3,"3 rounds"],[5,"5 rounds"],[10,"10 rounds"],[0,"Unlimited (until Stop)"]];
@@ -1313,6 +1316,8 @@ async function init(){
   mainEl.addEventListener("dragleave", ()=>mainEl.classList.remove("drop"));
   mainEl.addEventListener("drop", e=>{ e.preventDefault(); mainEl.classList.remove("drop"); addFiles(e.dataTransfer.files); });
   ta.addEventListener("input", autosize);
+  try{ const d = localStorage.getItem("gc_draft"); if (d && !ta.value){ ta.value = d; autosize(); } }catch(e){}
+  ta.addEventListener("input", saveDraft);
   ta.addEventListener("keydown", e=>{ if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); } });
   poll();
   loadModels(false);

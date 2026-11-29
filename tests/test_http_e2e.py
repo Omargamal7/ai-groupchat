@@ -851,6 +851,17 @@ class TestV18VerificationAndApi(_ServerTestBase):
         self.assertTrue(disabled["passed"])
 
 
+class TestUiQuickWins(_ServerTestBase):
+    def test_draft_hooks(self):
+        _, _, data = self._raw_req("GET", "/index.html")
+        html = data.decode("utf-8")
+        self.assertIn('ta.addEventListener("input", saveDraft)', html)
+        self.assertIn('localStorage.getItem("gc_draft")', html)
+        m = re.search(r"function clearComposer\(\)\{(.*?)^\}", html, re.S | re.M)
+        self.assertIsNotNone(m)
+        self.assertIn("saveDraft()", m.group(1))
+
+
 class TestMemoryProposalsApi(_ServerTestBase):
     QUOTE = "The command does not quote the file path, so paths with spaces break."
     CITE = "The reply cites a documentation page that does not exist."
