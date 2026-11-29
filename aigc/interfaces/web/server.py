@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+import signal
 import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -340,10 +341,17 @@ def main():
     if args.open:
         import webbrowser
         webbrowser.open(f"http://127.0.0.1:{args.port}/?t={tok}")
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, interrupt)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         APP.runner.stop_all()
+        APP.bg_runner.stop_all()
         srv.server_close()
