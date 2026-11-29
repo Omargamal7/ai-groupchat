@@ -16,6 +16,8 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             "--strict-mcp-config", "--no-session-persistence"]
     if sel.get("full"):
         cmd += ["--permission-mode", "bypassPermissions"]
+        if not sel["web"]:
+            cmd += ["--disallowedTools", "WebSearch,WebFetch"]
     else:
         cmd += [
             "--permission-mode",

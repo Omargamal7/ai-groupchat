@@ -72,8 +72,10 @@ def resolve_bin(aid: str, cfg: dict):
 
 def child_env(aid: str) -> dict:
     env = os.environ.copy()
-    for k in config.API_KEY_ENV[aid]:
-        env.pop(k, None)
+    # A provider should not inherit other providers' billing credentials either.
+    for keys in config.API_KEY_ENV.values():
+        for k in keys:
+            env.pop(k, None)
     env["NO_COLOR"] = "1"
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", "").split(os.pathsep):

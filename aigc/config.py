@@ -112,7 +112,7 @@ GEMINI_BENIGN_TOOLS = {"manage_task", "finish", "ask_question", "wait", "wait_5_
 
 DEFAULT_PANEL = {
     "order": ["gpt", "gemini", "claude"],
-    "agents": {a: {"enabled": True, "model": "", "effort": "", "mode": "normal", "web": True} for a in AGENT_IDS},
+    "agents": {a: {"enabled": True, "model": "", "effort": "", "mode": "normal", "web": True, "full_web": False} for a in AGENT_IDS},
     "workdir": "",   # folder the CLI-mode agents can read (blank = empty sandbox folder)
     "full": False,   # Full access: all three may run commands and edit files on this device
 }
@@ -273,6 +273,7 @@ def clean_panel(p) -> dict:
             out["agents"][a]["effort"] = str(src.get("effort") or "").strip()[:20]
             out["agents"][a]["mode"] = src.get("mode") if src.get("mode") in MODES else "normal"
             out["agents"][a]["web"] = bool(src.get("web", True))
+            out["agents"][a]["full_web"] = src.get("full_web") is True
     out["workdir"] = str(p.get("workdir") or "").strip()[:500]
     out["full"] = bool(p.get("full", False))
     return out

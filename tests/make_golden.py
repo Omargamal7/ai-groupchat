@@ -4,6 +4,7 @@
 import copy
 import hashlib
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -18,7 +19,7 @@ def _normalize(value, replacements):
         for src, dst in replacements:
             if src:
                 out = out.replace(src, dst)
-        return out
+        return re.sub(r"DATA-[0-9a-f]{32}", "DATA-<NONCE>", out)
     if isinstance(value, list):
         return [_normalize(v, replacements) for v in value]
     if isinstance(value, dict):
@@ -275,7 +276,7 @@ def collect_golden_data():
 
             # 6. memo_prompt
             m_rules, m_convo = gc.memo_prompt("Omar", "Previous summary.", "[Omar]\nOld msg")
-            cases["memo_prompt_sample"] = {"system": m_rules, "convo": m_convo, "att": {"images": [], "dirs": []}}
+            cases["memo_prompt_sample"] = _normalize({"system": m_rules, "convo": m_convo, "att": {"images": [], "dirs": []}}, replacements)
 
             return {
                 "version": 1,

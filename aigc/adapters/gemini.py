@@ -33,6 +33,8 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         elif kind == "step_update":
             st = ev.get("step_update") or {}
             tool = st.get("tool_name")
+            if tool in ("search_web", "read_url_content") and full and not sel["web"]:
+                return "Gemini attempted web access without explicit Full-access web permission; stopped."
             if tool and not full and tool not in ok_tools:
                 return f"Gemini tried to use `{tool}`, which isn't on the read-only whitelist; stopped for safety."
             if tool:
