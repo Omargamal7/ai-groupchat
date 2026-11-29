@@ -40,7 +40,7 @@ probe; rc=$?
 if [ "$rc" -eq 7 ]; then
   echo "$(date '+%F %T') launcher: server down, starting it" >&2
   cd "$APP_DIR" || exit 1
-  AI_GROUPCHAT_HOME="$DATA_DIR" setsid nohup python3 groupchat.py --port "$PORT" \
+  AI_GROUPCHAT_HOME="$DATA_DIR" setsid nohup python3 groupchat.py --port "$PORT" --no-print-token \
     > "$LOG" 2>&1 < /dev/null &
 fi
 

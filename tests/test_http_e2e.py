@@ -293,6 +293,7 @@ class TestLauncherCompat(unittest.TestCase):
                 url = lines[-1]
                 self.assertRegex(url, rf"^http://127\.0\.0\.1:{port}/\?t=[A-Za-z0-9_-]+$")
                 tok = urlparse(url).query.split("=", 1)[1]
+                self.assertNotIn(tok, log_file.read_text())
 
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
