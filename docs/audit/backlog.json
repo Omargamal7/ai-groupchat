@@ -85,8 +85,8 @@
       "title": "Large attachments can displace the user question",
       "severity": "medium",
       "priority": "P1",
-      "status": "Claude-confirmed",
-      "evidence": "Open; verify before implementation."
+      "status": "fixed and tested",
+      "evidence": "0ae84b5d, 034340a4: separate bounded current-user request survives oversized attachment/history; actual regression with large text attachment."
     },
     {
       "id": "B08",
@@ -125,8 +125,8 @@
       "title": "Retry after summarization can omit the original question",
       "severity": "low",
       "priority": "P2",
-      "status": "Claude-confirmed",
-      "evidence": "Open; verify before implementation."
+      "status": "fixed and tested",
+      "evidence": "0ae84b5d: original question separately retained after memo substitution; retry uses history preceding original reply."
     },
     {
       "id": "S01",
@@ -262,9 +262,9 @@
       "id": "I03",
       "rank": 3,
       "decision": "security design",
-      "status": "planned",
+      "status": "implemented; targeted tests passed",
       "phase": "P1 — trust boundaries",
-      "rationale": "Require explicit Full-access web consent and narrow environment inheritance; do not silently remove the user’s intended CLI access."
+      "rationale": "0ae84b5d: separate Full-access web consent, data-source rules, cross-provider API-key removal. Unrestricted shell still has network access; Gemini full-mode stream guard is reactive."
     },
     {
       "title": "Stop CLI children on SIGTERM/SIGHUP, and also stop bg_runner",
@@ -322,9 +322,9 @@
       "id": "I08",
       "rank": 8,
       "decision": "security design",
-      "status": "planned",
+      "status": "implemented; targeted tests passed",
       "phase": "P1 — trust boundaries",
-      "rationale": "Fence untrusted content with per-call nonces and explicit data boundaries. Prompt fencing is defense in depth, not a sandbox."
+      "rationale": "0ae84b5d, 034340a4: collision-checked random outer history and memo fences; separate authoritative user request. Defense in depth, not an OS sandbox; attachments may still be available via thread read permissions."
     },
     {
       "title": "Thread management and data retention: sort by activity, show all, rename, pin, delete to trash, sweep orphaned uploads, cap experience.jsonl",
@@ -346,9 +346,9 @@
       "id": "I10",
       "rank": 10,
       "decision": "next tests",
-      "status": "planned",
+      "status": "workflow implemented; CI run pending",
       "phase": "P1 — reliability",
-      "rationale": "Add Python 3.9/current CI plus Node renderer regression. Fake CLIs only; isolate HOME and data directory."
+      "rationale": "4c934957: Python 3.9/3.14, Node.js, isolated fake providers and audit regeneration. Local suite passes; GitHub Actions not run until pushed."
     },
     {
       "title": "Fix the Content-Disposition crash on non-ASCII filenames, and tighten the CSP",
@@ -442,9 +442,9 @@
       "id": "I18",
       "rank": 18,
       "decision": "next security",
-      "status": "partial; remaining work planned",
+      "status": "implemented; targeted tests passed",
       "phase": "P1 — trust boundaries",
-      "rationale": "Unicode auth comparison fixed; scope query-token acceptance and stop token-bearing URL/log leakage without breaking existing clients."
+      "rationale": "6946d28a, 034340a4: header authentication except GET file/export, launcher suppresses token in new server logs. Old logs are unchanged; intentional manual terminal launch still prints the access URL."
     },
     {
       "title": "More useful 'Replies ready' notification: per-AI outcome, a preview, and a deep link",
@@ -550,9 +550,9 @@
       "id": "I27",
       "rank": 27,
       "decision": "next security",
-      "status": "planned",
+      "status": "implemented in Android source; build pending",
       "phase": "P1 — trust boundaries",
-      "rationale": "Move authenticated Android downloads to app-controlled requests and SAF; do not put bearer URLs into other apps."
+      "rationale": "4c934957: native SAF document creation, local identity proof, header token and no redirect; no external bearer URL fallback. Full Android build/device test pending."
     },
     {
       "title": "Warn before sending text that looks like a secret, and redact CLI stderr before saving it to chats",
@@ -598,9 +598,9 @@
       "id": "I31",
       "rank": 31,
       "decision": "next security",
-      "status": "planned",
+      "status": "implemented; targeted tests passed",
       "phase": "P1 — trust boundaries",
-      "rationale": "Make LAN mode explicit and restrict high-impact endpoints; validate Host/origin. Local challenge-response is not authenticated transport."
+      "rationale": "6946d28a: numeric destination Host and same-origin validation, LAN read-only default; --lan-chat allows normal text/Stop only, remote private-memory override off, no permission edits during busy turn. LAN remains plaintext."
     },
     {
       "title": "Slim the groupchat.py facade and inject the App into the server",
@@ -622,9 +622,9 @@
       "id": "I33",
       "rank": 33,
       "decision": "next privacy",
-      "status": "partial; remaining work planned",
+      "status": "implemented; targeted tests passed",
       "phase": "P1 — trust boundaries",
-      "rationale": "Replace global private-memory mode with immutable per-turn context; retain explicit settings for Retry. Whole-word matching already fixed."
+      "rationale": "0ae84b5d: memory choice persisted per user message; runtime derives choice from original historical request, not module-global flag. Legacy compatibility helper retained; prior chats without metadata use Auto."
     },
     {
       "title": "Create private data files with explicit 0o700/0o600 permissions everywhere",
@@ -2744,5 +2744,5 @@
     }
   ],
   "last_reviewed": "2026-11-30",
-  "deployment": "Local commits only. Existing server and installed APK not restarted or replaced."
+  "deployment": "Local commits only; existing server and installed APK unchanged. New LAN/launcher policy and CI not deployed."
 }
