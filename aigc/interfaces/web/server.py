@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import secrets
@@ -72,10 +73,39 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _local_client(self):
+        try:
+            return ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            return False
+
+    def _valid_origin(self):
+        """Reject DNS rebinding and cross-origin requests; accept numeric local IPs."""
+        host = self.headers.get("Host", "")
+        try:
+            parsed = urlparse("http://" + host)
+            if parsed.netloc != host or parsed.path or parsed.query or parsed.fragment or parsed.username:
+                return False
+            port = self.server.server_address[1]
+            if (parsed.port or 80) != port:
+                return False
+            local_ip = self.connection.getsockname()[0]
+            allowed = {local_ip}
+            if ipaddress.ip_address(local_ip).is_loopback:
+                allowed.update(("localhost", "127.0.0.1", "::1"))
+            if parsed.hostname not in allowed:
+                return False
+            origin = self.headers.get("Origin")
+            return not origin or origin == "http://" + host
+        except (ValueError, TypeError, OSError):
+            return False
+
     def _authed(self, q, app=None):
         app = app or self._app()
-        tok = self.headers.get("X-Token") or (q.get("t") or [""])[0]
-        return secrets.compare_digest(tok.encode("utf-8"), app.cfg["token"].encode("utf-8"))
+        tok = self.headers.get("X-Token")
+        if not tok and self.command == "GET" and urlparse(self.path).path in ("/api/file", "/api/export"):
+            tok = (q.get("t") or [""])[0]
+        return secrets.compare_digest((tok or "").encode("utf-8"), app.cfg["token"].encode("utf-8"))
 
     def _body(self):
         try:
@@ -90,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def do_GET(self):
+        if not self._valid_origin():
+            return self._send(403, {"error": "Untrusted Host or Origin."})
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path in ("/", "/index.html"):
@@ -167,11 +199,16 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._valid_origin():
+            return self._send(403, {"error": "Untrusted Host or Origin."})
         u = urlparse(self.path)
         q = parse_qs(u.query)
         app = self._app()
         if not self._authed(q, app):
             return self._send(401, {"error": "Missing or wrong token."})
+        remote = not self._local_client()
+        if remote and not (getattr(self.server, "lan_chat", False) and u.path in ("/api/send", "/api/stop")):
+            return self._send(403, {"error": "This operation is local-only. LAN chat requires explicit --lan-chat."})
         if u.path == "/api/upload":
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -192,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
             if not text and not ids:
                 return self._send(400, {"error": "Empty message."})
-            ok, err = app.start_turn(text, "reply", ids, str(body.get("kids") or "auto"))
+            ok, err = app.start_turn(text, "reply", ids, "off" if remote else str(body.get("kids") or "auto"), remote=remote)
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/discuss":
             try:
@@ -228,7 +265,10 @@ class Handler(BaseHTTPRequestHandler):
             app.stop()
             return self._send(200, {"ok": True})
         if u.path == "/api/panel":
-            return self._send(200, {"panel": app.update_panel(body)})
+            try:
+                return self._send(200, {"panel": app.update_panel(body)})
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
         if u.path == "/api/brief":
             for k in ("goal", "steering"):
                 if k in body and not isinstance(body[k], str):
@@ -324,6 +364,7 @@ def main():
     global APP
     ap = argparse.ArgumentParser(description="AI group chat on your own ChatGPT / Google AI Pro / Claude subscriptions")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 = reachable from your phone on the same Wi-Fi)")
+    ap.add_argument("--lan-chat", action="store_true", help="allow remote normal-mode text chat and Stop; all other writes local-only")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--open", action="store_true", help="open the browser automatically")
     ap.add_argument("--new-token", action="store_true", help="rotate the access token")
@@ -341,6 +382,7 @@ def main():
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
+    srv.lan_chat = args.lan_chat
     tok = APP.cfg["token"]
     if args.host in ("127.0.0.1", "localhost"):
         hosts = ["127.0.0.1"]
@@ -351,6 +393,8 @@ def main():
     print(f"AI Group Chat {config.VERSION}  ·  data: {config.APP_DIR}")
     for h in hosts:
         print(f"  open: http://{h}:{args.port}/?t={tok}")
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("LAN uses plaintext HTTP. Use trusted networks or an encrypted tunnel; remote writes are restricted.")
     print("Ctrl+C to quit.", flush=True)
     if args.open:
         import webbrowser

@@ -156,11 +156,15 @@ class App:
             self.pending_uploads.pop(a["id"], None)
         return msg
 
-    def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1):
+    def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1, remote=False):
         with self.state_lock:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             panel = self.chat.panel
+            if remote and (panel.get("full") or any(a.get("mode") == "cli" and a.get("enabled") for a in panel["agents"].values())):
+                return False, "LAN chat is restricted to normal read-only threads."
+            if remote and (attachment_ids or kind != "reply"):
+                return False, "LAN chat permits text replies only."
             enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
             if not enabled:
                 return False, "Turn on at least one AI in this thread's lineup."
@@ -580,6 +584,8 @@ class App:
     # -- per-thread lineup
     def update_panel(self, body):
         with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before changing agent permissions.")
             p = copy.deepcopy(self.chat.panel)
             if isinstance(body.get("order"), list) and sorted(body["order"]) == sorted(config.AGENT_IDS):
                 p["order"] = body["order"]
