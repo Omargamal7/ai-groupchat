@@ -1,6 +1,8 @@
 """HTTP server, request handler, static web UI serving, and CLI entrypoint."""
 
 import argparse
+import base64
+import hashlib
 import json
 import re
 import secrets
@@ -8,7 +10,7 @@ import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from aigc import config
 from aigc.chat.app import App
@@ -22,9 +24,24 @@ INDEX_HTML = Path(__file__).with_name("index.html").read_bytes().decode("utf-8")
 
 APP = None  # set in main()
 
+# The UI contains one static script; a hash permits it without enabling inline handlers.
+_SCRIPT_HASH = base64.b64encode(hashlib.sha256(
+    re.search(r"<script>(.*?)</script>", INDEX_HTML, re.S).group(1).encode("utf-8")
+).digest()).decode("ascii")
+CSP = ("default-src 'self'; style-src 'unsafe-inline'; "
+       f"script-src 'sha256-{_SCRIPT_HASH}'; img-src 'self' data: blob:; "
+       "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+
+def content_disposition(name, inline=False):
+    name = re.sub(r'[\x00-\x1f\x7f"\\]', "_", str(name))
+    fallback = name.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return ("inline" if inline else "attachment") + f"; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AIGroupChat/" + config.VERSION
+    timeout = 30
 
     def log_message(self, fmt, *args):
         pass
@@ -56,15 +73,18 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self, q, app=None):
         app = app or self._app()
         tok = self.headers.get("X-Token") or (q.get("t") or [""])[0]
-        return secrets.compare_digest(tok, app.cfg["token"])
+        return secrets.compare_digest(tok.encode("utf-8"), app.cfg["token"].encode("utf-8"))
 
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 2_000_000:
-            return None
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= n <= 2_000_000:
+                self.close_connection = True
+                return None
+            value = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            return value if isinstance(value, dict) else None
         except ValueError:
+            self.close_connection = True
             return None
 
     def do_GET(self):
@@ -72,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if u.path in ("/", "/index.html"):
             return self._send(200, INDEX_HTML, "text/html; charset=utf-8", {
-                "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:"})
+                "Content-Security-Policy": CSP})
         if not u.path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
         app = self._app()
@@ -110,15 +130,14 @@ class Handler(BaseHTTPRequestHandler):
             if not path or not path.exists():
                 return self._send(404, {"error": "file not found"})
             inline = a.get("kind") in ("image", "pdf")
-            fname = re.sub(r'["\\\r\n]', "_", a.get("name", "file"))
             return self._send(200, path.read_bytes(), a.get("mime") or "application/octet-stream", {
-                "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{fname}"'})
+                "Content-Disposition": content_disposition(a.get("name", "file"), inline)})
         if u.path == "/api/export":
             name, md = app.export_md((q.get("id") or [""])[0])
             if not md:
                 return self._send(404, {"error": "chat not found"})
             return self._send(200, md, "text/markdown; charset=utf-8",
-                              {"Content-Disposition": f'attachment; filename="{name}"'})
+                              {"Content-Disposition": content_disposition(name)})
         if u.path == "/api/experience":
             return self._send(200, app.experience_summary())
         if u.path == "/api/traces":
@@ -144,7 +163,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed(q, app):
             return self._send(401, {"error": "Missing or wrong token."})
         if u.path == "/api/upload":
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True
+                return self._send(400, {"error": "invalid Content-Length"})
             if n <= 0 or n > config.MAX_UPLOAD:
                 self.close_connection = True
                 return self._send(413, {"error": f"Files must be 1 byte to {config.MAX_UPLOAD // (1024 * 1024)} MB."})
