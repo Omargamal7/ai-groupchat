@@ -260,7 +260,7 @@ class App:
             and kind == "reply"
             and not self.runner.cancel.is_set()
             and config.is_orchestration_enabled(self.cfg)
-            and self.cfg.get("verify_policy") == "always"
+            and self._should_auto_verify(added_msg, history)
             and not (chat.panel or {}).get("full")
         ):
             self._auto_verify_message(chat, added_msg, history)
@@ -770,6 +770,18 @@ class App:
             "ts": time.time(),
         }
 
+    def _should_auto_verify(self, msg, history):
+        policy = self.cfg.get("verify_policy", "auto")
+        if policy == "always":
+            return True
+        if policy != "auto":
+            return False
+        from aigc.core.router import assess
+
+        task = next((m.get("text") or "" for m in reversed(history)
+                     if m.get("role") == "user" and m.get("kind") == "msg"), "")
+        return assess(task, {"draft": msg.get("text") or ""}).needs_review
+
     def _auto_verify_message(self, chat, msg: Dict[str, Any], history: List[Dict[str, Any]]) -> None:
         seq = msg["seq"]
         worker = msg["role"]
@@ -812,7 +824,7 @@ class App:
                         "chat_id": chat.id,
                         "seq": seq,
                         "explicit_verify": True,
-                        "verify_policy": "always",
+                        "verify_policy": self.cfg.get("verify_policy", "auto"),
                         "worker_model": worker_model,
                     },
                 )

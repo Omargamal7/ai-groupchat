@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from aigc import config
 from aigc.adapters import catalog
 from aigc.adapters.runner import QuietDraft, Runner, resolve_bin
-from aigc.core.budget import Blocked
+from aigc.core.budget import Blocked, Cancelled
 from aigc.core.contracts import ProviderCallRequest, ProviderCallResult, ProviderCapabilities
 
 
@@ -235,7 +235,7 @@ class AdapterExecutionBackend:
 
     def invoke(self, request: ProviderCallRequest) -> ProviderCallResult:
         if self.runner.cancel.is_set():
-            raise Blocked("cancelled")
+            raise Cancelled("cancelled")
         caps = self.capabilities(request.aid, request.role)
         if not caps.installed:
             raise Blocked(caps.reason or f"{request.aid} is not installed")
@@ -283,7 +283,7 @@ class AdapterExecutionBackend:
             att,
         )
         if self.runner.cancel.is_set():
-            raise Blocked("cancelled")
+            raise Cancelled("cancelled")
         latency = round(time.monotonic() - t0, 3)
         meta = dict(raw.get("meta") or {})
         usage = dict(meta.get("usage") or {}) if isinstance(meta.get("usage"), Mapping) else {}

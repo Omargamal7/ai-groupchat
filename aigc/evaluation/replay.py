@@ -18,6 +18,7 @@ from aigc.core import experience as _exp
 from aigc.evaluation.sources import chronological
 
 _is_success = _exp.Experience._is_success
+_is_score_sample = _exp.Experience._is_score_sample
 
 GRID_STRENGTH = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
 GRID_MEAN = (0.3, 0.5, 0.7, 0.9)
@@ -58,7 +59,7 @@ def score_candidates_param(
     field_name = "reviewer" if role == "reviewer" else "worker"
     relevant = [
         r for r in rows
-        if r.get("status") != "delivered_unreviewed" and (not category or r.get("category") == category)
+        if _is_score_sample(r, role) and (not category or r.get("category") == category)
     ]
     out: Dict[str, Dict[str, Any]] = {}
     for aid in candidates:
@@ -85,7 +86,7 @@ def prequential(rows: Sequence[Mapping[str, Any]], role: str, alpha: float, beta
     out: List[Dict[str, Any]] = []
     for r in chronological(list(rows)):
         agent = r.get(field_name)
-        if not agent or r.get("status") == "delivered_unreviewed":
+        if not agent or not _is_score_sample(r, role):
             continue
         key = (r.get("category"), agent)
         s, n = hist.get(key, (0, 0))

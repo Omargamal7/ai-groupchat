@@ -183,8 +183,25 @@ class Experience:
             return True
 
     @staticmethod
+    def _is_score_sample(row: Mapping[str, Any], role: str) -> bool:
+        if row.get("status") == "delivered_unreviewed":
+            return False
+        if role != "reviewer":
+            return True
+        # An independent review can legitimately reject a draft. Delivery is not
+        # ground truth for the reviewer's quality. Use only evidence of usefulness.
+        if row.get("first_verdict") not in ("approve", "request_changes", "escalate"):
+            return False
+        return (row.get("user_feedback") in ("up", "down", "good", "bad")
+                or bool(row.get("corrected") and row.get("first_verdict") == "request_changes"
+                        and row.get("final_verdict") == "approve"
+                        and row.get("deterministic_passed") and row.get("status") == "delivered"))
+
+    @staticmethod
     def _is_success(row: Mapping[str, Any], role: str) -> bool:
         fb = str(row.get("user_feedback") or "").lower()
+        if role == "reviewer":
+            return Experience._is_score_sample(row, role) and fb not in ("down", "bad")
         if fb == "down":
             return False
         if row.get("failed"):
@@ -192,14 +209,11 @@ class Experience:
         status = str(row.get("status") or "")
         if status in ("blocked", "escalated"):
             return False
-        if role == "worker":
-            if row.get("corrected") or not row.get("deterministic_passed", True):
-                return False
-            fv = row.get("first_verdict")
-            if fv is not None and fv != "approve":
-                return False
-            return status == "delivered"
-        # reviewer role
+        if row.get("corrected") or not row.get("deterministic_passed", True):
+            return False
+        fv = row.get("first_verdict")
+        if fv is not None and fv != "approve":
+            return False
         return status == "delivered"
 
     def score_candidates(
@@ -214,7 +228,7 @@ class Experience:
         field_name = "reviewer" if role == "reviewer" else "worker"
         relevant = [
             r for r in rows
-            if r.get("status") != "delivered_unreviewed"
+            if self._is_score_sample(r, role)
             and (not category or r.get("category") == category)
         ]
 

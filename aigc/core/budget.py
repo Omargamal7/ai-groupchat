@@ -8,6 +8,10 @@ class Blocked(Exception):
     """Hard-stop kernel exception for exhausted budget, tampering, or unverified read-only."""
 
 
+class Cancelled(Blocked):
+    """User cancellation, not evidence of provider failure."""
+
+
 class Budget:
     """Tracks global model-call limits and total wall-clock execution deadline."""
 

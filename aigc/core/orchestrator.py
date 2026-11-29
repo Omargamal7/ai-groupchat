@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from aigc.core.budget import Blocked, Budget
+from aigc.core.budget import Blocked, Budget, Cancelled
 from aigc.core.contracts import (
     Artifact,
     DeterministicReport,
@@ -177,6 +177,7 @@ class Orchestrator:
         current_draft = draft if draft is not None else ""
         final_status = "blocked"
         corrected = False
+        cancelled = False
 
         try:
             sm.transition("assessing", "assessing task and provider capabilities")
@@ -405,6 +406,7 @@ class Orchestrator:
                                         final_status = "escalated"
 
         except Blocked as exc:
+            cancelled = isinstance(exc, Cancelled)
             diagnostics.append(redact_text(str(exc)))
             escalation_reasons.append(redact_text(str(exc)))
             self._safe_transition(sm, "blocked", str(exc))
@@ -427,33 +429,34 @@ class Orchestrator:
         risk = route_decision.assessment.risk if route_decision else "low"
         uncertainty = route_decision.assessment.uncertainty if route_decision else "low"
 
-        self.experience.record(
-            {
-                "ts": _utc_now(),
-                "trace_id": trace_id,
-                "category": category,
-                "difficulty": difficulty,
-                "risk": risk,
-                "uncertainty": uncertainty,
-                "worker": worker,
-                "worker_model": worker_model,
-                "reviewer": reviewer,
-                "reviewer_model": reviewer_model,
-                "status": final_status,
-                "rounds": rounds,
-                "calls": budget.calls,
-                "first_verdict": first_verdict,
-                "final_verdict": final_verdict,
-                "deterministic_passed": det_dict["passed"],
-                "disagreement": disagreement,
-                "corrected": corrected,
-                "failed": failed,
-                "latency_sec": latency_sec,
-                "usage": usage_totals,
-                "manifest_sha256": manifest_sha256,
-                "user_feedback": None,
-            }
-        )
+        if not cancelled:
+            self.experience.record(
+                {
+                    "ts": _utc_now(),
+                    "trace_id": trace_id,
+                    "category": category,
+                    "difficulty": difficulty,
+                    "risk": risk,
+                    "uncertainty": uncertainty,
+                    "worker": worker,
+                    "worker_model": worker_model,
+                    "reviewer": reviewer,
+                    "reviewer_model": reviewer_model,
+                    "status": final_status,
+                    "rounds": rounds,
+                    "calls": budget.calls,
+                    "first_verdict": first_verdict,
+                    "final_verdict": final_verdict,
+                    "deterministic_passed": det_dict["passed"],
+                    "disagreement": disagreement,
+                    "corrected": corrected,
+                    "failed": failed,
+                    "latency_sec": latency_sec,
+                    "usage": usage_totals,
+                    "manifest_sha256": manifest_sha256,
+                    "user_feedback": None,
+                }
+            )
 
         trace = ExecutionTrace(
             trace_id=trace_id,
