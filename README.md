@@ -243,3 +243,9 @@ File uploads use Android's picker; exports go to Downloads; links in replies ope
 ## Solo Browser Workflow (all 3 CLIs)
 
 See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-overhead **`agent-browser` CLI** setup across Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) — including the shared `solo-browser` & `browser-devtools` skills, native `browser-ops` subagent for each CLI, and an idempotent `./browser-workflow/install.sh`.
+
+## Development audit and roadmap
+
+- [Audit job tracker and visual overview](docs/audit/README.md)
+- [Architectural decisions and implementation phases](docs/audit/ARCHITECTURE-DECISIONS.md)
+- [Audit continuation workflow](docs/audit/WORKFLOW.md)
