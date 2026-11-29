@@ -861,6 +861,12 @@ class TestUiQuickWins(_ServerTestBase):
         self.assertIsNotNone(m)
         self.assertIn("saveDraft()", m.group(1))
 
+    def test_code_copy_hooks(self):
+        _, _, data = self._raw_req("GET", "/index.html")
+        html = data.decode("utf-8")
+        self.assertIn('<button class="mini cpy" type="button">Copy</button><pre><code>', html)
+        self.assertIn('navigator.clipboard.writeText', html)
+
 
 class TestMemoryProposalsApi(_ServerTestBase):
     QUOTE = "The command does not quote the file path, so paths with spaces break."

@@ -216,6 +216,7 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 .vfy-fbtn:hover{background:var(--soft)}
 .vfy-fbtn.on{border-color:var(--accent);background:var(--soft);font-weight:700}
 .memprop{border:1px solid var(--line);border-radius:10px;padding:8px;margin:6px 0;display:flex;flex-direction:column;gap:6px}
+.cblock{position:relative} .cpy{position:absolute;top:6px;right:6px;background:var(--bg);opacity:.9}
 .vfy-det{margin-top:6px}
 .vfy-det>summary{cursor:pointer;color:var(--muted);font-size:12px}
 .vfy-sec{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
@@ -436,7 +437,7 @@ function blocks(src){
   flushP(); flushL(); return html;
 }
 function md(src){
-  return String(src||"").split(/```/).map((p,i)=> i%2 ? "<pre><code>"+esc(p.replace(/^[\w+.#-]*\n/,""))+"</code></pre>" : blocks(p)).join("");
+  return String(src||"").split(/```/).map((p,i)=> i%2 ? '<div class="cblock"><button class="mini cpy" type="button">Copy</button><pre><code>'+esc(p.replace(/^[\w+.#-]*\n/,""))+"</code></pre></div>" : blocks(p)).join("");
 }
 
 /* ---------- messages ---------- */
@@ -912,6 +913,10 @@ function clearComposer(){
 
 // The unsent text survives reloads and restarts. Attachments don't: unsent uploads live only in server memory.
 function saveDraft(){ try{ const v = $("input").value; if (v) localStorage.setItem("gc_draft", v); else localStorage.removeItem("gc_draft"); }catch(e){} }
+async function copyCode(btn){
+  const code = btn.parentElement.querySelector("code");
+  try{ await navigator.clipboard.writeText(code ? code.textContent : ""); toast("Copied"); }catch(e){ toast("Copy failed"); }
+}
 
 /* ---------- split buttons: Keep discussing ▾ / Sum up ▾ ---------- */
 const ROUND_CHOICES = [[1,"1 round"],[2,"2 rounds"],[3,"3 rounds"],[5,"5 rounds"],[10,"10 rounds"],[0,"Unlimited (until Stop)"]];
@@ -1318,6 +1323,7 @@ async function init(){
   ta.addEventListener("input", autosize);
   try{ const d = localStorage.getItem("gc_draft"); if (d && !ta.value){ ta.value = d; autosize(); } }catch(e){}
   ta.addEventListener("input", saveDraft);
+  document.addEventListener("click", e=>{ const b = e.target.closest && e.target.closest(".cpy"); if (b) copyCode(b); });
   ta.addEventListener("keydown", e=>{ if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); } });
   poll();
   loadModels(false);
