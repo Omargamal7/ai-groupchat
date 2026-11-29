@@ -3,6 +3,7 @@
 import json
 import re
 import time
+import sys
 import uuid
 from pathlib import Path
 
@@ -33,14 +34,33 @@ class Chat:
         return config.CHATS_DIR / f"{self.id}.json"
 
     def add(self, role, text, kind="msg", meta=None, save=True) -> dict:
+        previous_seq, previous_title = self.seq, self.title
         self.seq += 1
         m = {"seq": self.seq, "role": role, "kind": kind, "text": text, "ts": time.time(), "meta": meta or {}}
         self.messages.append(m)
         if not self.title and role == "user" and kind == "msg":
             self.title = re.sub(r"\s+", " ", text).strip()[:70]
         if save:
-            self.save()
+            try:
+                self.save()
+            except Exception:
+                self.messages.pop()
+                self.seq, self.title = previous_seq, previous_title
+                raise
         return m
+
+    def recover_interrupted_retry(self):
+        """Clear persisted retry markers only when no foreground job is active."""
+        interrupted = [m for m in self.messages
+                       if isinstance(m.get("meta"), dict) and m["meta"].get("retrying")]
+        if not interrupted:
+            return False
+        for m in interrupted:
+            m["meta"].pop("retrying", None)
+            m["meta"]["retry_interrupted"] = True
+        self.rev += 1
+        self.save()
+        return True
 
     def save(self) -> None:
         config.atomic_write_json(
@@ -66,16 +86,38 @@ class Chat:
         p = config.CHATS_DIR / f"{chat_id}.json"
         if not p.exists():
             return None
-        d = json.loads(p.read_text(encoding="utf-8"))
-        c = cls(d["id"], d.get("panel"))
-        c.title = d.get("title", "")
-        c.created = d.get("created", time.time())
-        c.messages = d.get("messages", [])
-        c.seq = d.get("seq", len(c.messages))
-        c.rev = int(d.get("rev") or 0)
-        c.memo = d.get("memo") if isinstance(d.get("memo"), dict) else {}
-        c.goal = config.clean_brief(d.get("goal"))
-        c.steering = config.clean_brief(d.get("steering"))
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            print(f"[warn] could not read chat {chat_id}", file=sys.stderr)
+            return None
+        try:
+            d = json.loads(raw)
+            if not isinstance(d, dict) or d.get("id") != chat_id:
+                raise ValueError("invalid chat identity")
+            messages = d.get("messages", [])
+            if not isinstance(messages, list) or any(not isinstance(m, dict) or
+                    not isinstance(m.get("seq"), int) or not isinstance(m.get("role"), str)
+                    or not isinstance(m.get("text"), str) or not isinstance(m.get("kind"), str)
+                    for m in messages):
+                raise ValueError("invalid messages")
+            seq = d.get("seq", len(messages))
+            if not isinstance(seq, int) or seq < max((m["seq"] for m in messages), default=0):
+                raise ValueError("invalid message sequence")
+            c = cls(d["id"], d.get("panel"))
+            c.title = d.get("title", "")
+            c.created = d.get("created", time.time())
+            c.messages = d.get("messages", [])
+            c.seq = d.get("seq", len(c.messages))
+            c.rev = int(d.get("rev") or 0)
+            c.memo = d.get("memo") if isinstance(d.get("memo"), dict) else {}
+            c.goal = config.clean_brief(d.get("goal"))
+            c.steering = config.clean_brief(d.get("steering"))
+        except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+            # Preserve the exact bytes before removing the corrupt active entry.
+            config.preserve_corrupt(p, raw)
+            p.unlink(missing_ok=True)
+            return None
         return c
 
 
@@ -84,13 +126,15 @@ def list_chats():
     for p in sorted(config.CHATS_DIR.glob("*.json"), reverse=True):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(d, dict) or not isinstance(d.get("messages", []), list):
+                continue
             out.append({
                 "id": d["id"],
                 "title": d.get("title") or "(empty chat)",
                 "created": d.get("created"),
                 "count": len(d.get("messages", [])),
             })
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             continue
     return out
 
@@ -111,10 +155,14 @@ def search_chats(query, limit=50):
             d = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if not isinstance(d, dict) or not isinstance(d.get("messages", []), list):
+            continue
         title = d.get("title") or "(empty chat)"
         base = {"chat": d.get("id"), "title": title}
         found = False
         for m in d.get("messages", []):
+            if not isinstance(m, dict):
+                continue
             texts = [m.get("text") or ""]
             texts += [v.get("text") or "" for v in (m.get("meta") or {}).get("variants") or []]
             texts += [a.get("name") or "" for a in m.get("attachments") or []]

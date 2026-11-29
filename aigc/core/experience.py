@@ -43,6 +43,8 @@ _MIN_SAMPLES_FOR_ADJUSTMENT = 3
 _PRIOR_ALPHA = 2.0
 _PRIOR_BETA = 2.0
 _LCB_Z = 1.0
+_PATH_LOCKS = {}
+_PATH_LOCKS_GUARD = threading.Lock()
 
 
 def _utc_now() -> str:
@@ -82,8 +84,9 @@ class Experience:
     """Append-only (atomic feedback-updatable) JSONL store with 0o600 permissions."""
 
     def __init__(self, path: Union[str, Path]) -> None:
-        self.path = Path(path)
-        self._lock = threading.Lock()
+        self.path = Path(path).resolve()
+        with _PATH_LOCKS_GUARD:
+            self._lock = _PATH_LOCKS.setdefault(self.path, threading.Lock())
         self._ensure_parent()
 
     def _ensure_parent(self) -> None:
@@ -111,6 +114,7 @@ class Experience:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(line)
                     f.flush()
+                    os.fsync(f.fileno())
             except Exception:
                 try:
                     os.close(fd)
@@ -124,10 +128,10 @@ class Experience:
             return []
         rows: List[Dict[str, Any]] = []
         try:
-            text = self.path.read_text(encoding="utf-8")
+            text = self.path.read_bytes()
         except OSError:
             return []
-        for raw in text.splitlines():
+        for raw in text.split(b"\n"):
             s = raw.strip()
             if not s:
                 continue
@@ -135,7 +139,7 @@ class Experience:
                 obj = json.loads(s)
                 if isinstance(obj, dict):
                     rows.append(obj)
-            except ValueError:
+            except (ValueError, UnicodeError):
                 continue
         return rows
 
@@ -145,6 +149,11 @@ class Experience:
         if limit <= 0:
             return []
         return rows[-limit:]
+
+    def _read_feedback_lines(self):
+        # Binary iteration splits only on LF, preserving malformed records verbatim.
+        with self.path.open("rb") as f:
+            return list(f)
 
     def record_feedback(self, trace_id: str, feedback: str) -> bool:
         fb = str(feedback or "").strip().lower()
@@ -156,11 +165,20 @@ class Experience:
             fb = "down"
 
         with self._lock:
-            rows = self._read_all_unlocked()
+            try:
+                lines = self._read_feedback_lines()
+            except FileNotFoundError:
+                return False
             found = False
-            for row in rows:
-                if row.get("trace_id") == trace_id:
+            for i, raw in enumerate(lines):
+                try:
+                    row = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(row, dict) and row.get("trace_id") == trace_id:
                     row["user_feedback"] = fb
+                    ending = b"\n" if raw.endswith(b"\n") else b""
+                    lines[i] = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + ending
                     found = True
             if not found:
                 return False
@@ -168,10 +186,10 @@ class Experience:
             fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".tmp-exp-", suffix=".jsonl")
             try:
                 os.chmod(tmp, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    for row in rows:
-                        f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                with os.fdopen(fd, "wb") as f:
+                    f.writelines(lines)
                     f.flush()
+                    os.fsync(f.fileno())
                 os.replace(tmp, self.path)
                 self._ensure_file_mode()
             except Exception:

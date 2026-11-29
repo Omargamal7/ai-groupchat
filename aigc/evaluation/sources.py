@@ -34,7 +34,7 @@ def read_experience(path: Union[str, Path]) -> Tuple[List[Dict[str, Any]], Dict[
         return [], stats
     stats["found"] = True
     rows: List[Dict[str, Any]] = []
-    for raw in text.splitlines():
+    for raw in text.split("\n"):
         s = raw.strip()
         if not s:
             continue

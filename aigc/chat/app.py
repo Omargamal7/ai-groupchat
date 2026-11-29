@@ -70,6 +70,7 @@ class App:
         self.models = {}
         self.models_busy = False
         self.chat = Chat.load(self.cfg.get("current_chat") or "") or Chat()
+        self.chat.recover_interrupted_retry()
         self.set_current(self.chat)
 
     def set_current(self, chat):
@@ -95,25 +96,41 @@ class App:
         self.job = ""
         self.runner.cancel.clear()
 
+    def _release_job(self):
+        """Called under state_lock; never depend on disk I/O."""
+        self.typing = []
+        self.drafts = {}
+        self.busy = False
+        self.job = ""
+
     def _spawn(self, chat, fn, *args):
-        """Run a turn or job in the background and always release the busy flag afterwards."""
+        """Always release the busy flag, even if saving an error note fails."""
         def run():
             try:
                 fn(chat, *args)
-            except Exception as e:      # keep the app usable whatever went wrong
-                with self.state_lock:
-                    chat.add("system", f"Something went wrong: {e}", kind="system")
+            except Exception as e:
+                try:
+                    with self.state_lock:
+                        chat.add("system", f"Something went wrong: {e}", kind="system")
+                except Exception:
+                    pass
             finally:
                 with self.state_lock:
-                    if self.runner.cancel.is_set():
-                        chat.add("system", "Stopped.", kind="system")
-                    self.typing = []
-                    self.drafts = {}
-                    self.busy = False
-                    self.job = ""
+                    try:
+                        if self.runner.cancel.is_set():
+                            chat.add("system", "Stopped.", kind="system")
+                    except Exception:
+                        pass
+                    finally:
+                        self._release_job()
                 self.update_memo_later(chat)
 
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
+            with self.state_lock:
+                self._release_job()
+            raise
 
     def _take_attachments(self, ids):
         """Pending uploads for a message, or None if one is missing / from another thread. Needs state_lock."""
@@ -126,12 +143,18 @@ class App:
         return atts
 
     def _add_user(self, text, atts, meta=None):
+        old_seq, old_title = self.chat.seq, self.chat.title
         msg = self.chat.add("user", text.strip() or "(attachments)", meta=meta, save=False)
-        if atts:
-            msg["attachments"] = [{k: a[k] for k in ("id", "name", "kind", "mime", "size", "file")} for a in atts]
-            for a in atts:
-                self.pending_uploads.pop(a["id"], None)
-        self.chat.save()
+        try:
+            if atts:
+                msg["attachments"] = [{k: a[k] for k in ("id", "name", "kind", "mime", "size", "file")} for a in atts]
+            self.chat.save()
+        except Exception:
+            self.chat.messages.pop()
+            self.chat.seq, self.chat.title = old_seq, old_title
+            raise
+        for a in atts:
+            self.pending_uploads.pop(a["id"], None)
         return msg
 
     def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1):
@@ -157,10 +180,13 @@ class App:
                 return False, "An attachment is missing or belongs to another thread. Attach it again."
             if kind == "reply" and not text.strip() and not atts:
                 return False, "Empty message."
+            if kind == "reply":
+                try:
+                    self._add_user(text, atts)
+                except OSError:
+                    return False, "Could not save the message. Check available storage and retry."
             self._claim()
             MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
-            if kind == "reply":
-                self._add_user(text, atts)
             chat = self.chat
         self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1)
         return True, ""
@@ -318,9 +344,13 @@ class App:
                 return False, "The AIs are still replying. Wait or press Stop."
             if not any(m["role"] in config.AGENT_IDS and m["kind"] in ("msg", "compare") for m in self.chat.messages):
                 return False, "Nothing to sum up yet."
+            candidate = dict(self.cfg, summary_agent=aid)
+            try:
+                config.atomic_write_json(config.CONFIG_PATH, candidate)
+            except OSError:
+                return False, "Could not save settings. Check available storage and retry."
+            self.cfg = candidate
             self._claim()
-            self.cfg["summary_agent"] = aid
-            self.save_cfg()
             chat = self.chat
         self._spawn(chat, self._summary, aid)
         return True, ""
@@ -347,10 +377,16 @@ class App:
             m = self.chat.find(seq)
             if not m or m.get("role") not in config.AGENT_IDS or m.get("kind") not in ("msg", "error", "pass", "summary"):
                 return False, "That message can't be retried."
-            self._claim()
+            previous_meta = copy.deepcopy(m.get("meta", {}))
             m.setdefault("meta", {})["retrying"] = True
             self.chat.rev += 1
-            self.chat.save()
+            try:
+                self.chat.save()
+            except OSError:
+                m["meta"] = previous_meta
+                self.chat.rev -= 1
+                return False, "Could not save retry state. Check available storage and retry."
+            self._claim()
             chat = self.chat
         over = {}
         if model is not None:
@@ -419,9 +455,12 @@ class App:
                 return False, "An attachment is missing or belongs to another thread. Attach it again."
             if not text.strip() and not atts:
                 return False, "Write the question to test in the message box first."
+            try:
+                self._add_user(text, atts, meta={"blind_test": aid})
+            except OSError:
+                return False, "Could not save the message. Check available storage and retry."
             self._claim()
             MEM_STATE["kids"] = kids if kids in ("auto", "on", "off") else "auto"
-            self._add_user(text, atts, meta={"blind_test": aid})
             chat = self.chat
         self._spawn(chat, self._compare, aid, variants)
         return True, ""
@@ -677,35 +716,37 @@ class App:
 
     def update_cfg(self, body):
         with self.state_lock:
+            candidate = copy.deepcopy(self.cfg)
             if "user_name" in body:
-                self.cfg["user_name"] = str(body["user_name"])[:40].strip() or "Me"
+                candidate["user_name"] = str(body["user_name"])[:40].strip() or "Me"
             if body.get("mode") in ("sequential", "parallel"):
-                self.cfg["mode"] = body["mode"]
+                candidate["mode"] = body["mode"]
             if body.get("style") in config.STYLES:
-                self.cfg["style"] = body["style"]
+                candidate["style"] = body["style"]
             if "timeout_sec" in body:
-                self.cfg["timeout_sec"] = max(30, min(1800, int(body["timeout_sec"])))
+                candidate["timeout_sec"] = max(30, min(1800, int(body["timeout_sec"])))
             if "memory_on" in body:
-                self.cfg["memory_on"] = bool(body["memory_on"])
+                candidate["memory_on"] = bool(body["memory_on"])
             if isinstance(body.get("memory_keywords"), list):
-                self.cfg["memory_keywords"] = [str(k).strip()[:40] for k in body["memory_keywords"] if str(k).strip()][:60]
+                candidate["memory_keywords"] = [str(k).strip()[:40] for k in body["memory_keywords"] if str(k).strip()][:60]
             if "discuss_rounds" in body:
-                self.cfg["discuss_rounds"] = max(0, min(100, int(body["discuss_rounds"])))
+                candidate["discuss_rounds"] = max(0, min(100, int(body["discuss_rounds"])))
             if body.get("summary_agent") in config.AGENT_IDS:
-                self.cfg["summary_agent"] = body["summary_agent"]
+                candidate["summary_agent"] = body["summary_agent"]
             if body.get("memo_agent") in config.AGENT_IDS + ["off"]:
-                self.cfg["memo_agent"] = body["memo_agent"]
+                candidate["memo_agent"] = body["memo_agent"]
             if body.get("verify_policy") in config.VERIFY_POLICIES:
-                self.cfg["verify_policy"] = body["verify_policy"]
+                candidate["verify_policy"] = body["verify_policy"]
             if "orchestration_enabled" in body:
-                self.cfg["orchestration_enabled"] = bool(body["orchestration_enabled"])
+                candidate["orchestration_enabled"] = bool(body["orchestration_enabled"])
             if "domain_checks" in body:
-                self.cfg["domain_checks"] = config.normalize_domain_checks(body["domain_checks"])
+                candidate["domain_checks"] = config.normalize_domain_checks(body["domain_checks"])
             if isinstance(body.get("bins"), dict):
                 for a in config.AGENT_IDS:
                     if a in body["bins"]:
-                        self.cfg["bins"][a] = str(body["bins"][a]).strip()[:300]
-            self.save_cfg()
+                        candidate["bins"][a] = str(body["bins"][a]).strip()[:300]
+            config.atomic_write_json(config.CONFIG_PATH, candidate)
+            self.cfg = candidate
 
     # -- v1.8 orchestration / independent verification
     def _build_orchestrator(self, panel: Dict[str, Any], cwd: Path):
@@ -1016,6 +1057,7 @@ class App:
                 return False
             if not self.chat.messages and self.chat.path.exists() and self.chat.id != c.id:
                 self.chat.path.unlink()
+            c.recover_interrupted_retry()
             self.set_current(c)
             return True
 
