@@ -24,9 +24,9 @@ Use the audit tracker as the source of truth: every one of the 35 ranked ideas h
 - **Review quality is not approval rate:** rated usefulness and a verified correction are proxy signals, not proof that a reviewer is objectively correct. Keep unrated cases neutral and measure before changing priors.
 - **Context privacy:** whole-word private-memory gating is an immediate mitigation, not complete intent recognition. Move private memory choice into per-turn state, scope context passed to reviewers, and distinguish attachments from instructions.
 - **Deployment security:** the local HMAC proof prevents an unrelated port listener from simply receiving the launch URL. It does not eliminate an adversarial port-rebind race or replace authenticated transport. Old running server lacks proof; restart it first. Full Android APK integration requires build and on-device validation. Existing historical signing artifacts need a separate access review, not automatic deletion or signing key rotation.
-- **Storage first:** corrupt chat/config recovery, failed-save busy recovery, concurrent experience feedback writes and atomic memory writes remain open. Fix in isolated tests with no live chat migration or destruction.
+- **Storage first:** corrupt chat/config recovery, failed-save busy recovery, concurrent experience feedback writes and atomic memory writes are implemented in 07220bed with isolated fault-injection tests. The experience lock serializes instances within a process; cross-process writers are not supported by that lock. Keep backups private, and do not migrate or delete live chat data automatically.
 - **Keep the project auditable:** atomic commits; fake provider tests; no raw transcripts or private runtime data in Git. Update backlog.json, regenerate dashboard and keep unverified candidates distinct.
 
 ## Remaining architecture evaluations
 
-See the [ranked improvements table](README.md#ranked-improvements) for all 35 dispositions and individual rationale. The next engineering batch should be P1, not a full rerun of the original costly audit.
+See the [ranked improvements table](README.md#ranked-improvements) for all 35 dispositions and individual rationale. The next P1 batch should address trust boundaries, CI coverage, and deployment readiness, not a full rerun of the original costly audit.
