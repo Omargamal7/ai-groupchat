@@ -234,6 +234,8 @@ class AdapterExecutionBackend:
         return provider_capabilities(aid, role, self.cfg, self.panel)
 
     def invoke(self, request: ProviderCallRequest) -> ProviderCallResult:
+        if self.runner.cancel.is_set():
+            raise Blocked("cancelled")
         caps = self.capabilities(request.aid, request.role)
         if not caps.installed:
             raise Blocked(caps.reason or f"{request.aid} is not installed")
@@ -280,6 +282,8 @@ class AdapterExecutionBackend:
             QuietDraft(),
             att,
         )
+        if self.runner.cancel.is_set():
+            raise Blocked("cancelled")
         latency = round(time.monotonic() - t0, 3)
         meta = dict(raw.get("meta") or {})
         usage = dict(meta.get("usage") or {}) if isinstance(meta.get("usage"), Mapping) else {}

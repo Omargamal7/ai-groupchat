@@ -52,7 +52,7 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     if model_ver:
         meta["model_version"] = str(model_ver)
     if r["aborted"]:
-        return {"ok": False, "error": r["aborted"], "timed_out": False, "meta": meta}
+        return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
     text = (result.get("response") or "").strip()
     if r["rc"] == 0 and str(result.get("status", "")).upper() == "SUCCESS" and text and not result.get("finished_reason"):
         return {"ok": True, "text": text, "meta": meta}

@@ -144,12 +144,15 @@ class Runner:
             kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kw["start_new_session"] = True
-        try:
-            proc = subprocess.Popen(cmd, **kw)
-        except OSError as e:
-            return {"rc": None, "out": "", "err": f"Could not start {cmd[0]}: {e}", "timed_out": False, "aborted": ""}
+        # Serialize launch and registration with Stop. Each invocation has its own PID.
         with self.lock:
-            self.procs[aid] = proc
+            if self.cancel.is_set():
+                return {"rc": None, "out": "", "err": "", "timed_out": False, "aborted": "cancelled"}
+            try:
+                proc = subprocess.Popen(cmd, **kw)
+            except OSError as e:
+                return {"rc": None, "out": "", "err": f"Could not start {cmd[0]}: {e}", "timed_out": False, "aborted": ""}
+            self.procs[proc.pid] = proc
         err_buf, out_lines, aborted = [], [], [""]
         timed_out = threading.Event()
 
@@ -206,9 +209,9 @@ class Runner:
                     except (OSError, ValueError):
                         pass
             with self.lock:
-                self.procs.pop(aid, None)
+                self.procs.pop(proc.pid, None)
         return {"rc": proc.returncode, "out": "".join(out_lines), "err": "".join(err_buf),
-                "timed_out": timed_out.is_set(), "aborted": aborted[0]}
+                "timed_out": timed_out.is_set(), "aborted": "cancelled" if self.cancel.is_set() else aborted[0]}
 
     def stop_all(self):
         self.cancel.set()

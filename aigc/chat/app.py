@@ -200,10 +200,15 @@ class App:
         else:
             rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering)
             before = snapshot_dir(cwd) if sel["full"] else None
-            res = catalog.RUNNERS[aid](
-                self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
-                Draft(self, aid), att,
-            )
+            if self.runner.cancel.is_set():
+                res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
+            else:
+                res = catalog.RUNNERS[aid](
+                    self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
+                    Draft(self, aid), att,
+                )
+                if self.runner.cancel.is_set():
+                    res = dict(res, ok=False, error="cancelled", aborted="cancelled")
             if before is not None:
                 try:
                     res = dict(res, changed=(diff_snapshots(before, snapshot_dir(cwd)), str(cwd)))
@@ -526,8 +531,9 @@ class App:
             self.memo_busy = False
 
     def stop(self):
-        if self.busy:
-            self.runner.stop_all()
+        with self.state_lock:
+            if self.busy:
+                self.runner.stop_all()
 
     # -- per-thread lineup
     def update_panel(self, body):
@@ -814,6 +820,8 @@ class App:
                 return
             verification = self._format_verification_record(res, worker, worker_model)
             with self.state_lock:
+                if self.runner.cancel.is_set():
+                    return
                 cur_msg = chat.find(seq)
                 if cur_msg is not None:
                     cur_msg.setdefault("meta", {})["verification"] = verification
@@ -889,6 +897,19 @@ class App:
                     "worker_model": worker_model,
                 },
             )
+            with self.state_lock:
+                if self.runner.cancel.is_set():
+                    return False, {"code": 409, "error": "Verification cancelled"}
+                verification = self._format_verification_record(res, worker, worker_model)
+                status = verification["status"]
+                det = verification["deterministic"]
+                verdict = verification["review"]
+                manifest_sha = verification["manifest_sha256"]
+                cur_msg = chat.find(seq)
+                if cur_msg is not None:
+                    cur_msg.setdefault("meta", {})["verification"] = verification
+                    chat.rev += 1
+                    chat.save()
         except Blocked as e:
             return False, {"code": 409, "error": str(e)}
         except Exception as e:
@@ -899,18 +920,6 @@ class App:
                 self.drafts = {}
                 self.busy = False
                 self.job = ""
-
-        verification = self._format_verification_record(res, worker, worker_model)
-        status = verification["status"]
-        det = verification["deterministic"]
-        verdict = verification["review"]
-        manifest_sha = verification["manifest_sha256"]
-        with self.state_lock:
-            cur_msg = chat.find(seq)
-            if cur_msg is not None:
-                cur_msg.setdefault("meta", {})["verification"] = verification
-                chat.rev += 1
-                chat.save()
 
         return True, {
             "ok": status != "blocked",

@@ -80,6 +80,8 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     model_ver = model_info["model_version"] or sel.get("model") or ""
     if model_ver:
         meta["model_version"] = model_ver
+    if r["aborted"]:
+        return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
     if r["rc"] == 0 and text:
         return {"ok": True, "text": text, "meta": meta}
     errs = errors or [l.strip() for l in r["err"].splitlines() if "ERROR" in l]
