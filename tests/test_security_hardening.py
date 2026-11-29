@@ -124,7 +124,7 @@ class SecurityHTTPTests(_ServerTestBase):
             env = dict(os.environ, GC_PORT=str(srv.server_address[1]), GC_DC_LOOP="",
                        GC_LOG=str(self.tmp_path/"no-launch.log"),
                        AI_GROUPCHAT_HOME=str(config.APP_DIR))
-            result = subprocess.run([str(ROOT/"launch.sh"), "--print"], env=env,
+            result = subprocess.run(["bash", str(ROOT/"launch.sh"), "--print"], env=env,
                                     capture_output=True, text=True, timeout=12)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("identity could not be verified", result.stderr)

@@ -167,8 +167,7 @@ class TestAuthAndAndroidContracts(_ServerTestBase):
         self.assertEqual(st_wrong_h, 401)
 
         st_ok_q, _, body_q = self._api_get("/api/state?since=0", token=self.token, use_header=False)
-        self.assertEqual(st_ok_q, 200)
-        self.assertEqual(body_q["chat_id"], self.app.chat.id)
+        self.assertEqual(st_ok_q, 401)
 
         st_ok_h, _, body_h = self._api_get("/api/state?since=2147483647", token=self.token, use_header=True)
         self.assertEqual(st_ok_h, 200)
@@ -281,7 +280,7 @@ class TestLauncherCompat(unittest.TestCase):
 
             try:
                 proc = subprocess.run(
-                    [str(REPO_ROOT / "launch.sh"), "--print"],
+                    ["bash", str(REPO_ROOT / "launch.sh"), "--print"],
                     cwd=str(REPO_ROOT),
                     env=env,
                     capture_output=True,

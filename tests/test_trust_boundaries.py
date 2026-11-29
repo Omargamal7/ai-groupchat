@@ -81,3 +81,41 @@ class TrustBoundaryTests(_ServerTestBase):
         with patch.dict(os.environ,keys):
             for aid in config.AGENT_IDS:
                 self.assertFalse(set(keys) & set(child_env(aid)))
+
+    def test_host_origin_and_query_token_guards(self):
+        from urllib.parse import quote
+        headers = {"X-Token":self.token}
+        for h in ({"Host":"rebind.example:"+str(self.port)}, {"Origin":"https://untrusted.example"}):
+            st, _, _ = self._raw_req("GET","/api/state",headers={**headers,**h})
+            self.assertEqual(st,403)
+        st, _, _ = self._raw_req("POST","/api/panel?t="+quote(self.token),body=b'{"full":true}')
+        self.assertEqual(st,401)
+        self.assertFalse(self.app.chat.panel["full"])
+        st, _, _ = self._raw_req("GET","/api/state?t="+quote(self.token))
+        self.assertEqual(st,401)
+        att = self.app.save_upload("test.txt", b"data")
+        st, _, data = self._raw_req("GET", "/api/file?chat="+self.app.chat.id+"&id="+att["id"]+"&t="+quote(self.token))
+        self.assertEqual((st,data),(200,b"data"))
+
+    def test_lan_writes_default_deny_and_optin_normal_text_only(self):
+        from aigc.interfaces.web.server import Handler
+        fakes = FakeRunners()
+        with patch.object(Handler,"_local_client",return_value=False), fakes.patched(self.gc):
+            for path, body in (("/api/panel",{"full":True}),("/api/config",{"bins":{"gpt":"bad"}}),("/api/memory",{"text":"bad"}),("/api/send",{"text":"@gpt hello"})):
+                st, _, _ = self._api_post(path,body,token=self.token)
+                self.assertEqual(st,403)
+            self.srv.lan_chat=True
+            self.app.update_panel({"full":True})
+            st, _, _ = self._api_post("/api/send",{"text":"@gpt hello"},token=self.token)
+            self.assertEqual(st,409)
+            self.app.update_panel({"full":False})
+            self.app.update_panel({"agents":{"gpt":{"mode":"cli"}}})
+            st, _, _ = self._api_post("/api/send",{"text":"@gpt hello"},token=self.token)
+            self.assertEqual(st,409)
+            self.app.update_panel({"agents":{"gpt":{"mode":"normal"}}})
+            st, _, _ = self._api_post("/api/send",{"text":"@gpt hello","kids":"on"},token=self.token)
+            self.assertEqual(st,200)
+            state=self._wait_idle()
+            self.assertEqual(state["messages"][-2]["meta"]["kids_mode"],"off")
+            self.assertEqual(len(fakes.calls),1)
+            self.assertFalse(fakes.calls[0]["sel"]["full"])
