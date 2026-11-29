@@ -35,6 +35,7 @@ class TestRollbackFlag(unittest.TestCase):
         self.app = self.gc.App()
         self.app.cfg["bins"] = self.fake_clis.bins_cfg()
         self.app.cfg["memo_agent"] = "off"
+        self.app.cfg["verify_policy"] = "manual"  # ordinary chat tests isolate generation from review
         self.app.save_cfg()
         _bind_app(self.gc, self.app)
 
