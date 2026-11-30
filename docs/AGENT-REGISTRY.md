@@ -1,8 +1,9 @@
 # Agent registry — v2 foundation (experimental)
 
-AI Group Chat continues to use the three existing native CLI adapters for normal chat.
-The first v2 slice introduces passive local executable discovery and manually selected,
-text-only ACP reviewers through the existing independent verification kernel.
+AI Group Chat retains the three native CLI adapters for existing conversations.
+Phase 1 added passive local executable discovery and manually selected, text-only ACP
+reviewers. Phase 2 extends the same opt-in registry to the main conversation lineup.
+No new agent is enabled by default.
 
 ## Local inventory
 
@@ -60,13 +61,44 @@ on the trusted local agent configuration, not a cryptographic attestation.
 The Stop button cancels the ACP RPC wait and terminates the process group.
 The backend creates a fresh session for each probe/call; no persistent session reuse yet.
 
+## Optional ACP chat participants
+
+Set "chat_enabled": true alongside the four existing reviewer approval fields in
+agents.json, then restart the server. The approved profile appears in the lineup,
+initially switched off. Tap it to enable it for the current thread. Speaking order and
+enablement persist per thread; revoked approvals are removed from the active lineup
+without deleting historical messages. Address it by its full ID (for example,
+@acp-claude). Mentioning an unavailable ACP ID fails without calling native agents.
+
+ACP chat preview constraints:
+
+- The operator-pinned model is checked against the live session and cannot be
+  overridden from the UI. Reported mode or model changes abort the call.
+- Text only, fresh scratch workspace, no new attachments, no injected MCP servers,
+  no tool execution and no LAN-originated ACP turns. Historical attachment objects
+  are omitted; text already present in chat or memo remains available as context.
+- Full access and enabled ACP participants are mutually exclusive.
+- Turns containing ACP participants are serialized, even if parallel native chat
+  is selected; this avoids starting many ACP processes on constrained devices.
+- Streaming drafts, Stop, retry and per-thread persistence work through the existing
+  application. Native blind testing, summarization and model-catalog controls remain
+  unchanged. Optional ACP replies may be reviewed explicitly; same known family
+  is excluded. ACP replies never automatically trigger native verification, and
+  threads with enabled ACP agents or prior ACP messages do not run background native
+  memo generation.
+- Activation is still limited to known single-family ACP profiles. Multi-provider
+  profiles, free-model routing and arbitrary executable registration are not yet
+  supported for execution.
+
+The live protocol claims remain trust assumptions, not an OS-level confinement or
+proof that a provider is free. Keep subscriptions and API routes separate.
+
 ## Next slices
 
-1. Generalize the main chat lineup and history identities to dynamic registry profiles.
-2. Negotiate live model/effort settings and structured streaming events.
-3. Build authenticated provider/quota identity, exact free model selection and no-paid-fallback routing.
-4. Add persistent sessions and controlled Team MCP delegation.
-5. Add a resource-aware multi-host executor only after local reliability is proven.
+1. Negotiate live model/effort settings with an explicit provider and quota identity.
+2. Add exact free-model selection and no-paid-fallback routing for multi-provider harnesses.
+3. Add persistent sessions and controlled Team MCP delegation.
+4. Add a resource-aware multi-host executor only after local reliability is proven.
 
 Do not activate all agents at startup. On a constrained device use lazy initialization,
 bounded concurrency and idle eviction. Keep the current native paths as compatibility

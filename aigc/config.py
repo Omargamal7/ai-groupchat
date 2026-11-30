@@ -263,10 +263,15 @@ def clean_panel(p) -> dict:
     out = copy.deepcopy(DEFAULT_PANEL)
     if not isinstance(p, dict):
         return out
-    order = [a for a in (p.get("order") or []) if a in AGENT_IDS]
-    out["order"] = order + [a for a in AGENT_IDS if a not in order]
-    for a in AGENT_IDS:
-        src = (p.get("agents") or {}).get(a)
+    agents = p.get("agents") if isinstance(p.get("agents"), dict) else {}
+    extra = [a for a in agents if isinstance(a, str) and re.fullmatch(r"acp-[a-z0-9-]{1,40}", a)][:32]
+    ids = AGENT_IDS + extra
+    for a in extra:
+        out["agents"][a] = {"enabled": False, "model": "", "effort": "", "mode": "normal", "web": False, "full_web": False}
+    order = list(dict.fromkeys(a for a in (p.get("order") or []) if isinstance(a, str) and a in ids)) if isinstance(p.get("order"), list) else []
+    out["order"] = order + [a for a in ids if a not in order]
+    for a in ids:
+        src = agents.get(a)
         if isinstance(src, dict):
             out["agents"][a]["enabled"] = bool(src.get("enabled", True))
             out["agents"][a]["model"] = str(src.get("model") or "").strip()[:120]
@@ -274,6 +279,8 @@ def clean_panel(p) -> dict:
             out["agents"][a]["mode"] = src.get("mode") if src.get("mode") in MODES else "normal"
             out["agents"][a]["web"] = bool(src.get("web", True))
             out["agents"][a]["full_web"] = src.get("full_web") is True
+            if a in extra:
+                out["agents"][a].update(enabled=src.get("enabled") is True, effort="", mode="normal", web=False, full_web=False)
     out["workdir"] = str(p.get("workdir") or "").strip()[:500]
     out["full"] = bool(p.get("full", False))
     return out

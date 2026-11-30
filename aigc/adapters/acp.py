@@ -189,6 +189,9 @@ class _Guard:
         self.chunks: List[str] = []
         self.denials = 0
         self.mode = ""
+        self.on_chunk = None
+        self.expected_mode = ""
+        self.expected_model = ""
 
     def __call__(self, msg: Mapping[str, Any]) -> None:
         method = msg.get("method")
@@ -221,11 +224,25 @@ class _Guard:
         if kind == "agent_message_chunk":
             content = update.get("content")
             if isinstance(content, dict) and content.get("type") == "text":
-                self.chunks.append(str(content.get("text") or ""))
+                text = str(content.get("text") or "")
+                self.chunks.append(text)
+                if self.on_chunk is not None:
+                    self.on_chunk(text)
         elif kind in ("tool_call", "tool_call_update"):
             raise _Violation(f"agent attempted a tool call ({update.get('title') or update.get('toolCallId') or kind})")
         elif kind == "current_mode_update":
             self.mode = str(update.get("currentModeId") or "")
+            if self.expected_mode and self.mode != self.expected_mode:
+                raise _Violation("agent changed its restricted mode during execution")
+        elif kind == "config_option_update":
+            options = update.get("configOptions")
+            for option in options if isinstance(options, list) else []:
+                if not isinstance(option, dict) or "currentValue" not in option:
+                    continue
+                if self.expected_mode and (option.get("category") == "mode" or option.get("id") == "mode") and option["currentValue"] != self.expected_mode:
+                    raise _Violation("agent changed its restricted mode during execution")
+                if self.expected_model and (option.get("category") == "model" or option.get("id") == "model") and option["currentValue"] != self.expected_model:
+                    raise _Violation("agent changed its pinned model during execution")
 
 
 def _option_value(config_options: Any, option_id: str) -> str:
@@ -288,12 +305,14 @@ class AcpExecutionBackend:
         probe_ttl_sec: float = PROBE_TTL_SEC,
         cancel=None,
         expected_model: str = "",
+        on_chunk=None,
     ) -> None:
         if not command or not str(command[0]):
             raise ValueError("command must name the agent executable")
         self.aid = aid
         self.cancel = cancel
         self.expected_model = expected_model
+        self.on_chunk = on_chunk
         self.command = [str(c) for c in command]
         self.read_only_mode = read_only_mode
         self.trusted_providers = frozenset(str(p) for p in trusted_providers)
@@ -493,6 +512,7 @@ class AcpExecutionBackend:
             enforced, why = self._assess(new)
             if request.require_read_only and not enforced:
                 raise Blocked(f"read-only execution required for {request.aid}: {why}")
+            guard.expected_model = self.expected_model or request.model
             if self.read_only_mode in _advertised_modes(new):
                 modes = new.get("modes") or {}
                 legacy = isinstance(modes, dict) and any(
@@ -507,12 +527,18 @@ class AcpExecutionBackend:
                                             "value": self.read_only_mode}, deadline, guard)
                     if _option_value(changed.get("configOptions"), option["id"]) != self.read_only_mode:
                         raise AcpProtocolError("ACP mode configuration was not confirmed")
+                    changed_model = _model_value(changed)
+                    if guard.expected_model and changed_model and changed_model != guard.expected_model:
+                        raise _Violation("agent changed its pinned model during mode negotiation")
                 if guard.mode and guard.mode != self.read_only_mode:
                     raise AcpProtocolError(f"agent switched to mode {guard.mode!r}, not {self.read_only_mode!r}")
                 meta["mode"] = self.read_only_mode
             elif request.require_read_only:
                 raise Blocked(f"read-only execution required for {request.aid}: agent has no {self.read_only_mode!r} mode")
 
+            guard.expected_mode = self.read_only_mode
+            guard.expected_model = self.expected_model or request.model
+            guard.on_chunk = self.on_chunk
             blocks = []
             if request.system_prompt:
                 blocks.append({"type": "text", "text": request.system_prompt})

@@ -74,7 +74,29 @@ class App:
         self.chat.recover_interrupted_retry()
         self.set_current(self.chat)
 
+    def _agent_meta(self):
+        meta = dict(config.AGENT_META)
+        for p in self.agent_registry.profiles.values():
+            if p.transport == "acp":
+                meta[p.id] = {"name": p.name, "company": p.family or "Local agent", "cli": p.command[0], "via": "Local ACP"}
+        return meta
+
+    def _normalize_panel(self, panel):
+        p = config.clean_panel(panel)
+        ids = config.AGENT_IDS + self.agent_registry.chat_ids()
+        p["order"] = [a for a in p["order"] if a in ids] + [a for a in ids if a not in p["order"]]
+        p["agents"] = {a: p["agents"].get(a, {"enabled": False}) for a in ids}
+        for a in self.agent_registry.chat_ids():
+            p["agents"][a] = {"enabled": p["agents"][a].get("enabled") is True and not p["full"],
+                              "model": self.agent_registry.approved[a], "effort": "", "mode": "normal",
+                              "web": False, "full_web": False}
+        return p
+
+    def _family(self, aid):
+        return self.agent_registry.reviewer_family(aid) or aid
+
     def set_current(self, chat):
+        chat.panel = self._normalize_panel(chat.panel)
         self.chat = chat
         self.cfg["current_chat"] = chat.id
         config.atomic_write_json(config.CONFIG_PATH, self.cfg)
@@ -171,13 +193,23 @@ class App:
             if not enabled:
                 return False, "Turn on at least one AI in this thread's lineup."
             mentioned = parse_targets(text) if kind == "reply" else []
+            if kind == "reply":
+                explicit_acp = re.findall(r"(?<!\w)@(acp-[a-z0-9-]+)(?![\w-])", text, re.I)
+                if any(a.lower() not in enabled for a in explicit_acp):
+                    return False, "The mentioned ACP agent is unavailable or switched off."
+                mentioned += [a.lower() for a in explicit_acp]
+                if re.search(r"@(all|everyone)\b", text, re.I):
+                    mentioned = list(enabled)
             if mentioned:
                 responders = [a for a in panel["order"] if a in mentioned and panel["agents"][a]["enabled"]]
                 if not responders:
                     return False, "The AI you mentioned is switched off in this thread."
             else:
                 responders = enabled
-            if kind == "discuss" and not any(m["role"] in config.AGENT_IDS and m["kind"] in config.HISTORY_KINDS
+            acp_turn = any(a.startswith("acp-") for a in responders)
+            if acp_turn and (remote or panel.get("full") or attachment_ids):
+                return False, "ACP chat preview requires local text-only, restricted-mode turns (no new attachments)."
+            if kind == "discuss" and not any(m["role"] in self._agent_meta() and m["kind"] in config.HISTORY_KINDS
                                              for m in self.chat.messages):
                 return False, "Nothing to discuss yet. Send a message first."
             atts = self._take_attachments(attachment_ids)
@@ -210,6 +242,8 @@ class App:
             panel["full"] = bool(over.pop("full"))
         panel["agents"][aid].update({k: v for k, v in over.items() if k in panel["agents"][aid]})
         cfg = self.cfg
+        if aid.startswith("acp-"):
+            return self._run_acp(chat, aid, history, kind, panel, memo, goal, steering)
         binp = resolve_bin(aid, cfg)
         t0 = time.time()
         sel = dict(panel["agents"][aid], full=bool(panel.get("full")))
@@ -234,7 +268,7 @@ class App:
                               if m.get("role") == "user" and m.get("kind") == "msg"), "off")
             if kids_mode not in ("auto", "on", "off"):
                 kids_mode = "off"
-            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering, kids_mode=kids_mode)
+            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering, kids_mode=kids_mode, agent_meta=self._agent_meta())
             before = snapshot_dir(cwd) if sel["full"] else None
             if self.runner.cancel.is_set():
                 res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
@@ -258,6 +292,49 @@ class App:
         meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"])
         if not res.get("ok") and res.get("timed_out"):
             res = dict(res, error=f"Timed out after {cfg.get('timeout_sec')} s.\n{res.get('error') or ''}".strip())
+        return res, meta, partial
+
+    def _run_acp(self, chat, aid, history, kind, panel, memo, goal, steering):
+        from aigc.core.budget import Blocked, Cancelled
+        from aigc.core.contracts import ProviderCallRequest
+
+        t0 = time.monotonic()
+        draft = Draft(self, aid)
+        meta = {"backend": "acp", "mode": "normal", "agent_name": self._agent_meta().get(aid, {}).get("name", aid)}
+        res = {"ok": False, "error": "ACP agent is not enabled."}
+        try:
+            if aid not in self.agent_registry.chat_ids() or panel.get("full"):
+                raise Blocked("ACP chat is not approved or Full access is enabled.")
+            kids_mode = next(((m.get("meta") or {}).get("kids_mode", "auto") for m in reversed(history)
+                              if m.get("role") == "user" and m.get("kind") == "msg"), "off")
+            if kids_mode not in ("auto", "on", "off"):
+                kids_mode = "off"
+            # ACP preview sends only text; do not send paths or extracted content of historical attachments.
+            clean_history = [{k: v for k, v in m.items() if k != "attachments"} for m in history]
+            rules, convo, _att = build_prompt(aid, self.cfg, panel, clean_history, kind, config.WORK_DIR,
+                                               chat.id, memo, goal, steering, kids_mode=kids_mode,
+                                               agent_meta=self._agent_meta())
+            # A fresh scratch workspace is allocated by ACP, never the user's selected project.
+            draft.status("negotiating ACP")
+            backend = self.agent_registry.backend(aid, self.runner.cancel, on_chunk=draft.append)
+            result = backend.invoke(ProviderCallRequest(aid=aid, role="worker", prompt=convo,
+                                    system_prompt=rules, model=self.agent_registry.approved[aid],
+                                    timeout_sec=int(self.cfg.get("timeout_sec") or 300), require_read_only=True))
+            res = {"ok": result.ok, "text": result.text, "error": result.error,
+                   "timed_out": result.timed_out, "aborted": result.aborted}
+            meta.update(result.meta, model=result.model_version, mode="normal")
+        except Cancelled:
+            res = {"ok": False, "error": "cancelled", "aborted": "cancelled"}
+        except Blocked as exc:
+            res = {"ok": False, "error": str(exc)}
+        finally:
+            with self.state_lock:
+                if aid in self.typing:
+                    self.typing.remove(aid)
+                partial = (self.drafts.pop(aid, None) or {}).get("text", "").strip()
+        if self.runner.cancel.is_set():
+            res.update(ok=False, error="cancelled", aborted="cancelled")
+        meta["secs"] = round(time.monotonic() - t0, 1)
         return res, meta, partial
 
     def _files_note(self, chat, aid, res, outcome):
@@ -294,6 +371,7 @@ class App:
             outcome == "ok"
             and added_msg is not None
             and kind == "reply"
+            and aid in config.AGENT_IDS
             and not self.runner.cancel.is_set()
             and config.is_orchestration_enabled(self.cfg)
             and self._should_auto_verify(added_msg, history)
@@ -303,7 +381,7 @@ class App:
         return outcome
 
     def _round_once(self, chat, responders, kind):
-        if self.cfg.get("mode") == "parallel":
+        if self.cfg.get("mode") == "parallel" and not any(a.startswith("acp-") for a in responders):
             snapshot = list(chat.messages)
             out = {}
 
@@ -385,8 +463,11 @@ class App:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             m = self.chat.find(seq)
-            if not m or m.get("role") not in config.AGENT_IDS or m.get("kind") not in ("msg", "error", "pass", "summary"):
+            if not m or m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "error", "pass", "summary"):
                 return False, "That message can't be retried."
+            if m["role"].startswith("acp-"):
+                if self.chat.panel.get("full") or effort or (model and model != self.agent_registry.approved[m["role"]]):
+                    return False, "ACP retries require restricted mode and the pinned model."
             previous_meta = copy.deepcopy(m.get("meta", {}))
             m.setdefault("meta", {})["retrying"] = True
             self.chat.rev += 1
@@ -413,7 +494,7 @@ class App:
         if kind == "summary":
             over = dict(over, **config.SUMMARY_SETTINGS)
         history = [x for x in chat.messages if x["seq"] < seq]
-        self._set_job(f"Retrying {config.AGENT_META[aid]['name']}")
+        self._set_job(f"Retrying {self._agent_meta()[aid]['name']}")
         try:
             res, meta, _partial = self._run_agent(chat, aid, history, kind, over)
         except Exception:
@@ -531,6 +612,10 @@ class App:
         aid = self.cfg.get("memo_agent") or "off"
         if aid not in config.AGENT_IDS or self.memo_busy:
             return
+        # No unexpected subscription calls from ACP threads.
+        if any(a.startswith("acp-") and v.get("enabled") for a, v in chat.panel["agents"].items()) or any(
+                m.get("role", "").startswith("acp-") for m in chat.messages):
+            return
         user = self.cfg.get("user_name") or "the user"
         with self.state_lock:
             backlog = memo_backlog(chat.messages, user, int(self.cfg.get("history_chars") or 16000), chat.id, chat.memo)
@@ -588,8 +673,9 @@ class App:
         with self.state_lock:
             if self.busy:
                 raise RuntimeError("Stop the current turn before changing agent permissions.")
-            p = copy.deepcopy(self.chat.panel)
-            if isinstance(body.get("order"), list) and sorted(body["order"]) == sorted(config.AGENT_IDS):
+            p = self._normalize_panel(self.chat.panel)
+            ids = config.AGENT_IDS + self.agent_registry.chat_ids()
+            if isinstance(body.get("order"), list) and all(isinstance(a, str) for a in body["order"]) and sorted(body["order"]) == sorted(ids):
                 p["order"] = body["order"]
             for a in config.AGENT_IDS:
                 src = (body.get("agents") or {}).get(a)
@@ -597,6 +683,11 @@ class App:
                     for k in ("enabled", "model", "effort", "mode", "web", "full_web"):
                         if k in src:
                             p["agents"][a][k] = src[k]
+            optional = body.get("agents") or {}
+            for a in self.agent_registry.chat_ids():
+                src = optional.get(a)
+                if isinstance(src, dict) and "enabled" in src:
+                    p["agents"][a]["enabled"] = src["enabled"] is True
             if "workdir" in body:
                 p["workdir"] = body["workdir"]
             if "full" in body:
@@ -605,8 +696,15 @@ class App:
                     for a in config.AGENT_IDS:
                         p["agents"][a]["full_web"] = False
                 p["full"] = new_full
-            self.chat.panel = config.clean_panel(p)
-            self.chat.save()
+            if p["full"] and any(p["agents"][a].get("enabled") for a in self.agent_registry.chat_ids()):
+                raise RuntimeError("Turn off ACP agents before enabling Full access.")
+            old_panel = self.chat.panel
+            self.chat.panel = self._normalize_panel(p)
+            try:
+                self.chat.save()
+            except OSError:
+                self.chat.panel = old_panel
+                raise
             return self.chat.panel
 
     def update_brief(self, body):
@@ -720,7 +818,7 @@ class App:
     def public_cfg(self):
         c = {k: v for k, v in self.cfg.items() if k != "token"}
         c.update(
-            meta=config.AGENT_META,
+            meta=self._agent_meta(),
             health=self.health,
             health_busy=self.health_busy,
             agent_inventory=self.agent_registry.inventory(),
@@ -851,7 +949,7 @@ class App:
             prev_job = self.job
             panel = copy.deepcopy(chat.panel)
             panel["full"] = False
-            enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+            enabled = [a for a in panel["order"] if a in config.AGENT_IDS and panel["agents"][a]["enabled"]]
             if worker not in enabled:
                 enabled.append(worker)
             task = next(
@@ -919,10 +1017,10 @@ class App:
             m = self.chat.find(seq)
             if not m:
                 return False, {"code": 404, "error": "Message not found."}
-            if m.get("role") not in config.AGENT_IDS or m.get("kind") not in ("msg", "summary"):
+            if m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "summary"):
                 return False, {"code": 400, "error": "Only AI replies can be verified."}
             worker = m["role"]
-            if reviewer and (reviewer == worker or (acp_reviewer and self.agent_registry.reviewer_family(reviewer) == worker)):
+            if reviewer and self._family(reviewer) == self._family(worker):
                 return False, {"code": 400, "error": "Independent reviewer must differ from the message author and provider family."}
             self._claim()
             self.job = f"Verifying #{seq}"
@@ -931,7 +1029,8 @@ class App:
             panel["full"] = False
             draft = m.get("text") or ""
             history = [x for x in chat.messages if x["seq"] < seq]
-            enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+            enabled = [a for a in panel["order"] if a in config.AGENT_IDS and panel["agents"][a]["enabled"]]
+            enabled = [a for a in enabled if self._family(a) != self._family(worker)]
             if worker not in enabled:
                 enabled.append(worker)
             if acp_reviewer:
@@ -1093,7 +1192,7 @@ class App:
         for m in c.messages:
             if m["kind"] in ("system", "files"):
                 continue
-            who = user if m["role"] == "user" else config.AGENT_META.get(m["role"], {}).get("name", m["role"])
+            who = user if m["role"] == "user" else self._agent_meta().get(m["role"], {}).get("name", m["role"])
             tag = " · ".join(str(m.get("meta", {}).get(k)) for k in ("model", "effort") if m.get("meta", {}).get(k))
             if m.get("meta", {}).get("mode") == "cli":
                 tag = ("CLI · " + tag) if tag else "CLI"

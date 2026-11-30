@@ -46,6 +46,7 @@ class AgentRegistry:
     def __init__(self, config_path: Path, profiles=PROFILES):
         self.profiles = {p.id: p for p in profiles}
         self.approved = {}
+        self.chat_approved = set()
         self.error = ""
         try:
             raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -67,6 +68,8 @@ class AgentRegistry:
                     and value.get("billing_confirmed") is True
                     and isinstance(model, str) and model.strip() and len(model) <= 200):
                 self.approved[aid] = model.strip()
+                if value.get("chat_enabled") is True:
+                    self.chat_approved.add(aid)
 
     def executable(self, profile: AgentProfile) -> str:
         return resolve_binary(profile.command[0], extra_dirs=("~/.local/bin",))
@@ -75,6 +78,7 @@ class AgentRegistry:
         return [{"id": p.id, "name": p.name, "transport": p.transport,
                  "found": bool(self.executable(p)), "family": p.family,
                  "reviewer_enabled": p.id in self.approved,
+                 "chat_enabled": p.id in self.chat_approved,
                  "model": self.approved.get(p.id, "")}
                 for p in self.profiles.values()]
 
@@ -85,15 +89,20 @@ class AgentRegistry:
         p = self.profiles.get(aid)
         return p.family if p is not None else ""
 
-    def compose(self, default, aid: str, cancel):
+    def chat_ids(self):
+        return [aid for aid in self.profiles if aid in self.chat_approved and aid in self.approved]
+
+    def backend(self, aid: str, cancel, on_chunk=None):
         if aid not in self.approved:
             raise ValueError("ACP reviewer not enabled by the local operator")
         p = self.profiles[aid]
         executable = self.executable(p) or p.command[0]
         # Explicit operator trust in a known single-family local agent's restricted mode.
         # This is not an OS sandbox, nor proof of its actual billing account.
-        backend = AcpExecutionBackend(aid, [executable, *p.command[1:]],
+        return AcpExecutionBackend(aid, [executable, *p.command[1:]],
                                       read_only_mode=p.restricted_mode,
                                       trusted_providers=(ANY_PROVIDER,),
-                                      expected_model=self.approved[aid], cancel=cancel)
-        return CompositeExecutionBackend({aid: backend}, default=default)
+                                      expected_model=self.approved[aid], cancel=cancel, on_chunk=on_chunk)
+
+    def compose(self, default, aid: str, cancel):
+        return CompositeExecutionBackend({aid: self.backend(aid, cancel)}, default=default)

@@ -104,6 +104,9 @@ def provider_capabilities(
     panel: Optional[Mapping[str, Any]] = None,
     stream_guard_active: Optional[bool] = None,
 ) -> ProviderCapabilities:
+    if aid not in config.AGENT_IDS:
+        return ProviderCapabilities(aid=aid, installed=False, read_only_enforced=False,
+                                    enforcement_method="none", reason="not a native provider")
     cfg_dict = dict(cfg or {})
     binp = resolve_bin(aid, cfg_dict)
     if not binp:

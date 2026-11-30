@@ -35,7 +35,7 @@ def history_text(m):
 
 
 def _hist_block(m, user_name, chat_id):
-    who = user_name if m["role"] == "user" else config.AGENT_META.get(m["role"], {}).get("name", m["role"])
+    who = user_name if m["role"] == "user" else config.AGENT_META.get(m["role"], {}).get("name", (m.get("meta") or {}).get("agent_name", m["role"]))
     if m.get("kind") == "files":
         who = "App note"
     if m.get("kind") == "summary":
@@ -128,15 +128,18 @@ def brief_lines(goal, steering):
     return "\n".join(out)
 
 
-def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering="", kids_mode=None):
-    me = config.AGENT_META[aid]["name"]
+def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering="", kids_mode=None, agent_meta=None):
+    agent_meta = agent_meta or config.AGENT_META
+    me = agent_meta[aid]["name"]
     user = cfg["user_name"] or "the user"
     active = [
-        f"{config.AGENT_META[a]['name']} ({config.AGENT_META[a]['company']})"
+        f"{agent_meta[a]['name']} ({agent_meta[a]['company']})"
         for a in panel["order"]
         if panel["agents"][a]["enabled"]
     ]
-    if panel.get("full"):
+    if aid.startswith("acp-"):
+        tool_rule = "- Text-only ACP session: do not use tools, web, file access or shell commands."
+    elif panel.get("full"):
         tool_rule = (f"- FULL ACCESS is on for every assistant in this thread: you run directly on {user}'s device and may run "
                      f"shell commands and create or edit files. Working folder: {cwd}. Follow the team operating rules below "
                      "on when to act, and say exactly what you did.")

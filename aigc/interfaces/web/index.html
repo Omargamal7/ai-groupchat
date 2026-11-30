@@ -399,6 +399,13 @@ let REV = null, JUMP = null;   // thread revision (redraw when a message changes
 let VERIFIABLE_SEQS = [];
 const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
 const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
+function syncAgentNames(){
+  for (const [a,m] of Object.entries((CFG && CFG.meta) || {})){
+    if (!/^acp-[a-z0-9-]+$/.test(a)) continue;
+    NAMES[a] = m.name;
+    INIT[a] = m.name.slice(0,2);
+  }
+}
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),2800); }
 async function api(method, path, body){
@@ -670,7 +677,7 @@ function compareRow(m){
   return row;
 }
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code> or <code>@claude</code> to ask one directly. <b>Keep discussing</b> lets them answer each other (▾ picks how many rounds). <b>Sum up</b> has one AI pull it together. <b>Blind test</b> sends your question to one AI at two settings and hides which is which. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with all three.</p></div>';
+  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code>, or an enabled ACP agent ID to ask one directly. <b>Keep discussing</b> lets them answer each other (▾ picks how many rounds). <b>Sum up</b> has one AI pull it together. <b>Blind test</b> sends your question to one AI at two settings and hides which is which. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with native agents. ACP preview is text-only.</p></div>';
 }
 function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
 function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
@@ -750,32 +757,32 @@ function statusClass(aid){
 function renderLineup(){
   if (!PANEL) return;
   const box = $("lineup"); box.innerHTML = "";
-  const modes = PANEL.order.map(a=>PANEL.agents[a].mode);
+  const modes = PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>PANEL.agents[a].mode);
   const allMode = modes.every(m=>m===modes[0]) ? modes[0] : "mixed";
   const seg = document.createElement("div"); seg.className = "seg"; seg.title = "Normal = chat assistants like the web/desktop apps · CLI = coding agents";
   for (const [val, lbl] of [["normal","Normal"],["cli","CLI"]]){
     const b = document.createElement("button"); b.textContent = lbl; if (allMode === val) b.className = "on";
-    b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{mode:val}]))});
+    b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>[a,{mode:val}]))});
     seg.appendChild(b);
   }
   box.appendChild(seg);
   const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
   fa.textContent = PANEL.full ? "Full access" : "Read-only";
-  fa.title = "Full access lets all three AIs run commands and edit files on this device on every turn in this thread";
-  fa.onclick = ()=>{ if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
+  fa.title = "Full access lets native AIs run commands and edit files. ACP agents must be switched off first.";
+  fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
   box.appendChild(fa);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
     const btn = document.createElement("button");
     btn.className = "chip " + a + (s.enabled ? " on" : " off");
     btn.title = "Change " + NAMES[a] + " for this thread";
-    const sub = s.enabled ? (s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
+    const sub = s.enabled ? (a.startsWith("acp-") ? "ACP · " : s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
     btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(NAMES[a])+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
     btn.onclick = ()=>openPicker(a);
     box.appendChild(btn);
   });
   $("input").placeholder = "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
-  $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? "Parallel" : "Sequential";
+  $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
 }
 /* ---------- Goal / Steering (per thread) ---------- */
 let BRIEF = {goal:"", steering:""}, BRIEF_CHAT = null;
@@ -835,7 +842,7 @@ function effortsFor(aid, modelId){
 }
 function renderPicker(){
   const a = pickAid; if (!a || !PANEL) return;
-  const s = PANEL.agents[a], cat = MODELS[a] || {models:[], efforts:[]};
+  const s = PANEL.agents[a], acp = a.startsWith("acp-"), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[a] || {models:[], efforts:[]};
   $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
   $("pkTitle").textContent = NAMES[a] + " in this thread";
   $("pkOn").checked = !!s.enabled;
@@ -844,8 +851,10 @@ function renderPicker(){
     gpt:   {normal:"Codex's coding-agent instructions are replaced with a plain chat-assistant prompt.", cli:"Codex as shipped: coding-agent prompt, read-only sandbox in the folder below."},
     gemini:{normal:"Runs as a custom Antigravity agent whose system prompt is a plain chat assistant.", cli:"Antigravity's default agent in the folder below; it can't change anything without approval."},
     claude:{normal:"Claude Code's system prompt is fully replaced with a chat-assistant prompt; no file or shell tools.", cli:"Claude Code as shipped, in the folder below; anything that would ask for permission is refused."}};
-  $("pkModeDesc").textContent = MODE_DESC[a][s.mode || "normal"];
-  $("pkWebWrap").style.display = a === "gemini" && !PANEL.full ? "none" : "";
+  $("pkModeDesc").textContent = acp ? "ACP preview: text-only, restricted mode, no tools or attachments. Local configuration controls the model." : MODE_DESC[a][s.mode || "normal"];
+  for (const id of ["pkMode","pkModel","pkCustom","pkEffort","pkRefresh"]) $(id).disabled = acp;
+  $("pkOn").disabled = acp && PANEL.full;
+  $("pkWebWrap").style.display = acp || (a === "gemini" && !PANEL.full) ? "none" : "";
   $("pkWeb").checked = PANEL.full ? s.full_web === true : s.web !== false;
   $("pkDirWrap").style.display = s.mode === "cli" ? "" : "none";
   if (document.activeElement !== $("pkDir")) $("pkDir").value = PANEL.workdir || "";
@@ -866,7 +875,7 @@ function renderPicker(){
   if (s.effort && !ef.list.includes(s.effort)){ $("pkEffort").insertAdjacentHTML("beforeend", '<option value="'+esc(s.effort)+'">'+esc(s.effort)+'</option>'); $("pkEffort").value = s.effort; }
   const i = PANEL.order.indexOf(a);
   $("pkUp").disabled = i === 0; $("pkDown").disabled = i === PANEL.order.length - 1;
-  $("pkPos").textContent = "speaks " + ["1st","2nd","3rd"][i];
+  $("pkPos").textContent = "speaks #" + (i+1);
   $("pkVia").textContent = (CFG && CFG.meta && CFG.meta[a] ? CFG.meta[a].via + " · runs " + CFG.meta[a].cli : "");
   $("pkSrc").textContent = cat.error ? cat.error : (cat.source ? "list from " + cat.source : "loading…");
   $("pkSrc").className = "hint" + (cat.error ? " bad" : "");
@@ -1021,6 +1030,11 @@ function fillEfforts(sel, aid, modelId, want){
 function openRetry(m){
   if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
   const a = m.role, s = (PANEL && PANEL.agents[a]) || {model:"", effort:""};
+  if (a.startsWith("acp-")){
+    openDlg("Retry " + (NAMES[a]||a), '<p class="hint">Retry with the locally pinned ACP model. No native fallback.</p><button class="send" id="rtGo">Retry</button>');
+    $("rtGo").onclick = async ()=>{ try{ await api("POST","/api/retry",{seq:m.seq}); closeDlg(); kick(); }catch(e){ if(e.message!=="auth") toast(e.message); } };
+    return;
+  }
   openDlg("Retry " + (NAMES[a]||a),
     '<p class="hint" style="margin:10px 0 4px">'+esc(NAMES[a]||a)+' answers again from the same point in the chat. The current reply stays as an earlier version.</p>' +
     '<div class="field"><label for="rtModel">Model / version</label><select id="rtModel">'+modelOptions(a, s.model)+'</select></div>' +
@@ -1038,7 +1052,7 @@ function openCompare(){
   if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
   if (!$("input").value.trim() && !PENDING.length){ toast("Write the question to test in the message box first."); $("input").focus(); return; }
   if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
-  const first = (PANEL && PANEL.order.find(a=>PANEL.agents[a].enabled)) || "gpt";
+  const first = (PANEL && PANEL.order.find(a=>!a.startsWith("acp-") && PANEL.agents[a].enabled)) || "gpt";
   const side = k=>'<div><div class="sec" style="margin-top:6px">Setting '+k.toUpperCase()+'</div><div class="field"><label for="cmpM'+k+'">Model</label><select id="cmpM'+k+'"></select></div><div class="field"><label for="cmpE'+k+'">Effort</label><select id="cmpE'+k+'"></select></div></div>';
   openDlg("Blind test",
     '<p class="hint" style="margin:10px 0 4px">Your message goes to one AI twice, with two settings. You see Answer 1 and Answer 2 without labels, pick the better one, and then the settings are revealed. Blind tests run read-only.</p>' +
@@ -1254,7 +1268,7 @@ function renderSettings(){
   for (const a of (CFG.agent_inventory || [])){
     const row = document.createElement("div");
     row.className = "stat";
-    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "");
+    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "") + (a.chat_enabled ? " · chat approved" : "");
     inventory.appendChild(row);
   }
   if (CFG.agent_registry_error){
@@ -1306,6 +1320,7 @@ async function newChat(){
 async function init(){
   if (!TOKEN){ lockScreen(); return; }
   try{ CFG = await api("GET", "/api/config"); }catch(e){ if (e.message!=="auth") toast(e.message); return; }
+  syncAgentNames();
   $("sendBtn").onclick = send;
   $("discussBtn").onclick = ()=>discuss();
   $("discussArrow").onclick = e=>{ e.stopPropagation(); renderDiscuss(); toggleMenu("discussMenu"); };
