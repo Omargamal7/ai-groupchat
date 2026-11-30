@@ -306,6 +306,9 @@ class AcpExecutionBackend:
         cancel=None,
         expected_model: str = "",
         on_chunk=None,
+        select_model=False,
+        pre_prompt=None,
+        on_failure=None,
     ) -> None:
         if not command or not str(command[0]):
             raise ValueError("command must name the agent executable")
@@ -313,6 +316,9 @@ class AcpExecutionBackend:
         self.cancel = cancel
         self.expected_model = expected_model
         self.on_chunk = on_chunk
+        self.select_model = select_model
+        self.pre_prompt = pre_prompt
+        self.on_failure = on_failure
         self.command = [str(c) for c in command]
         self.read_only_mode = read_only_mode
         self.trusted_providers = frozenset(str(p) for p in trusted_providers)
@@ -332,6 +338,25 @@ class AcpExecutionBackend:
                 env.pop(key, None)
         env.update(self.extra_env)
         return env
+
+    def _select_model(self, conn, guard, new, deadline):
+        if not self.select_model or _model_value(new) == self.expected_model:
+            return new
+        opt = next((o for o in new.get("configOptions", []) if isinstance(o, dict)
+                    and o.get("id") == "model" and o.get("category") == "model"), {})
+        if not self.expected_model or not any(isinstance(x, dict) and x.get("value") == self.expected_model
+                                              for x in opt.get("options", [])):
+            raise AcpProtocolError("pinned model not advertised by ACP agent")
+        changed = conn.request("session/set_config_option", {"sessionId": new["sessionId"],
+                               "configId": opt["id"], "value": self.expected_model}, deadline, guard)
+        if _model_value(changed) != self.expected_model:
+            raise AcpProtocolError("ACP model selection was not confirmed")
+        # Retain advertised mode options when an agent sends a partial response.
+        options = {o["id"]: o for o in new.get("configOptions", []) if isinstance(o, dict) and o.get("id")}
+        for o in changed["configOptions"]:
+            if isinstance(o, dict) and o.get("id"):
+                options[o["id"]] = dict(options.get(o["id"], {}), **o)
+        return dict(new, configOptions=list(options.values()))
 
     def _assess(self, new_result: Mapping[str, Any]) -> Tuple[bool, str]:
         """Whether the live session lets us claim read-only, and why not when it doesn't."""
@@ -416,6 +441,7 @@ class AcpExecutionBackend:
             deadline = time.monotonic() + self.probe_timeout_sec
             conn, guard, init, new = self._open(scratch, deadline, guard_holder)
             sid = str(new.get("sessionId") or "")
+            new = self._select_model(conn, guard, new, deadline)
             enforced, why = self._assess(new)
             agent = init.get("agentInfo") if isinstance(init.get("agentInfo"), dict) else {}
             info = {
@@ -486,6 +512,8 @@ class AcpExecutionBackend:
         sid = ""
 
         def result(ok: bool, **kw: Any) -> ProviderCallResult:
+            if not ok and self.on_failure:
+                self.on_failure(kw.get("error", ""))
             guard = guard_holder[0] if guard_holder else None
             if guard is not None:
                 meta["permission_denials"] = guard.denials
@@ -496,6 +524,7 @@ class AcpExecutionBackend:
         try:
             conn, guard, init, new = self._open(cwd, deadline, guard_holder)
             sid = str(new.get("sessionId") or "")
+            new = self._select_model(conn, guard, new, deadline)
             agent = init.get("agentInfo") if isinstance(init.get("agentInfo"), dict) else {}
             meta.update(
                 session_id=sid,
@@ -539,6 +568,12 @@ class AcpExecutionBackend:
             guard.expected_mode = self.read_only_mode
             guard.expected_model = self.expected_model or request.model
             guard.on_chunk = self.on_chunk
+            if self.pre_prompt:
+                self.pre_prompt(self.expected_model)
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled("cancelled")
+            if time.monotonic() >= deadline:
+                raise _Timeout()
             blocks = []
             if request.system_prompt:
                 blocks.append({"type": "text", "text": request.system_prompt})

@@ -1020,6 +1020,8 @@ class App:
             if m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "summary"):
                 return False, {"code": 400, "error": "Only AI replies can be verified."}
             worker = m["role"]
+            if worker.startswith("acp-") and not self.agent_registry.reviewer_family(worker):
+                return False, {"code": 400, "error": "Independent verification is not enabled for this multi-provider route."}
             if reviewer and self._family(reviewer) == self._family(worker):
                 return False, {"code": 400, "error": "Independent reviewer must differ from the message author and provider family."}
             self._claim()
