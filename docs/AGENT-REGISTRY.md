@@ -38,8 +38,7 @@ Example (replace the model with the exact current model reported by the live ACP
 ~~~
 
 Supported manual reviewer IDs: acp-codex, acp-claude, acp-agy, acp-gemini.
-Unknown or multi-provider identities are discovery-only until model/provider identity
-and quota accounting can be enforced. No arbitrary commands or environment variables
+Unknown or multi-provider identities are not eligible for independent verification; selected multi-provider chat routes are described below. No arbitrary commands or environment variables
 are accepted from the browser or this registry file. Keep the file private (chmod 600).
 The configuration is loaded at startup.
 
@@ -86,17 +85,49 @@ ACP chat preview constraints:
   is excluded. ACP replies never automatically trigger native verification, and
   threads with enabled ACP agents or prior ACP messages do not run background native
   memo generation.
-- Activation is still limited to known single-family ACP profiles. Multi-provider
-  profiles, free-model routing and arbitrary executable registration are not yet
-  supported for execution.
+- Selected multi-provider chat routes are supported below; arbitrary executable registration and independent review for unknown model families remain disabled.
 
 The live protocol claims remain trust assumptions, not an OS-level confinement or
 proof that a provider is free. Keep subscriptions and API routes separate.
 
+## Explicit free and API routes
+
+The following local operator-approved profiles can participate in text-only chat:
+
+| Profile | Pool | Exact model syntax |
+|---|---|---|
+| acp-opencode-free | free | openrouter/vendor/model:free |
+| acp-opencode-deepseek | deepseek | deepseek/model |
+| acp-opencode-openrouter | openrouter | openrouter/vendor/model |
+| acp-ori-free | free | openrouter/vendor/model:free |
+| acp-ori-openrouter | openrouter | openrouter/vendor/model |
+
+Use the same approval fields above, add "pool" with the exact pool name and
+"chat_enabled": true. The ACP model must be advertised, and a model selection
+response must confirm the exact ID before prompt submission. The ORI profiles
+invoke its OpenCode harness using the pinned model, not the upstream default.
+Existing local OpenCode credentials can take precedence over ORI's credential.
+No key is copied or stored by AI Group Chat.
+
+The free route checks the public OpenRouter catalog on each invocation; all
+advertised price fields must be zero. Missing data, nonzero prices, unavailable
+models and model negotiation failures stop execution. A detected quota/rate-limit
+failure triggers a shared, process-local 60-second cooldown. This is not a
+remaining-quota meter or a price guarantee for arbitrary local provider overrides.
+No alternate or paid model is selected automatically. The workspace's Free models
+only shortcut selects one approved free profile and switches other participants off.
+Explicit native actions such as blind testing and summarization remain separate.
+Multi-provider profiles cannot independently verify yet.
+
+API pools may be billed. Authentication, billing account and model aliases are
+controlled by the local agent, not authenticated by ACP. Plan mode plus the client
+guard is not an OS sandbox. Only trust known local configurations; the public
+pricing catalog does not prove that an arbitrary local proxy actually honors it.
+
 ## Next slices
 
-1. Negotiate live model/effort settings with an explicit provider and quota identity.
-2. Add exact free-model selection and no-paid-fallback routing for multi-provider harnesses.
+1. Add authenticated account identity, usage tracking and provider quota/budget management.
+2. Add native Goose and Kilo model/provider negotiation after validating their installed protocol variants.
 3. Add persistent sessions and controlled Team MCP delegation.
 4. Add a resource-aware multi-host executor only after local reliability is proven.
 

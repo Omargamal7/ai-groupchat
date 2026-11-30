@@ -88,7 +88,7 @@ for line in sys.stdin:
             "sessionId": "s1",
             "configOptions": [
                 {"id": "provider", "currentValue": SCN.get("provider", "fake-llm")},
-                {"id": "model", "currentValue": "fake-model-1"},
+                {"id": "model", "category": "model", "currentValue": SCN.get("current_model", "fake-model-1"), "options": [{"value": m, "name": m} for m in SCN.get("models", ["fake-model-1"])]},
             ],
         }
         if SCN.get("config_mode"):
@@ -98,7 +98,9 @@ for line in sys.stdin:
             result["modes"] = {"currentModeId": "auto", "availableModes": [{"id": m, "name": m} for m in MODES]}
         reply(mid, result)
     elif method == "session/set_config_option":
-        reply(mid, {"configOptions": [{"id": "mode", "category": "mode", "currentValue": params.get("value")}]})
+        key = params["configId"]
+        value = params["value"] if not SCN.get("reject_model") or key != "model" else SCN.get("current_model", "fake-model-1")
+        reply(mid, {"configOptions": [{"id": key, "category": key, "currentValue": value}]})
     elif method == "session/set_mode":
         if BEHAVIOR == "bad_mode":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params", "data": "no such mode"}})
