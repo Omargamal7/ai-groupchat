@@ -250,6 +250,10 @@ footer{flex:none;padding-top:8px}
 .workspace .chip{max-width:none;grid-column:1/-1;padding:8px;min-height:44px}
 .workspace .chip .av{display:grid}
 .workspace .chip .t{flex:1}
+.workspace .chip.off .t b{text-decoration:none}
+.workspace .chip.off{opacity:.62}
+.workspace-context>summary{cursor:pointer;padding:8px 0;margin:12px 0 4px;border-top:1px solid var(--line)}
+.workspace-context[open]>summary{margin-bottom:8px}
 .workspace .seg{min-height:36px}
 .workspace .brief{border:0;padding:0}
 .workspace .brief .wrap{gap:10px}
@@ -309,15 +313,15 @@ footer{flex:none;padding-top:8px}
   <aside class="sheet workspace" aria-label="Workspace">
     <div class="head"><h2>Workspace</h2><button class="iconbtn" id="closeWorkspace">Done</button></div>
     <div class="content">
-      <div class="workspace-intro"><span>AI Group Chat</span><button class="mini" id="setBtn" title="Settings">Settings</button></div>
+      <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="setBtn" title="Settings">Settings</button></div>
       <div class="sec">Active agents</div>
       <button class="mini" id="freeOnly" hidden>Free models only</button><div class="hint" id="freeOnlyHint" hidden>Choose one approved free agent; turns will not fall back to a paid model.</div>
       <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
-      <div class="sec">Thread context</div>
+      <details class="workspace-context"><summary class="sec">Thread context</summary>
       <div class="brief" id="brief"><div class="wrap">
   <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
   <div class="bl"><label for="steerIn">Steering</label><input id="steerIn" maxlength="1000" placeholder="How the AIs should behave or coordinate right now (optional)" enterkeyhint="done"><button id="steerSave">Save</button><button id="steerClear">Clear</button></div>
-</div></div>
+</div></div></details>
 
       <div class="sec">Team actions</div>
           <div class="actions">
@@ -749,7 +753,7 @@ function compareRow(m){
   return row;
 }
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: open Workspace and tap an agent. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code>, or an enabled ACP agent ID to ask one directly. <b>Keep discussing</b> lets them answer each other (▾ picks how many rounds). <b>Sum up</b> has one AI pull it together. <b>Blind test</b> sends your question to one AI at two settings and hides which is which. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with native agents. ACP preview is text-only.</p></div>';
+  $("list").innerHTML = '<div class="empty"><h2>New conversation</h2><p>Ask the group anything, or choose a specific agent from Workspace.</p><p class="hint">Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code> or an enabled ACP agent ID to address one directly.</p></div>';
 }
 function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
 function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
