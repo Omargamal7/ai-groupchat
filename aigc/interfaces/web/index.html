@@ -369,6 +369,9 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
       <div class="sec">CLIs &amp; sign-in</div>
       <div id="clis"></div>
       <button class="mini" id="healthBtn">Re-check</button>
+      <div class="sec">Local agent discovery (preview)</div>
+      <div class="hint">Executable detection only. Found does not mean authenticated or tested. Optional ACP reviewers require local opt-in.</div>
+      <div id="agentInventory"></div>
 
       <div class="sec">Threads</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="mini" id="newBtn2">New thread</button><a class="mini" id="exportLink" href="#">Export this thread (.md)</a></div>
@@ -969,6 +972,10 @@ const VERIFY_CHOICES = [
 function renderVerifyMenu(){
   const menu = $("verifyMenu"); menu.innerHTML = '<div class="mh">Independent verifier</div>';
   for (const [rev, lbl] of VERIFY_CHOICES) menu.appendChild(menuItem(false, lbl, ()=>verifyMessage(null, rev)));
+  for (const a of ((CFG && CFG.agent_inventory) || []).filter(x=>x.reviewer_enabled)){
+    const item = menuItem(false, "Verify with " + a.name + " (ACP)", ()=>verifyMessage(null, a.id));
+    menu.appendChild(item);
+  }
 }
 async function verifyMessage(seq, reviewer){
   if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
@@ -1242,6 +1249,19 @@ function renderSettings(){
   $("verifyPolicy").value = CFG.verify_policy || "auto";
   $("ver").textContent = "v" + CFG.version;
   $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
+  const inventory = $("agentInventory");
+  inventory.replaceChildren();
+  for (const a of (CFG.agent_inventory || [])){
+    const row = document.createElement("div");
+    row.className = "stat";
+    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "");
+    inventory.appendChild(row);
+  }
+  if (CFG.agent_registry_error){
+    const warning = document.createElement("div");
+    warning.textContent = CFG.agent_registry_error;
+    inventory.appendChild(warning);
+  }
   const box = $("clis"); box.innerHTML = "";
   ["gpt","gemini","claude"].forEach(a=>{
     const meta = CFG.meta[a];

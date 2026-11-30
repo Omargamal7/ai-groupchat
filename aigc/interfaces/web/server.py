@@ -329,8 +329,6 @@ class Handler(BaseHTTPRequestHandler):
             reviewer = body.get("reviewer")
             if reviewer is not None:
                 reviewer = str(reviewer).strip() or None
-            if reviewer is not None and reviewer not in config.AGENT_IDS:
-                return self._send(400, {"error": "reviewer must be gpt, gemini, or claude"})
             ok, res = app.verify_message(seq, reviewer=reviewer)
             if not ok:
                 code = int(res.get("code") or 409) if isinstance(res, dict) else 409

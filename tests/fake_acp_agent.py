@@ -12,6 +12,7 @@ Scenario keys (all optional):
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -88,9 +89,14 @@ for line in sys.stdin:
                 {"id": "model", "currentValue": "fake-model-1"},
             ],
         }
-        if MODES is not None:
+        if SCN.get("config_mode"):
+            result["configOptions"].append({"id": "mode", "category": "mode", "currentValue": "auto",
+                                            "options": [{"value": m, "name": m} for m in MODES]})
+        elif MODES is not None:
             result["modes"] = {"currentModeId": "auto", "availableModes": [{"id": m, "name": m} for m in MODES]}
         reply(mid, result)
+    elif method == "session/set_config_option":
+        reply(mid, {"configOptions": [{"id": "mode", "category": "mode", "currentValue": params.get("value")}]})
     elif method == "session/set_mode":
         if BEHAVIOR == "bad_mode":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params", "data": "no such mode"}})
@@ -122,6 +128,13 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": 9002, "method": "fs/read_text_file", "params": {"sessionId": sid, "path": "/etc/hostname"}})
             wait_response(9002)
             chunks(sid)
+            reply(mid, {"stopReason": "end_turn"})
+        elif BEHAVIOR == "review_approve":
+            text = "\n".join(x.get("text", "") for x in params["prompt"])
+            digest = re.search(r'"artifact_manifest_sha256"\s*:\s*"([0-9a-f]{64})"', text)
+            verdict = dict(schema_version=1, artifact_manifest_sha256=digest.group(1) if digest else "",
+                           verdict="approve", findings=[], checks=["Checked"])
+            update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": json.dumps(verdict)})
             reply(mid, {"stopReason": "end_turn"})
         elif BEHAVIOR == "hang":
             time.sleep(3600)  # ignores session/cancel on purpose
