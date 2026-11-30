@@ -257,3 +257,5 @@ The server binds to loopback by default. Binding to a LAN address (for example -
 The Android client saves local authenticated downloads through the system document picker; it does not send bearer URLs to DownloadManager or external browsers. This requires rebuilding the native app.
 
 Run the isolated regression suite with python -m unittest discover -s tests -t . -v (Node.js is needed for renderer regression tests). CI tests Python 3.9 and 3.14 with fake providers, not subscription logins.
+
+- [Conversation modes and bounded team orchestration](docs/CONVERSATION-MODES.md)

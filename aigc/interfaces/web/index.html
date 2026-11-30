@@ -281,6 +281,15 @@ footer{flex:none;padding-top:8px}
  .clip{width:38px}
  .send{padding:0 13px}
 }
+.conv-modes{display:grid;gap:8px;margin:12px 0}
+.conv-choice{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:transparent;text-align:left;display:flex;flex-direction:column;gap:3px}
+.conv-choice.chosen{border-color:var(--accent);background:var(--soft)}
+.conv-choice small{color:var(--muted)}
+#convFields .switch{padding:6px 0} #convSave{margin:14px 0;width:100%}
+.team-activity{margin-top:10px;border-top:1px solid var(--line);padding-top:7px;color:var(--muted);font-size:12px}
+.team-activity summary{cursor:pointer;font-weight:650}
+.team-stage{margin-top:8px;font-weight:650;text-transform:capitalize}
+.team-stage-result{white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;padding:5px;background:var(--soft);border-radius:7px}
 </style>
 </head>
 <body>
@@ -288,7 +297,7 @@ footer{flex:none;padding-top:8px}
   <button class="iconbtn nav-toggle" id="workspaceBtn" aria-label="Open workspace" aria-expanded="false" title="Workspace"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
   <h1 id="title">AI Group Chat<small id="subtitle">Local agents</small></h1>
   <button class="iconbtn" id="searchBtn" title="Search all threads" aria-label="Search all threads"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
-  <button class="iconbtn" id="newBtn" title="New thread with the same lineup">New</button>
+  <button class="iconbtn" id="newBtn" title="Choose how to start a new conversation">New</button>
 
 </header>
 <main id="main"><div class="wrap" id="list"></div><div class="wrap"><div class="typing" id="typing"></div></div></main>
@@ -314,6 +323,9 @@ footer{flex:none;padding-top:8px}
     <div class="head"><h2>Workspace</h2><button class="iconbtn" id="closeWorkspace">Done</button></div>
     <div class="content">
       <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="setBtn" title="Settings">Settings</button></div>
+      <div class="sec">Conversation mode</div>
+      <button class="mini" id="conversationModeBtn">Change mode</button>
+      <div class="hint" id="conversationModeInfo"></div>
       <div class="sec">Active agents</div>
       <button class="mini" id="freeOnly" hidden>Free models only</button><div class="hint" id="freeOnlyHint" hidden>Choose one approved free agent; turns will not fall back to a paid model.</div>
       <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
@@ -563,6 +575,19 @@ function addMsg(m){
   if (m.kind === "error") body.textContent = m.text;
   else if (!(isUser && m.text === "(attachments)" && (m.attachments||[]).length)) body.innerHTML = md(m.text);
   b.appendChild(body);
+  if (meta.team_run){
+    const det=document.createElement("details"); det.className="team-activity";
+    const sum=document.createElement("summary");
+    sum.textContent="Team activity · "+(meta.team_calls||0)+" calls"+(meta.team_verified?" · reviewed":"");
+    det.appendChild(sum);
+    for (const event of (meta.team_activity||[])){
+      const heading=document.createElement("div"); heading.className="team-stage";
+      heading.textContent=event.role+" · "+(NAMES[event.agent]||event.agent)+" · "+event.status;
+      const result=document.createElement("div"); result.className="team-stage-result"; result.textContent=event.text||"";
+      det.append(heading,result);
+    }
+    b.appendChild(det);
+  }
   if (isUser && meta.blind_test){ const t=document.createElement("div"); t.style.cssText="font-size:11.5px;opacity:.7;margin-top:4px"; t.textContent="Blind test · " + (NAMES[meta.blind_test]||meta.blind_test); b.appendChild(t); }
   if ((m.attachments||[]).length){
     const box = document.createElement("div"); box.className = "atts";
@@ -582,7 +607,7 @@ function addMsg(m){
     const vbtn = document.createElement("button"); vbtn.textContent = "verify"; vbtn.title = "Independently verify this reply";
     vbtn.onclick = ()=>verifyMessage(m.seq, null); tools.appendChild(vbtn);
   }
-  if (!isUser && !meta.retrying && ["msg","error","summary"].includes(m.kind)){
+  if (!isUser && !meta.retrying && !meta.team_run && ["msg","error","summary"].includes(m.kind)){
     const r = document.createElement("button"); r.textContent = "↻"; r.title = "Retry: ask " + (NAMES[m.role]||m.role) + " again, optionally with another model or effort";
     r.onclick = ()=>openRetry(m); tools.appendChild(r);
   }
@@ -779,8 +804,11 @@ function setBusy(b){
   const wasBusy = busy;
   busy = b;
   $("stopBtn").style.display = b ? "" : "none";
-  $("freeOnly").disabled = b || !!(PANEL && PANEL.full);
+  $("freeOnly").disabled = b || !!(PANEL && (PANEL.full || PANEL.conversation_mode === "team"));
+  $("conversationModeBtn").disabled = b;
   for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","cmpBtn","sendBtn","newBtn"]) $(id).disabled = b;
+  if (PANEL && PANEL.conversation_mode === "team") for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","cmpBtn","clipBtn"]) $(id).disabled = true;
+  else $("clipBtn").disabled = b;
   if (b){ closeMenus(); if (!wasBusy && innerWidth < 900 && $("workspaceRoot").classList.contains("open")) closeWorkspace(); }
 }
 
@@ -837,13 +865,18 @@ function renderLineup(){
   const box = $("lineup"); box.innerHTML = "";
   const free = ((CFG && CFG.agent_inventory) || []).filter(a=>a.pool === "free" && a.chat_enabled && a.found && PANEL.agents[a.id]);
   $("freeOnly").hidden = !free.length; $("freeOnlyHint").hidden = !free.length;
-  $("freeOnly").disabled = busy || !!PANEL.full;
+  $("freeOnly").disabled = busy || !!PANEL.full || PANEL.conversation_mode === "team";
   $("freeOnly").onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{enabled:free[0].id===a}]))});
+  const teamMode = PANEL.conversation_mode === "team";
+  const activeCount = PANEL.order.filter(a=>PANEL.agents[a].enabled).length;
+  $("conversationModeBtn").textContent = teamMode ? "Orchestrated workspace" : activeCount === 1 ? "Individual chat" : "AI Group Chat";
+  $("conversationModeInfo").textContent = teamMode ? "Orchestrator: "+(NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator)+" · Coordinator: "+(NAMES[PANEL.team.coordinator]||PANEL.team.coordinator) : "Add or remove participants at any time.";
   const modes = PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>PANEL.agents[a].mode);
   const allMode = modes.every(m=>m===modes[0]) ? modes[0] : "mixed";
   const seg = document.createElement("div"); seg.className = "seg"; seg.title = "Normal = chat assistants like the web/desktop apps · CLI = coding agents";
   for (const [val, lbl] of [["normal","Normal"],["cli","CLI"]]){
     const b = document.createElement("button"); b.textContent = lbl; if (allMode === val) b.className = "on";
+    b.disabled = teamMode || busy;
     b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>[a,{mode:val}]))});
     seg.appendChild(b);
   }
@@ -852,6 +885,7 @@ function renderLineup(){
   fa.textContent = PANEL.full ? "Full access" : "Read-only";
   fa.title = "Full access lets native AIs run commands and edit files. ACP agents must be switched off first.";
   fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
+  fa.disabled = teamMode || busy;
   box.appendChild(fa);
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
@@ -863,8 +897,8 @@ function renderLineup(){
     btn.onclick = ()=>openPicker(a);
     box.appendChild(btn);
   });
-  $("subtitle").textContent = PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a] || a).join(" · ") || "No active agents";
-  $("input").placeholder = "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
+  $("subtitle").textContent = teamMode ? "Orchestrated · " + (NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator) : PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a] || a).join(" · ") || "No active agents";
+  $("input").placeholder = teamMode ? "Ask the orchestrator…" : "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
   $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
 }
 /* ---------- Goal / Steering (per thread) ---------- */
@@ -1406,9 +1440,45 @@ async function loadChats(){
     }
   }catch(e){}
 }
-async function newChat(){
-  try{ await api("POST", "/api/new", {}); closeSheet(); closeWorkspace(); kick(); }catch(e){ toast("Can't start a new thread while the AIs are replying."); }
+function conversationDialog(isNew){
+  if (!PANEL || busy) return;
+  const ids=PANEL.order.slice(), current=PANEL.team||{};
+  const active=ids.filter(a=>PANEL.agents[a].enabled);
+  let selected=isNew?[active[0]||ids[0]]:active.slice();
+  let chosen=isNew?"single":PANEL.conversation_mode==="team"?"team":selected.length===1?"single":"group";
+  let roles={orchestrator:current.orchestrator||ids[0],coordinator:current.coordinator||ids[1]||ids[0],
+             executors:(current.executors||[]).length?current.executors.slice():[ids[2]||ids[0]],
+             verifier:current.verifier||"",policy:current.policy||"adaptive",instructions:{...(current.instructions||{})}};
+  const options=(value,empty=false)=>(empty?'<option value="">None</option>':"")+ids.map(a=>'<option value="'+esc(a)+'"'+(a===value?" selected":"")+'>'+esc(NAMES[a]||a)+'</option>').join("");
+  openDlg(isNew?"New conversation":"Conversation mode",'<div id="convSetup"></div>');
+  function render(){
+    const box=$("convSetup");
+    box.innerHTML='<div class="conv-modes">'+[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants"],["team","Orchestrated workspace","Plan, delegate, synthesize"]].map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div><div id="convFields"></div><button class="send" id="convSave">'+(isNew?"Start conversation":"Apply mode")+'</button>';
+    box.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{chosen=b.dataset.mode;if(chosen==="single") selected=[selected[0]||ids[0]];render();});
+    const fields=$("convFields");
+    if(chosen!=="team"){
+      fields.innerHTML='<div class="sec">Participants</div>'+ids.map(a=>'<label class="switch"><input type="'+(chosen==="single"?"radio":"checkbox")+'" name="convAgent" value="'+esc(a)+'" '+(selected.includes(a)?"checked":"")+'> '+esc(NAMES[a]||a)+'</label>').join("");
+      fields.querySelectorAll("input").forEach(el=>el.onchange=()=>{selected=chosen==="single"?[el.value]:ids.filter(a=>[...fields.querySelectorAll("input:checked")].some(x=>x.value===a));});
+    }else{
+      fields.innerHTML='<div class="field"><label>Orchestrator</label><select id="cvOrch">'+options(roles.orchestrator)+'</select></div><div class="field"><label>Coordinator</label><select id="cvCoord">'+options(roles.coordinator)+'</select></div><div class="sec">Executors</div>'+ids.map(a=>'<label class="switch"><input type="checkbox" name="cvExec" value="'+esc(a)+'" '+(roles.executors.includes(a)?"checked":"")+'> '+esc(NAMES[a]||a)+'</label>').join("")+'<div class="field"><label>Independent verifier (optional)</label><select id="cvVerify">'+options(roles.verifier,true)+'</select></div><div class="field"><label>Execution policy</label><select id="cvPolicy"><option value="adaptive">Adaptive</option><option value="always">Always delegate</option></select></div><details><summary>Role instructions</summary>'+["orchestrator","coordinator","executor","verifier"].map(k=>'<div class="field"><label>'+k+'</label><textarea rows="3" maxlength="2000" data-role="'+k+'" placeholder="Use default role instructions">'+esc(roles.instructions[k]||"")+'</textarea></div>').join("")+'</details><p class="hint">Text-only preview. Up to three tasks, seven calls. No automatic agent fallback. Each selected route may consume its own quota.</p>';
+      $("cvPolicy").value=roles.policy;
+      for(const [id,k] of [["cvOrch","orchestrator"],["cvCoord","coordinator"],["cvVerify","verifier"],["cvPolicy","policy"]]) $(id).onchange=e=>roles[k]=e.target.value;
+      fields.querySelectorAll("[name=cvExec]").forEach(el=>el.onchange=()=>roles.executors=[...fields.querySelectorAll("[name=cvExec]:checked")].map(x=>x.value));
+      fields.querySelectorAll("[data-role]").forEach(el=>el.oninput=()=>{if(el.value.trim())roles.instructions[el.dataset.role]=el.value;else delete roles.instructions[el.dataset.role];});
+    }
+    $("convSave").onclick=async()=>{
+      const participants=chosen==="team"?[...new Set([roles.orchestrator,roles.coordinator,...roles.executors,roles.verifier].filter(Boolean))]:selected;
+      if(!participants.length||(chosen==="group"&&participants.length<2)||(chosen==="team"&&!roles.executors.length)){toast("Choose the required participants.");return;}
+      $("convSave").disabled=true;
+      try{
+        const d=await api("POST",isNew?"/api/new":"/api/panel",{conversation_mode:chosen==="team"?"team":"direct",participants,team:roles});
+        if(d.panel){PANEL=d.panel;renderLineup();} closeDlg();closeSheet();closeWorkspace();kick();
+      }catch(e){toast(e.message);if($("convSave"))$("convSave").disabled=false;}
+    };
+  }
+  render();
 }
+function newChat(){ conversationDialog(true); }
 
 /* ---------- wire up ---------- */
 async function init(){
@@ -1434,7 +1504,7 @@ async function init(){
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
   $("workspaceBtn").onclick = ()=> $("workspaceRoot").classList.contains("open") ? closeWorkspace() : openWorkspace(); $("closeWorkspace").onclick=closeWorkspace; $("workspaceScrim").onclick=closeWorkspace;
   $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
-  $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat;
+  $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat; $("conversationModeBtn").onclick=()=>conversationDialog(false);
   $("healthBtn").onclick = ()=>{ CFG.health_busy = true; renderSettings(); checkHealth(); };
   $("userName").onchange = e=>saveCfg({user_name:e.target.value});
   $("memOn").onchange = e=>saveCfg({memory_on:e.target.checked});
