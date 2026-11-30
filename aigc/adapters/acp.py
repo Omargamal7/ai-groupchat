@@ -31,7 +31,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from aigc.core.budget import Blocked
+from aigc.core.budget import Blocked, Cancelled
+from aigc.adapters.runner import child_env
 from aigc.core.contracts import ExecutionBackend, ProviderCallRequest, ProviderCallResult, ProviderCapabilities
 
 ACP_PROTOCOL_VERSION = 1
@@ -56,7 +57,10 @@ class _Violation(Exception):
 class _AcpConnection:
     """One agent subprocess speaking newline-delimited JSON-RPC 2.0 on stdin/stdout."""
 
-    def __init__(self, argv: Sequence[str], cwd: str, env: Mapping[str, str]) -> None:
+    def __init__(self, argv: Sequence[str], cwd: str, env: Mapping[str, str], cancel=None) -> None:
+        self.cancel = cancel
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled")
         self.proc = subprocess.Popen(
             list(argv),
             cwd=cwd,
@@ -116,13 +120,15 @@ class _AcpConnection:
         rid = next(self._ids)
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": dict(params)})
         while True:
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled("cancelled")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise _Timeout()
             try:
-                kind, payload = self._inbox.get(timeout=left)
+                kind, payload = self._inbox.get(timeout=min(left, 0.1) if self.cancel is not None else left)
             except queue.Empty:
-                raise _Timeout()
+                continue
             if kind == "eof":
                 hint = self.stderr_hint()
                 raise AcpProtocolError("agent exited" + (f" ({hint})" if hint else ""))
@@ -155,7 +161,7 @@ class _AcpConnection:
         self.kill()
 
     def kill(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc.pid > 1:
             try:
                 if self.proc.pid > 1:
                     os.killpg(self.proc.pid, signal.SIGKILL)  # start_new_session: pgid == pid
@@ -230,10 +236,26 @@ def _option_value(config_options: Any, option_id: str) -> str:
     return ""
 
 
+def _mode_option(new_result: Mapping[str, Any]) -> Mapping[str, Any]:
+    return next((o for o in (new_result.get("configOptions") or [])
+                 if isinstance(o, dict) and o.get("category") == "mode" and o.get("id")), {})
+
+
 def _advertised_modes(new_result: Mapping[str, Any]) -> List[str]:
     modes = new_result.get("modes")
     avail = modes.get("availableModes") if isinstance(modes, dict) else None
-    return [str(m.get("id")) for m in avail if isinstance(m, dict) and m.get("id")] if isinstance(avail, list) else []
+    if isinstance(avail, list) and avail:
+        return [str(m["id"]) for m in avail if isinstance(m, dict) and m.get("id")]
+    return [str(m["value"]) for m in _mode_option(new_result).get("options", [])
+            if isinstance(m, dict) and m.get("value")]
+
+
+def _model_value(new_result: Mapping[str, Any]) -> str:
+    model = _option_value(new_result.get("configOptions"), "model")
+    if model:
+        return model
+    models = new_result.get("models") or {}
+    return str(models.get("currentModelId") or "") if isinstance(models, dict) else ""
 
 
 def resolve_binary(name: str, override: str = "", extra_dirs: Iterable[str] = ()) -> str:
@@ -264,10 +286,14 @@ class AcpExecutionBackend:
         extra_env: Optional[Mapping[str, str]] = None,
         probe_timeout_sec: float = 20.0,
         probe_ttl_sec: float = PROBE_TTL_SEC,
+        cancel=None,
+        expected_model: str = "",
     ) -> None:
         if not command or not str(command[0]):
             raise ValueError("command must name the agent executable")
         self.aid = aid
+        self.cancel = cancel
+        self.expected_model = expected_model
         self.command = [str(c) for c in command]
         self.read_only_mode = read_only_mode
         self.trusted_providers = frozenset(str(p) for p in trusted_providers)
@@ -281,13 +307,18 @@ class AcpExecutionBackend:
     # -- helpers
 
     def _env(self) -> Dict[str, str]:
-        env = dict(os.environ)
+        env = child_env(self.aid)
+        for key in list(env):
+            if key.endswith(("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN")):
+                env.pop(key, None)
         env.update(self.extra_env)
         return env
 
     def _assess(self, new_result: Mapping[str, Any]) -> Tuple[bool, str]:
         """Whether the live session lets us claim read-only, and why not when it doesn't."""
         provider = _option_value(new_result.get("configOptions"), self.provider_option)
+        if self.expected_model and _model_value(new_result) != self.expected_model:
+            return False, "configured model does not match the live ACP session"
         if not self.trusted_providers:
             return False, "read-only not claimed: no trusted_providers configured for this agent"
         if ANY_PROVIDER not in self.trusted_providers and provider not in self.trusted_providers:
@@ -297,7 +328,7 @@ class AcpExecutionBackend:
         return True, ""
 
     def _open(self, cwd: str, deadline: float, guard_holder: List[_Guard]) -> Tuple[_AcpConnection, _Guard, Dict[str, Any], Dict[str, Any]]:
-        conn = _AcpConnection(self.command, cwd, self._env())
+        conn = _AcpConnection(self.command, cwd, self._env(), self.cancel)
         guard = _Guard(conn)
         guard_holder.append(guard)
         try:
@@ -311,7 +342,11 @@ class AcpExecutionBackend:
                 deadline,
                 guard,
             )
+            if init.get("protocolVersion") != ACP_PROTOCOL_VERSION:
+                raise AcpProtocolError("unsupported ACP protocol version")
             new = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, deadline, guard)
+            if not new.get("sessionId"):
+                raise AcpProtocolError("agent did not return a session ID")
         except BaseException:
             conn.kill()
             raise
@@ -333,6 +368,8 @@ class AcpExecutionBackend:
     def probe(self, force: bool = False) -> Tuple[ProviderCapabilities, Dict[str, Any]]:
         """Handshake (no model call): capabilities plus what the agent reported. Cached briefly."""
         with self._probe_lock:
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled("cancelled")
             now = time.monotonic()
             if not force and self._probe_cache and now - self._probe_cache[0] < self.probe_ttl_sec:
                 return self._probe_cache[1], dict(self._probe_cache[2])
@@ -446,14 +483,30 @@ class AcpExecutionBackend:
                 agent=f"{agent.get('name', '')} {agent.get('version', '')}".strip(),
                 provider=_option_value(new.get("configOptions"), self.provider_option),
             )
-            model = _option_value(new.get("configOptions"), "model")
+            model = _model_value(new)
             meta["model_version"] = model or meta["agent"]
 
+            if request.model and model != request.model:
+                raise Blocked("requested model does not match the live ACP session")
+            if request.effort:
+                raise Blocked("ACP effort overrides are not supported yet")
             enforced, why = self._assess(new)
             if request.require_read_only and not enforced:
                 raise Blocked(f"read-only execution required for {request.aid}: {why}")
             if self.read_only_mode in _advertised_modes(new):
-                conn.request("session/set_mode", {"sessionId": sid, "modeId": self.read_only_mode}, deadline, guard)
+                modes = new.get("modes") or {}
+                legacy = isinstance(modes, dict) and any(
+                    isinstance(m, dict) and m.get("id") == self.read_only_mode
+                    for m in modes.get("availableModes", []))
+                if legacy:
+                    conn.request("session/set_mode", {"sessionId": sid, "modeId": self.read_only_mode}, deadline, guard)
+                else:
+                    option = _mode_option(new)
+                    changed = conn.request("session/set_config_option",
+                                           {"sessionId": sid, "configId": option["id"],
+                                            "value": self.read_only_mode}, deadline, guard)
+                    if _option_value(changed.get("configOptions"), option["id"]) != self.read_only_mode:
+                        raise AcpProtocolError("ACP mode configuration was not confirmed")
                 if guard.mode and guard.mode != self.read_only_mode:
                     raise AcpProtocolError(f"agent switched to mode {guard.mode!r}, not {self.read_only_mode!r}")
                 meta["mode"] = self.read_only_mode
@@ -492,7 +545,10 @@ class AcpExecutionBackend:
             return result(False, error=f"could not run {self.command[0]}: {e}")
         finally:
             if conn is not None:
-                conn.terminate(grace=2.0)
+                if self.cancel is not None and self.cancel.is_set():
+                    conn.kill()
+                else:
+                    conn.terminate(grace=2.0)
             if own_cwd:
                 shutil.rmtree(cwd, ignore_errors=True)
 

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from aigc import config
 from aigc.adapters import catalog
+from aigc.adapters.registry import AgentRegistry
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
 from aigc.execution.workspaces import diff_snapshots, files_note, snapshot_dir
@@ -53,6 +54,7 @@ class App:
             d.mkdir(parents=True, exist_ok=True)
         write_support_files()
         self.cfg = config.load_config()
+        self.agent_registry = AgentRegistry(config.APP_DIR / "agents.json")
         self.runner = Runner()
         self.bg_runner = Runner()   # background jobs (thread summaries); Stop doesn't touch them
         self.state_lock = threading.Lock()
@@ -721,6 +723,8 @@ class App:
             meta=config.AGENT_META,
             health=self.health,
             health_busy=self.health_busy,
+            agent_inventory=self.agent_registry.inventory(),
+            agent_registry_error=self.agent_registry.error,
             version=config.VERSION,
             orchestration_enabled=config.is_orchestration_enabled(self.cfg),
             verify_policy=self.cfg.get("verify_policy", "auto"),
@@ -762,7 +766,7 @@ class App:
             self.cfg = candidate
 
     # -- v1.8 orchestration / independent verification
-    def _build_orchestrator(self, panel: Dict[str, Any], cwd: Path):
+    def _build_orchestrator(self, panel: Dict[str, Any], cwd: Path, acp_reviewer=None):
         from aigc.adapters.capabilities import AdapterExecutionBackend
         from aigc.core.experience import Experience
         from aigc.core.orchestrator import Orchestrator
@@ -788,6 +792,8 @@ class App:
         }
         b_kwargs = {k: v for k, v in avail.items() if k in b_params}
         backend = AdapterExecutionBackend(**b_kwargs)
+        if acp_reviewer:
+            backend = self.agent_registry.compose(backend, acp_reviewer, self.runner.cancel)
         # Domain checks are opt-in; with none selected validators stays None so the defaults are unchanged.
         validators = None
         selected = config.normalize_domain_checks(self.cfg.get("domain_checks"))
@@ -856,7 +862,7 @@ class App:
                 task = chat.goal or draft[:500] or "Verify AI response"
             criteria = chat.steering or chat.goal or ""
             cwd = config.WORK_DIR
-            if panel.get("workdir") and any(panel["agents"][a].get("mode") == "cli" for a in enabled):
+            if panel.get("workdir") and any(panel["agents"].get(a, {}).get("mode") == "cli" for a in enabled):
                 cand = Path(os.path.expanduser(panel["workdir"]))
                 if cand.is_dir():
                     cwd = cand
@@ -903,8 +909,9 @@ class App:
             return False, {"code": 503, "error": "orchestration disabled"}
         if reviewer is not None:
             reviewer = str(reviewer).strip() or None
-        if reviewer is not None and reviewer not in config.AGENT_IDS:
-            return False, {"code": 400, "error": "reviewer must be gpt, gemini, or claude"}
+        acp_reviewer = reviewer if reviewer in self.agent_registry.reviewer_ids() else None
+        if reviewer is not None and reviewer not in config.AGENT_IDS and not acp_reviewer:
+            return False, {"code": 400, "error": "Reviewer is not registered or enabled."}
 
         with self.state_lock:
             if self.busy:
@@ -915,8 +922,8 @@ class App:
             if m.get("role") not in config.AGENT_IDS or m.get("kind") not in ("msg", "summary"):
                 return False, {"code": 400, "error": "Only AI replies can be verified."}
             worker = m["role"]
-            if reviewer and reviewer == worker:
-                return False, {"code": 400, "error": "Independent reviewer must differ from the message author."}
+            if reviewer and (reviewer == worker or (acp_reviewer and self.agent_registry.reviewer_family(reviewer) == worker)):
+                return False, {"code": 400, "error": "Independent reviewer must differ from the message author and provider family."}
             self._claim()
             self.job = f"Verifying #{seq}"
             chat = self.chat
@@ -927,7 +934,10 @@ class App:
             enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
             if worker not in enabled:
                 enabled.append(worker)
-            if reviewer and reviewer not in enabled:
+            if acp_reviewer:
+                # Explicit ACP selection is never allowed to fall back to a paid/native reviewer.
+                enabled = [worker, reviewer]
+            elif reviewer and reviewer not in enabled:
                 enabled.append(reviewer)
             task = next(
                 (x.get("text") or "" for x in reversed(history) if x.get("role") == "user" and x.get("text")),
@@ -937,7 +947,7 @@ class App:
                 task = chat.goal or draft[:500] or "Verify AI response"
             criteria = chat.steering or chat.goal or ""
             cwd = config.WORK_DIR
-            if panel.get("workdir") and any(panel["agents"][a].get("mode") == "cli" for a in enabled):
+            if panel.get("workdir") and any(panel["agents"].get(a, {}).get("mode") == "cli" for a in enabled):
                 cand = Path(os.path.expanduser(panel["workdir"]))
                 if cand.is_dir():
                     cwd = cand
@@ -946,7 +956,7 @@ class App:
         try:
             from aigc.core.budget import Blocked
 
-            orch = self._build_orchestrator(panel, cwd)
+            orch = self._build_orchestrator(panel, config.WORK_DIR, acp_reviewer) if acp_reviewer else self._build_orchestrator(panel, cwd)
             res = orch.run(
                 task=task,
                 enabled=enabled,
