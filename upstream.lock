@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-11-28T02:41:00Z",
+  "project": "ai-groupchat",
+  "target_version": "1.8.0",
+  "local_upstreams": {
+    "arena-plurilog": {
+      "path": "/data/data/com.termux/files/home/arena-plurilog",
+      "license": "Unlicensed (local user-authored; no LICENSE file)",
+      "files": {
+        "ctl.py": {
+          "sha256": "f3b2ddfeaff70832d462e49b467b9f865a11dbe7daae400dd741e36b5e9b092c",
+          "lines": 545
+        },
+        "test_ctl.py": {
+          "sha256": "b1edbb7e03876611943bd032faf3cf762befc0c578298fda7111a7f739018c7e",
+          "lines": 245
+        }
+      },
+      "patterns_extracted": [
+        "Blocked exception and Budget call/deadline tracking",
+        "sha/canonical null-byte-delimited SHA-256 and deterministic JSON",
+        "artifact_manifest (symlink rejection, 50 files / 512 KiB limit) and binding verification",
+        "verdict_schema and strict parse_verdict 5-field validation",
+        "DATA-<hex> / END-DATA-<hex> anti-injection review_prompt fence",
+        "Claude --strict-mcp-config --mcp-config '{\"mcpServers\":{}}' --disable-slash-commands and Codex --sandbox read-only"
+      ]
+    },
+    "orchestrator": {
+      "path": "/data/data/com.termux/files/home/orchestrator",
+      "license": "Unlicensed (local user-authored; no LICENSE file)",
+      "files": {
+        "orctl.py": {
+          "sha256": "691e4d4de30d3ea198cdf0a4868abdfc0ab179334d8b056e9f74b20a9bc8c012",
+          "lines": 414
+        }
+      },
+      "patterns_extracted": [
+        "classify task categories and RISK_RE confirmation/risk keyword matching",
+        "mark_unhealthy cooldown duration parsing (Resets in XhYmZs + 60s, 12h quota, 900s error)",
+        "category preference ordering and reviewer fallback on provider failure",
+        "usage token normalization across claude/gemini/codex payloads"
+      ]
+    }
+  },
+  "submodules": {
+    "imports/AionUi": {
+      "url": "https://github.com/iOfficeAI/AionUi.git",
+      "commit": "e108b6b56b1a6eb99a00904878d0582f657b2908",
+      "license": "Apache-2.0",
+      "patterns_extracted": [
+        "Unified multi-agent CLI adapter abstraction (codex, claude, agy)",
+        "Token-gated local WebUI shell separated from core orchestration engine"
+      ]
+    },
+    "imports/goose": {
+      "url": "https://github.com/aaif-goose/goose.git",
+      "commit": "03a343f9fe309a2c2cfe63a5561cbfe9ab38762e",
+      "license": "Apache-2.0",
+      "patterns_extracted": [
+        "Protocol-decoupled core contracts (ExecutionBackend, ProviderAdapter, RouterContract)",
+        "Explicit state machine and multi-stage permission/verification pipeline"
+      ]
+    },
+    "imports/hermes-agent": {
+      "url": "https://github.com/NousResearch/hermes-agent.git",
+      "commit": "2506f5b0a4d310b96ec2eb6f2de4ea7349ba4d15",
+      "license": "MIT",
+      "patterns_extracted": [
+        "Closed-loop JSONL experience tracking",
+        "Private local state directory and file permissions (0o700 / 0o600)"
+      ]
+    },
+    "imports/orchestration-research": {
+      "url": "https://github.com/Omargamal7/orchestration-research.git",
+      "commit": "ecde710d314ef6ae436c442a6758e7ece27a4894",
+      "license": "Unlicensed (no LICENSE file; user-authored)",
+      "patterns_extracted": [
+        "Arena/ORCTL verification separation and SHA-256 verdict binding",
+        "Distinct subscription quota-pool discipline and Termux CLI inventory"
+      ]
+    }
+  }
+}

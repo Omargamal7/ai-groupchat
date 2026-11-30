@@ -125,7 +125,9 @@ public class WaitService extends Service {
     private JSONObject fetchState() {
         HttpURLConnection c = null;
         try {
+            if (!ServerIdentity.verify(MainActivity.SERVER, token)) return null;
             c = (HttpURLConnection) new URL(MainActivity.SERVER + "api/state?since=2147483647").openConnection();
+            c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(2000);
             c.setReadTimeout(5000);
             c.setRequestProperty("X-Token", token);

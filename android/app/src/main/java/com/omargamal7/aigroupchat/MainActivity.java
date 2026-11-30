@@ -2,7 +2,6 @@ package com.omargamal7.aigroupchat;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.DownloadManager;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -14,7 +13,6 @@ import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
@@ -71,6 +69,7 @@ public class MainActivity extends Activity {
     static final int REQ_PERMISSION = 1;
     static final int REQ_FILES = 2;
     static final int REQ_NOTIFY = 3;
+    static final int REQ_SAVE_DOCUMENT = 4;
     static final long LAUNCH_TIMEOUT_MS = 30_000;
     static final int MAX_AUTO_RETRIES = 2;
     static final int MAX_UPLOAD = 25 * 1024 * 1024;   // same limit as the server
@@ -91,6 +90,7 @@ public class MainActivity extends Activity {
     private TextView message;
     private LinearLayout buttons;
     private ValueCallback<Uri[]> pendingFiles;
+    private PendingDownload pendingDownload;
 
     private String chatUrl;          // last URL (with token) printed by launch.sh
     private boolean pageLoaded;      // the WebView currently shows a working chat page
@@ -154,7 +154,7 @@ public class MainActivity extends Activity {
     /** Show the chat: load the saved URL at once if the server answers, otherwise start it. */
     private void connect() {
         io.execute(() -> {
-            boolean up = serverUp();
+            boolean up = serverUp(chatUrl);
             ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (up && chatUrl != null) {
@@ -171,7 +171,7 @@ public class MainActivity extends Activity {
     /** Back from the background: if the server died meanwhile, bring it back and reload. */
     private void checkStillUp() {
         io.execute(() -> {
-            boolean up = serverUp();
+            boolean up = serverUp(chatUrl);
             if (!up) ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 pageLoaded = false;
@@ -239,10 +239,21 @@ public class MainActivity extends Activity {
             if (line.startsWith("http://127.0.0.1:") && line.contains("?t=") && !line.endsWith("?t=")) url = line;
         }
         if (url != null) {
-            boolean changed = !url.equals(chatUrl);
-            chatUrl = url;
-            prefs.edit().putString("chat_url", url).apply();
-            if (!pageLoaded || changed) showChat(url);
+            final String candidate = url;
+            io.execute(() -> {
+                boolean trusted = serverUp(candidate);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (!trusted) {
+                        showStatus("Local server identity could not be verified. Restart the trusted server.", true);
+                        return;
+                    }
+                    boolean changed = !candidate.equals(chatUrl);
+                    chatUrl = candidate;
+                    prefs.edit().putString("chat_url", candidate).apply();
+                    if (!pageLoaded || changed) showChat(candidate);
+                });
+            });
             return;
         }
         if (quiet && pageLoaded) return;   // background check failed but the page works: leave it
@@ -254,20 +265,13 @@ public class MainActivity extends Activity {
         return s != null && !s.trim().isEmpty();
     }
 
-    /** True if anything answers on the server port. Call off the main thread. */
-    private static boolean serverUp() {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(SERVER).openConnection();
-            c.setConnectTimeout(1500);
-            c.setReadTimeout(3000);
-            c.setUseCaches(false);
-            return c.getResponseCode() > 0;
-        } catch (Exception e) {
-            return false;
-        } finally {
-            if (c != null) c.disconnect();
-        }
+    /** Verify the listener before loading a token-bearing URL. Call off the main thread. */
+    private static boolean serverUp(String url) {
+        if (url == null) return false;
+        Uri uri = Uri.parse(url);
+        if (!"http".equals(uri.getScheme()) || !"127.0.0.1".equals(uri.getHost())
+                || uri.getPort() != 8765) return false;
+        return ServerIdentity.verify(SERVER, uri.getQueryParameter("t"));
     }
 
     @Override
@@ -359,23 +363,82 @@ public class MainActivity extends Activity {
         showStatus(getString(R.string.starting), false);
     }
 
-    /** Exports and non-inline attachments: save them to Downloads. */
+    private static final class PendingDownload {
+        final String url, token;
+        PendingDownload(String url, String token) { this.url = url; this.token = token; }
+    }
+
+    /** Save authenticated downloads through SAF; never pass a bearer URL to another app. */
     private void download(String url, String userAgent, String contentDisposition, String mimeType, long length) {
-        String name = URLUtil.guessFileName(url, contentDisposition, mimeType);
+        Uri source = Uri.parse(url);
+        String path = source.getPath();
+        if (!"http".equals(source.getScheme()) || !"127.0.0.1".equals(source.getHost())
+                || source.getPort() != 8765 || source.getUserInfo() != null
+                || !("/api/file".equals(path) || "/api/export".equals(path)) || chatUrl == null) {
+            Toast.makeText(this, "Unsupported download source", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (pendingDownload != null) return;
+        Uri.Builder safe = Uri.parse(SERVER).buildUpon().path(path).clearQuery();
+        for (String key : new String[]{"chat", "id"}) {
+            String value = source.getQueryParameter(key);
+            if (value != null) safe.appendQueryParameter(key, value);
+        }
+        String token = Uri.parse(chatUrl).getQueryParameter("t");
+        if (token == null) return;
+        String safeUrl = safe.build().toString();
+        String type = mimeType == null || mimeType.isEmpty() ? "application/octet-stream" : mimeType.split(";")[0];
+        String name = URLUtil.guessFileName(safeUrl, contentDisposition, type);
+        Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(type)
+                .putExtra(Intent.EXTRA_TITLE, name);
+        pendingDownload = new PendingDownload(safeUrl, token);
         try {
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-            req.setTitle(name);
-            if (mimeType != null) req.setMimeType(mimeType);
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
-            ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
-            Toast.makeText(this, getString(R.string.downloading, name), Toast.LENGTH_SHORT).show();
-        } catch (RuntimeException e) {
-            openExternally(Uri.parse(url));
+            startActivityForResult(save, REQ_SAVE_DOCUMENT);
+        } catch (ActivityNotFoundException e) {
+            pendingDownload = null;
+            Toast.makeText(this, "No document picker available", Toast.LENGTH_SHORT).show();
         }
     }
 
+    private void saveDownload(PendingDownload request, Uri destination) {
+        io.execute(() -> {
+            HttpURLConnection c = null;
+            boolean ok = false;
+            try {
+                if (!ServerIdentity.verify(SERVER, request.token)) throw new IOException("Untrusted local server");
+                c = (HttpURLConnection) new URL(request.url).openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(3000);
+                c.setReadTimeout(60000);
+                c.setRequestProperty("X-Token", request.token);
+                if (c.getResponseCode() != 200) throw new IOException("Download failed");
+                try (InputStream in = c.getInputStream();
+                     OutputStream out = getContentResolver().openOutputStream(destination, "wt")) {
+                    if (out == null) throw new IOException("Destination unavailable");
+                    byte[] buffer = new byte[65536];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                    out.flush();
+                }
+                ok = true;
+            } catch (Exception ignored) {
+                // Do not display a URL or token in diagnostics.
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            final boolean saved = ok;
+            ui.post(() -> Toast.makeText(this, saved ? "File saved" : "Download failed; destination may be incomplete", Toast.LENGTH_SHORT).show());
+        });
+    }
+
     private void openExternally(Uri uri) {
+        String scheme = uri.getScheme();
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return;
+        String host = uri.getHost();
+        if ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host) || "::1".equals(host)) return;
+        String token = chatUrl == null ? null : Uri.parse(chatUrl).getQueryParameter("t");
+        if (token != null && !token.isEmpty() && uri.toString().contains(token)) return;
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (ActivityNotFoundException ignored) {
@@ -510,9 +573,11 @@ public class MainActivity extends Activity {
             data = buf.toByteArray();
         }
         if (data.length == 0) throw new IOException(getString(R.string.share_empty));
+        if (!ServerIdentity.verify(SERVER, token)) throw new IOException("Local server identity could not be verified.");
         HttpURLConnection c = (HttpURLConnection) new URL(SERVER + "api/upload").openConnection();
         try {
             c.setRequestMethod("POST");
+            c.setInstanceFollowRedirects(false);
             c.setDoOutput(true);
             c.setConnectTimeout(3000);
             c.setReadTimeout(60000);
@@ -547,6 +612,14 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SAVE_DOCUMENT) {
+            PendingDownload request = pendingDownload;
+            pendingDownload = null;
+            if (request != null && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                saveDownload(request, data.getData());
+            }
+            return;
+        }
         if (requestCode != REQ_FILES) {
             super.onActivityResult(requestCode, resultCode, data);
             return;
