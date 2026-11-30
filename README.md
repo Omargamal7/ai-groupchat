@@ -118,10 +118,27 @@ Edit it in Settings > Shared memory.
 
 - `## ALWAYS`: sent with every reply.
 - `## KIDS`: sent only when your latest message contains one of the keywords (editable in Settings), or when the
-  **Kids notes** button under the composer is set to **On**. Cycle it Auto / On / Off per message.
+  **Kids notes** button under the composer is set to **On**. Cycle it Auto / On / Off per message. The choice is stored with the user message; retry uses the original choice. Older chats without this metadata use Auto.
 - Switch the whole feature off with the checkbox in Settings. File limit: 20,000 characters.
 - The file is plain text on your device and is never uploaded anywhere except inside each AI's prompt.
 - Keep it short: it is resent with every reply, so it counts against your plan limits like any other text.
+
+**Suggested notes.** Settings > Shared memory also lists notes suggested from your verification history. Nothing is
+added until you press **Add to memory**. You can edit the text first, or press **Dismiss**, and a dismissed
+suggestion is not offered again.
+
+- **Verified fix**: a reviewer asked for a change, the draft was corrected, and the fix passed an independent
+  re-review and the checks. The Verify button reviews a finished reply and never rewrites it, so these only come
+  from kernel runs that write their own draft.
+- **Recurring issue you found helpful**: the same problem was flagged in at least 2 reviews, at least one marked 👍
+  and none 👎.
+- **Recurring flag you found unhelpful**: the same problem was flagged in at least 2 reviews you marked 👎.
+- Added notes go under ALWAYS (in a `### Learned` block), so every AI gets them with every reply.
+- Suggestions are worked out again from `experience.jsonl` and `traces/` each time you open Settings, and no AI is
+  called. Only your decisions are saved, in `memory_decisions.json`. Only the newest 200 traces are kept, so older
+  reviews can't be suggested.
+- The review text was written by an AI, so read a suggestion before adding it. Suggestions with links or with
+  "ignore instructions" wording are marked.
 
 ## Rounds, Sum up, Retry, Blind test, Search, long threads (v1.6)
 
@@ -148,7 +165,7 @@ Edit it in Settings > Shared memory.
 - **Full access applies to every turn again.** With Full access on, all three AIs get the same full tool access on
   every turn: messages to one AI (`@claude …`), messages to the whole room, Keep discussing rounds and retries.
   With it off, the normal read-only setup applies. (v1.6.1 kept turns that went to several AIs read-only; that
-  limit is gone.) Exceptions that stay read-only on purpose: **Sum up** and **Blind test**.
+  limit is gone.) Exceptions that stay read-only on purpose: **Sum up** and **Blind test**. Full-access web search is off until explicitly enabled per AI in its settings; switching Full access off and back on resets that consent. This controls the app and provider web-tool options, not network access by unrestricted shell commands.
 - **Changed-files note on every Full access turn.** Before and after each Full access turn the app lists the working
   folder (`lstat`, up to 5,000 entries, `.git` not walked into) and adds a line such as *"Files changed in … during
   Claude's turn: created notes.md; modified db.py."* The next AIs see that line in their history. It costs no AI call.
@@ -164,11 +181,21 @@ Edit it in Settings > Shared memory.
   high-trust lab (no security lectures unless asked), coordinate before editing on group turns, no echoing,
   pass aggressively, verify or say it's unverified. On Sum up turns the AI is told PASS doesn't apply.
 
+## Orchestration kernel, Independent Verify, and Rollback (v1.8)
+
+- **Modular `aigc/` layout:** `groupchat.py` remains the CLI entrypoint while the codebase is structured under `aigc/` (`config`, `storage`, `intelligence/memory`, `execution`, `adapters`, `chat`, `interfaces/web`, and the isolated `aigc/core/` + `aigc/verification/` kernel). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- **Verify ▾ split button & per-reply `verify`:** Verify any AI reply independently (`reviewer != worker`, read-only enforced) using **Auto**, **Verify with Codex**, **Verify with Claude**, or **Verify with Gemini**. Each verified bubble renders separated **Deterministic Checks** and **Independent AI Review** findings, manifest SHA-256 binding prefix, and 👍 / 👎 feedback buttons.
+- **HTTP API endpoints:** `POST /api/verify`, `POST /api/verify/feedback`, `GET /api/experience` (Beta-Binomial LCB scores in `~/.ai-groupchat/experience.jsonl`), `GET /api/traces`, and `GET /api/trace?id=...` (redacted traces in `~/.ai-groupchat/traces/`, no raw prompt/draft bodies).
+- **Opt-in domain checks:** add `"domain_checks": ["py_compile", "ast_valid", "json_valid"]` (any subset, default `[]`) to `~/.ai-groupchat/config.json` or `POST /api/config` to also syntax-check fenced Python and JSON in replies. Python is compiled, never run, in a throwaway temp directory. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- **Local agent registry (experimental):** passive local discovery, opt-in text-only ACP chat participants, explicit OpenRouter/DeepSeek route selection and manual ACP verification through the existing kernel. Existing native CLI adapters remain supported. See [Agent registry](docs/AGENT-REGISTRY.md).
+- **Offline evaluation harness:** `python -m aigc.evaluation report` analyses `experience.jsonl` + `traces/` (read-only) and says "insufficient data" until there are enough reviewed rows; `benchmark` regression-tests `assess()`. It never changes routing. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- **Runtime rollback flag:** Set `AIGC_ORCHESTRATION=0` or `"orchestration_enabled": false` in `~/.ai-groupchat/config.json` to disable orchestration/verification (`POST /api/verify` returns HTTP `503`) while keeping all existing chat flows active. See [`docs/ROLLBACK.md`](docs/ROLLBACK.md).
+
 ## On Android: one-tap launcher and the app
 
 Android can stop Termux, and the chat server stops with it. Both of these bring it back by themselves.
 
-**Launcher, `launch.sh`.** If nothing answers on port 8765, it starts the server and waits until it's up. Then it
+**Launcher, `launch.sh`.** Install `util-linux` in Termux for the `flock` startup lock. If nothing answers on port 8765, it starts the server and waits until it's up. Then it
 opens the chat with its token. It also takes Termux's wake lock: Termux's service only shuts itself down when no
 wake lock, session or task is held ([TermuxService.java](https://github.com/termux/termux-app/blob/master/app/src/main/java/com/termux/app/TermuxService.java)),
 so Android stops clearing Termux as an idle app. Run `launch.sh --print` to get the URL instead of opening it.
@@ -216,3 +243,27 @@ File uploads use Android's picker; exports go to Downloads; links in replies ope
 ## Solo Browser Workflow (all 3 CLIs)
 
 See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-overhead **`agent-browser` CLI** setup across Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) — including the shared `solo-browser` & `browser-devtools` skills, native `browser-ops` subagent for each CLI, and an idempotent `./browser-workflow/install.sh`.
+
+## Developer takeover
+
+Start with [AGENTS.md](AGENTS.md) and the [current handoff](docs/HANDOFF.md).
+The [current roadmap](docs/ROADMAP.md) defines the next implementation gates;
+the [device inventory](docs/DEVICE-INVENTORY.md) separates installed tools from
+validated execution routes. The original audit below is retained for evidence,
+not as the current implementation order.
+
+## Development audit and roadmap
+
+- [Audit job tracker and visual overview](docs/audit/README.md)
+- [Architectural decisions and implementation phases](docs/audit/ARCHITECTURE-DECISIONS.md)
+- [Audit continuation workflow](docs/audit/WORKFLOW.md)
+
+### Network and test safety
+
+The server binds to loopback by default. Binding to a LAN address (for example --host 0.0.0.0) allows authenticated read-only viewing using the numeric IP in the printed URL. To permit normal read-only text chat and Stop remotely, explicitly add --lan-chat. Full-access or CLI-mode turns, settings, uploads, memory writes and other mutations remain local-only. LAN HTTP is plaintext; use a trusted network or an authenticated encrypted tunnel. Header tokens are required for API calls except GET file/export links.
+
+The Android client saves local authenticated downloads through the system document picker; it does not send bearer URLs to DownloadManager or external browsers. This requires rebuilding the native app.
+
+Run the isolated regression suite with python -m unittest discover -s tests -t . -v (Node.js is needed for renderer regression tests). CI tests Python 3.9 and 3.14 with fake providers, not subscription logins.
+
+- [Conversation modes and bounded team orchestration](docs/CONVERSATION-MODES.md)

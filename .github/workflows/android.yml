@@ -26,9 +26,8 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      # Signing key: from the repo secrets, or (first build only) a new one that is uploaded as the
-      # "signing-key" artifact so it can be saved into the secrets. Every APK must be signed with
-      # the same key, or Android refuses to install it as an update.
+      # Use the existing release signing key from secrets. Never publish private keys.
+      # If the secrets are missing, fail closed rather than mint an incompatible APK.
       - name: Signing key
         id: key
         env:
@@ -37,19 +36,13 @@ jobs:
           KEY_ALIAS: ${{ secrets.AIGC_KEY_ALIAS }}
         run: |
           ks="$RUNNER_TEMP/aigc.p12"
-          if [ -n "$KEYSTORE_B64" ]; then
-            printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
-            pass="$KEYSTORE_PASSWORD"; alias="$KEY_ALIAS"
-          else
-            echo "::warning::No AIGC_KEYSTORE_B64 secret yet, so a new signing key was made. Save it from the signing-key artifact into the repo secrets."
-            pass="$(openssl rand -hex 16)"; alias=aigc
-            keytool -genkeypair -keystore "$ks" -storetype PKCS12 -alias "$alias" -keyalg RSA -keysize 2048 \
-              -validity 10000 -storepass "$pass" -keypass "$pass" -dname "CN=AI Group Chat"
-            mkdir -p "$RUNNER_TEMP/signing-key"
-            cp "$ks" "$RUNNER_TEMP/signing-key/aigc.p12"
-            printf 'AIGC_KEYSTORE_PASSWORD=%s\nAIGC_KEY_ALIAS=%s\n' "$pass" "$alias" > "$RUNNER_TEMP/signing-key/credentials.env"
-            echo "new_key=true" >> "$GITHUB_OUTPUT"
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Configure AIGC_KEYSTORE_B64, AIGC_KEYSTORE_PASSWORD and AIGC_KEY_ALIAS in repository secrets."
+            exit 1
           fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
+          pass="$KEYSTORE_PASSWORD"; alias="$KEY_ALIAS"
           echo "::add-mask::$pass"
           {
             echo "AIGC_KEYSTORE=$ks"
@@ -70,11 +63,3 @@ jobs:
           name: ai-groupchat-apk
           path: ${{ runner.temp }}/ai-groupchat.apk
           retention-days: 30
-
-      - name: Upload the new signing key (first build only)
-        if: steps.key.outputs.new_key == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: signing-key
-          path: ${{ runner.temp }}/signing-key/
-          retention-days: 1

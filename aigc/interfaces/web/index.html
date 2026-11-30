@@ -1,0 +1,1666 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16171a" media="(prefers-color-scheme: dark)">
+<title>AI Group Chat</title>
+<link rel="icon" href="data:,">
+<style>
+:root{
+  --bg:#f6f5f2; --panel:#ffffff; --ink:#1b1c1f; --muted:#6b6d74; --line:#e4e2dc; --soft:#efede8;
+  --me:#1f2937; --me-ink:#ffffff; --accent:#1f2937;
+  --gpt:#0f8a6a; --gemini:#3b6cf0; --claude:#c9643f; --err:#b42318; --ok:#12804a;
+  --r:16px;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#16171a; --panel:#1f2024; --ink:#ecebe7; --muted:#9a9ca3; --line:#2e3036; --soft:#26282d;
+         --me:#e9e7e1; --me-ink:#16171a; --accent:#e9e7e1; --gpt:#35c39b; --gemini:#7b9cff; --claude:#ec8c66; --err:#ff8a7a; --ok:#4fd18b; }
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+button{font:inherit;color:inherit;cursor:pointer}
+button:disabled{cursor:not-allowed;opacity:.45}
+header.top{display:flex;align-items:center;gap:10px;padding:10px 14px;padding-top:max(10px,env(safe-area-inset-top));
+  border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
+header.top h1{font-size:16px;margin:0;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+header.top h1 small{display:block;font-weight:400;color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis}
+.iconbtn{border:1px solid var(--line);background:transparent;border-radius:10px;padding:6px 10px;font-size:13px}
+.iconbtn:hover{background:var(--soft)}
+main{flex:1;overflow-y:auto;padding:16px 12px 8px}
+/* Goal / Steering bar, pinned under the header */
+.brief{border-bottom:1px solid var(--line);background:var(--panel);padding:6px 12px}
+.brief .wrap{display:flex;flex-direction:column;gap:4px}
+.brief .bl{display:flex;align-items:center;gap:6px;min-width:0}
+.brief label{flex:none;width:66px;font-size:12px;font-weight:650;color:var(--muted)}
+.brief input{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:13.5px;padding:3px 8px}
+.brief input.dirty{border-color:var(--accent)}
+.brief button{flex:none;border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:8px;padding:3px 8px;font-size:12px}
+.brief button:disabled{opacity:.45}
+.wrap{max-width:820px;margin:0 auto}
+.empty{color:var(--muted);text-align:center;margin:10vh auto 0;max-width:470px}
+.empty h2{color:var(--ink);font-size:20px;margin:0 0 6px}
+.empty code{background:var(--soft);padding:1px 5px;border-radius:6px}
+.row{display:flex;gap:10px;margin:10px 0;align-items:flex-start}
+.row.user{justify-content:flex-end}
+.av{width:30px;height:30px;border-radius:50%;flex:none;display:grid;place-items:center;color:#fff;font-size:12px;font-weight:700;margin-top:2px}
+.av.gpt{background:var(--gpt)} .av.gemini{background:var(--gemini)} .av.claude{background:var(--claude)}
+.bubble{max-width:min(680px,86%);background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:9px 13px;position:relative;overflow-wrap:anywhere}
+.row.user .bubble{background:var(--me);color:var(--me-ink);border-color:transparent;border-bottom-right-radius:6px}
+.row.ai .bubble{border-top-left-radius:6px}
+.who{font-size:12px;font-weight:650;margin-bottom:2px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding-right:64px}
+.who.gpt{color:var(--gpt)} .who.gemini{color:var(--gemini)} .who.claude{color:var(--claude)}
+.who .m{color:var(--muted);font-weight:400}
+.bubble.error{border-color:color-mix(in srgb,var(--err) 45%,var(--line));background:color-mix(in srgb,var(--err) 7%,var(--panel))}
+.bubble.error .body{color:var(--err);white-space:pre-wrap;font-size:13.5px}
+.note{color:var(--muted);font-size:12.5px;text-align:center;margin:8px 0}
+.body p{margin:0 0 .55em} .body p:last-child{margin-bottom:0}
+.body ul,.body ol{margin:.2em 0 .6em;padding-left:1.3em}
+.body h4{margin:.5em 0 .3em;font-size:15px}
+.body pre{background:var(--soft);border-radius:10px;padding:10px;overflow-x:auto;font-size:13px;margin:.4em 0}
+.row.user .body pre{background:rgba(255,255,255,.12)}
+.body code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em}
+.body :not(pre)>code{background:var(--soft);padding:1px 5px;border-radius:5px}
+.row.user .body :not(pre)>code{background:rgba(255,255,255,.15)}
+.body a{color:inherit}
+.tools{position:absolute;top:5px;right:6px;display:flex;gap:2px;opacity:0}
+.bubble:hover .tools,.bubble:focus-within .tools{opacity:1}
+@media (hover:none){.tools{opacity:.65}}
+.tools button{border:0;background:transparent;color:var(--muted);font-size:12px;padding:2px 5px}
+.row.user .tools{position:static;justify-content:flex-end;margin:2px -6px -6px 0}
+.row.user .tools button{color:inherit}
+.bubble.summary{border-color:color-mix(in srgb,var(--accent) 30%,var(--line));background:color-mix(in srgb,var(--accent) 5%,var(--panel))}
+.bubble.retrying{opacity:.55}
+.vers{margin-top:6px;font-size:12.5px}
+.vers>summary{cursor:pointer;color:var(--muted)}
+.vers .old{border-left:2px solid var(--line);padding-left:8px;margin-top:6px;color:var(--muted)}
+.note button{border:0;background:transparent;color:var(--muted);text-decoration:underline;font-size:12px;padding:0 4px}
+.bubble.cmpb{max-width:min(860px,96%);width:100%}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px}
+@media (max-width:640px){.cmp{grid-template-columns:1fr}}
+.cmp .ans{border:1px solid var(--line);border-radius:12px;padding:8px 10px;min-width:0}
+.cmp .ans h5{margin:0 0 4px;font-size:12.5px;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}
+.cmp .ans h5 .m{color:var(--muted);font-weight:400}
+.cmp .ans.win{border-color:var(--ok);box-shadow:inset 0 0 0 1px var(--ok)}
+.cmp .ans.bad .body{color:var(--err);white-space:pre-wrap;font-size:13.5px}
+.votes{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;align-items:center}
+.jobline{font-size:12px;color:var(--muted);margin:2px 0 4px}
+.row.flash .bubble,.note.flash{animation:flash 1.4s ease 2}
+@keyframes flash{50%{box-shadow:0 0 0 3px color-mix(in srgb,var(--gemini) 55%,transparent)}}
+/* split buttons (Keep discussing ▾, Sum up ▾) and their menus */
+.split{position:relative;display:inline-flex;align-items:stretch;border:1px solid var(--line);border-radius:999px}
+.split>button{border:0;background:transparent;font-size:13px;padding:3px 10px}
+.split>.main{border-radius:999px 0 0 999px;padding-right:8px}
+.split>.arrow{border-left:1px solid var(--line);border-radius:0 999px 999px 0;padding:3px 9px 3px 7px;font-size:11px;color:var(--muted)}
+.split>button:hover:not(:disabled){background:var(--soft)}
+.menu{position:absolute;left:0;bottom:calc(100% + 6px);min-width:220px;background:var(--panel);border:1px solid var(--line);border-radius:10px;
+  box-shadow:0 8px 24px rgba(0,0,0,.18);padding:4px;z-index:15;display:none}
+.menu.flip{left:auto;right:0}
+.menu.open{display:block}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:transparent;border-radius:7px;padding:8px 10px;font-size:14px}
+.menu button:hover{background:var(--soft)}
+.menu .chk{width:16px;flex:none;font-weight:700}
+.menu .mh{font-size:11.5px;color:var(--muted);padding:6px 10px 2px}
+.iconbtn svg{width:16px;height:16px;vertical-align:-3px}
+.hits{list-style:none;padding:0;margin:4px 0}
+.hits li{padding:8px;border-radius:10px;cursor:pointer}
+.hits li:hover{background:var(--soft)}
+.hits li b{display:block;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hits li span{font-size:13px;color:var(--muted)}
+.hits mark{background:color-mix(in srgb,var(--gemini) 30%,transparent);color:inherit;border-radius:3px}
+.typing{display:flex;flex-direction:column;gap:0;margin:6px 0 2px;min-height:22px}
+.typing .chips{display:flex;gap:10px;flex-wrap:wrap}
+.bubble.draft .body::after{content:"";display:inline-block;width:7px;height:1em;margin-left:2px;vertical-align:-2px;background:currentColor;opacity:.55;animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+.atts{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.att{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:10px;padding:3px 8px;font-size:12.5px;color:inherit;text-decoration:none;max-width:100%}
+.row.user .att{border-color:rgba(255,255,255,.25)}
+.att .k{font-size:10px;font-weight:700;letter-spacing:.04em;opacity:.7;text-transform:uppercase}
+.att span.n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
+.thumb{display:block;max-width:220px;max-height:220px;border-radius:10px;border:1px solid var(--line)}
+.pending{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.pending:empty{display:none}
+.pchip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:10px;padding:3px 4px 3px 6px;font-size:12.5px;background:var(--bg)}
+.pchip img{width:28px;height:28px;object-fit:cover;border-radius:6px}
+.pchip button{border:0;background:transparent;color:var(--muted);font-size:15px;line-height:1;padding:2px 6px}
+.pchip.up{opacity:.6}
+.clip{border:1px solid var(--line);background:transparent;border-radius:12px;width:44px;height:44px;font-size:22px;line-height:1;color:var(--muted);flex:none}
+.clip:hover{background:var(--soft)}
+main.drop{outline:2px dashed var(--accent);outline-offset:-8px}
+.tchip{font-size:12.5px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
+.tchip b{font-weight:650}
+.tchip.gpt b{color:var(--gpt)} .tchip.gemini b{color:var(--gemini)} .tchip.claude b{color:var(--claude)}
+.dots span{display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--muted);margin:0 1px;animation:b 1.2s infinite}
+.dots span:nth-child(2){animation-delay:.15s}.dots span:nth-child(3){animation-delay:.3s}
+@keyframes b{0%,80%,100%{opacity:.25;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}
+footer{border-top:1px solid var(--line);background:var(--panel);padding:8px 12px;padding-bottom:max(8px,env(safe-area-inset-bottom))}
+.lineup{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px;scrollbar-width:none}
+.lineup::-webkit-scrollbar{display:none}
+.chip{flex:1 1 0;min-width:0;display:flex;align-items:center;gap:7px;border:1px solid var(--line);background:transparent;border-radius:12px;padding:4px 8px 4px 6px;text-align:left;max-width:250px}
+@media (max-width:420px){.chip{gap:5px;padding:4px 6px 4px 5px}.chip .av{display:none}}
+.chip:hover{background:var(--soft)}
+.chip .av{width:22px;height:22px;font-size:9.5px;margin:0}
+.chip .t{display:flex;flex-direction:column;line-height:1.2;min-width:0}
+.chip .t b{font-size:12.5px}
+.chip .t span{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chip.off{opacity:.5}
+.chip.off .t b{text-decoration:line-through}
+.chip.gpt.on{border-color:color-mix(in srgb,var(--gpt) 55%,var(--line))}
+.chip.gemini.on{border-color:color-mix(in srgb,var(--gemini) 55%,var(--line))}
+.chip.claude.on{border-color:color-mix(in srgb,var(--claude) 55%,var(--line))}
+.seg{flex:none;display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden;align-self:stretch}
+.seg button{border:0;background:transparent;padding:0 10px;font-size:12.5px;color:var(--muted)}
+@media (max-width:420px){.seg button{padding:0 7px;font-size:12px}}
+.seg button.on{background:var(--accent);color:var(--bg);font-weight:650}
+.fullbtn{flex:none;border:1px solid var(--line);background:transparent;border-radius:12px;padding:0 10px;font-size:12.5px;color:var(--muted)}
+.fullbtn.on{border-color:var(--err);color:var(--err);font-weight:650}
+.badge{font-size:10.5px;font-weight:700;letter-spacing:.03em;border:1px solid currentColor;border-radius:5px;padding:0 4px;margin-left:2px}
+.chip .st{width:7px;height:7px;border-radius:50%;background:var(--muted);flex:none}
+.chip .st.ok{background:var(--ok)} .chip .st.bad{background:var(--err)}
+.composer{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;resize:none;border:1px solid var(--line);border-radius:14px;padding:10px 12px;font:inherit;background:var(--bg);color:var(--ink);max-height:40vh;min-height:44px;outline:none}
+textarea:focus{border-color:var(--accent)}
+.send{border:0;background:var(--accent);color:var(--bg);border-radius:12px;padding:0 16px;height:44px;font-weight:650}
+.actions{display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap}
+.ghost{border:1px solid var(--line);background:transparent;border-radius:999px;padding:3px 11px;font-size:13px}
+.ghost:hover{background:var(--soft)}
+.stop{border-color:var(--err);color:var(--err)}
+.spacer{flex:1}
+.hint{font-size:11.5px;color:var(--muted)}
+/* sheets */
+.scrim{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;z-index:20}
+.sheet{position:fixed;top:0;right:0;bottom:0;width:min(440px,100%);background:var(--panel);z-index:21;transform:translateX(100%);transition:transform .2s ease;display:flex;flex-direction:column;border-left:1px solid var(--line)}
+.open > .scrim{display:block} .open > .sheet, .open > .pick{transform:none}
+.phead{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.phead h2{flex:1;margin:0;font-size:16px}
+.sheet .head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.sheet .head h2{flex:1;margin:0;font-size:16px}
+.sheet .content{overflow-y:auto;padding:12px 16px 30px}
+.pick{position:fixed;left:0;right:0;bottom:0;margin:0 auto;max-width:520px;background:var(--panel);z-index:21;border-radius:18px 18px 0 0;border:1px solid var(--line);
+  transform:translateY(105%);transition:transform .2s ease;max-height:88vh;display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
+@media (min-width:700px){.pick{bottom:auto;top:12vh;border-radius:18px}.pick{transform:translateY(-140%)}}
+.sec{margin:14px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:650}
+.field{display:flex;flex-direction:column;gap:4px;margin:10px 0}
+.field label{font-size:13px;color:var(--muted)}
+.field .desc{font-size:12px;color:var(--muted)}
+input[type=text],input[type=number],select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:8px 10px;width:100%}
+.switch{display:flex;align-items:center;gap:8px;font-size:14px}
+.switch input{width:18px;height:18px}
+.mini{border:1px solid var(--line);background:transparent;border-radius:8px;padding:4px 10px;font-size:12.5px;text-decoration:none;display:inline-block}
+.mini:hover{background:var(--soft)}
+.agentbox{border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin:8px 0}
+.agentbox .stat{font-size:12px;color:var(--muted);margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere}
+.ok{color:var(--ok)} .bad{color:var(--err)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.chats{list-style:none;padding:0;margin:6px 0}
+.chats li{display:flex;gap:8px;align-items:center;padding:7px 8px;border-radius:10px;cursor:pointer}
+.chats li:hover{background:var(--soft)}
+.chats li.cur{background:var(--soft);font-weight:600}
+.chats li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chats li small{color:var(--muted)}
+.toast{position:fixed;left:50%;bottom:130px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:10px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:30;max-width:90vw}
+.toast.show{opacity:1}
+.lock{max-width:420px;margin:20vh auto;text-align:center;color:var(--muted);padding:0 20px}
+.vfy{margin-top:8px;border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--bg);font-size:12.5px}
+.vfy-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.vfy-badge{font-size:10.5px;font-weight:700;letter-spacing:.03em;border:1px solid currentColor;border-radius:6px;padding:1px 6px}
+.vfy-badge.ok{color:var(--ok)}
+.vfy-badge.warn{color:var(--claude)}
+.vfy-badge.bad{color:var(--err)}
+.vfy-who{color:var(--muted)}
+.vfy-hash{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--muted)}
+.vfy-fb{margin-left:auto;display:inline-flex;gap:4px}
+.vfy-fbtn{border:1px solid var(--line);background:transparent;border-radius:7px;padding:1px 6px;font-size:12px;line-height:1.3}
+.vfy-fbtn:hover{background:var(--soft)}
+.vfy-fbtn.on{border-color:var(--accent);background:var(--soft);font-weight:700}
+.memprop{border:1px solid var(--line);border-radius:10px;padding:8px;margin:6px 0;display:flex;flex-direction:column;gap:6px}
+.cblock{position:relative} .cpy{position:absolute;top:6px;right:6px;background:var(--bg);opacity:.9}
+.vfy-det{margin-top:6px}
+.vfy-det>summary{cursor:pointer;color:var(--muted);font-size:12px}
+.vfy-sec{margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
+.vfy-stitle{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-bottom:3px}
+.vfy-sum{margin:2px 0 4px}
+.vfy-chk{display:flex;gap:4px;align-items:baseline;margin:2px 0}
+.vfy-chk .ok{color:var(--ok);font-weight:700}
+.vfy-chk .bad{color:var(--err);font-weight:700}
+.vfy-sub{font-size:12px;color:var(--muted);margin:4px 0 2px}
+.vfy-list{margin:2px 0 4px;padding-left:1.2em}
+.vfy-finding{border-left:2px solid var(--line);padding-left:8px;margin:4px 0}
+
+/* Conversation-first workspace. Mobile drawer; wide screens can dock it. */
+:root{--workspace-width:320px}
+header.top{padding:8px 12px;gap:8px;flex:none}
+header.top h1{font-size:15px}
+header.top h1 small{font-size:11px}
+.nav-toggle{width:38px;height:38px;display:grid;place-items:center;padding:7px;flex:none}
+.nav-toggle svg{width:22px;height:22px}
+main{min-height:0;padding:12px 12px 8px}
+footer{flex:none;padding-top:8px}
+.composer textarea{min-width:0}
+.composer .stop{height:44px;border-radius:12px;flex:none;font-weight:650}
+.row.ai .bubble{max-width:calc(100% - 40px)}
+.av[class*="acp-"]{background:#64748b}
+.workspace{left:0;right:auto;width:min(var(--workspace-width),90vw);transform:translateX(-105%);border-left:0;border-right:1px solid var(--line);z-index:21}
+#workspaceRoot:not(.open) .workspace{visibility:hidden}
+.workspace .content{padding:12px 14px 30px}
+.workspace-intro{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:650}
+.workspace .lineup{display:grid;grid-template-columns:1fr 1fr;gap:6px;overflow:visible;padding:0}
+.workspace .chip{max-width:none;grid-column:1/-1;padding:8px;min-height:44px}
+.workspace .chip .av{display:grid}
+.workspace .chip .t{flex:1}
+.workspace .chip.off .t b{text-decoration:none}
+.workspace .chip.off{opacity:.62}
+.workspace-context>summary{cursor:pointer;padding:8px 0;margin:12px 0 4px;border-top:1px solid var(--line)}
+.workspace-context[open]>summary{margin-bottom:8px}
+.workspace .seg{min-height:36px}
+.workspace .brief{border:0;padding:0}
+.workspace .brief .wrap{gap:10px}
+.workspace .brief .bl{display:grid;grid-template-columns:1fr auto auto}
+.workspace .brief label{grid-column:1/-1;width:auto}
+.workspace .brief input{width:100%;min-height:36px}
+.workspace .actions{display:flex;flex-direction:column;align-items:stretch;gap:8px}
+.workspace .split{border-radius:10px;flex-wrap:wrap}
+.workspace .split .main{flex:1;text-align:left;padding:9px 12px}
+.workspace .split .arrow{min-width:40px}
+.workspace .menu{position:static;flex-basis:100%;min-width:0;box-shadow:none;margin:4px;border-radius:8px}
+.workspace .ghost{text-align:left;border-radius:10px;padding:8px 12px}
+.workspace .chats li{min-height:42px}
+@media(min-width:900px){
+ body.workspace-open > header,body.workspace-open > main,body.workspace-open > footer{margin-left:var(--workspace-width)}
+ #workspaceRoot.open > .scrim{display:none}
+ .workspace{width:var(--workspace-width)}
+}
+@media(max-width:480px){
+ .row{gap:6px}
+ .row.ai .bubble{max-width:calc(100% - 32px);padding:9px 11px}
+ .row.ai .av{width:26px;height:26px}
+ .row.user .bubble{max-width:91%}
+ .who{padding-right:54px}
+ .clip{width:38px}
+ .send{padding:0 13px}
+}
+.conv-modes{display:grid;gap:8px;margin:12px 0}
+.conv-choice{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:transparent;text-align:left;display:flex;flex-direction:column;gap:3px}
+.conv-choice.chosen{border-color:var(--accent);background:var(--soft)}
+.conv-choice small{color:var(--muted)}
+#convFields .switch{padding:6px 0} #convSave{margin:14px 0;width:100%}
+.team-activity{margin-top:10px;border-top:1px solid var(--line);padding-top:7px;color:var(--muted);font-size:12px}
+.team-activity summary{cursor:pointer;font-weight:650}
+.team-stage{margin-top:8px;font-weight:650;text-transform:capitalize}
+.team-stage-result{white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;padding:5px;background:var(--soft);border-radius:7px}
+#freeOnlyHint{display:grid;gap:6px;margin-bottom:8px}
+#freeOnlyHint[hidden]{display:none}
+#freeModelSelect{max-width:100%;width:100%;min-height:38px}
+.provider-group{grid-column:1/-1;border:1px solid var(--line);border-radius:10px;padding:8px}
+.provider-group summary{cursor:pointer;font-weight:650;padding:4px}
+.provider-rows{display:grid;gap:6px;margin-top:8px}
+.catalog-row{padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.catalog-row .mini{margin-top:5px}.workspace-intro{flex-wrap:wrap}</style>
+</head>
+<body>
+<header class="top">
+  <button class="iconbtn nav-toggle" id="workspaceBtn" aria-label="Open workspace" aria-expanded="false" title="Workspace"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
+  <h1 id="title">AI Group Chat<small id="subtitle">Local agents</small></h1>
+  <button class="iconbtn" id="searchBtn" title="Search all threads" aria-label="Search all threads"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
+  <button class="iconbtn" id="newBtn" title="Choose how to start a new conversation">New</button>
+
+</header>
+<main id="main"><div class="wrap" id="list"></div><div class="wrap"><div class="typing" id="typing"></div></div></main>
+<footer>
+  <div class="wrap">
+
+    <div class="pending" id="pending"></div>
+    <div class="composer">
+      <button class="clip" id="clipBtn" title="Attach images, PDFs or text files (you can also paste or drop them)">+</button>
+      <input type="file" id="fileIn" multiple hidden>
+      <textarea id="input" rows="1" placeholder="Message the group…"></textarea>
+      <button class="ghost stop" id="stopBtn" style="display:none">Stop</button>
+      <button class="send" id="sendBtn">Send</button>
+    </div>
+
+  </div>
+</footer>
+
+<!-- Workspace -->
+<div id="workspaceRoot" inert aria-hidden="true">
+  <div class="scrim" id="workspaceScrim"></div>
+  <aside class="sheet workspace" aria-label="Workspace">
+    <div class="head"><h2>Workspace</h2><button class="iconbtn" id="closeWorkspace">Done</button></div>
+    <div class="content">
+      <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="workspaceModelsBtn">Models</button><button class="mini" id="setBtn" title="Settings">Settings</button></div>
+      <div class="sec">Conversation mode</div>
+      <button class="mini" id="conversationModeBtn">Change mode</button>
+      <div class="hint" id="conversationModeInfo"></div>
+      <div class="sec">Active agents</div>
+      <div id="freeOnlyHint" hidden><select id="freeModelSelect" aria-label="Choose OpenRouter free model"></select><button class="mini" id="freeOnly" hidden>Use this free model only</button></div>
+      <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
+      <details class="workspace-context"><summary class="sec">Thread context</summary>
+      <div class="brief" id="brief"><div class="wrap">
+  <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
+  <div class="bl"><label for="steerIn">Steering</label><input id="steerIn" maxlength="1000" placeholder="How the AIs should behave or coordinate right now (optional)" enterkeyhint="done"><button id="steerSave">Save</button><button id="steerClear">Clear</button></div>
+</div></div></details>
+
+      <div class="sec">Team actions</div>
+          <div class="actions">
+      <div class="split">
+        <button class="main" id="discussBtn" title="Let the AIs answer each other">Keep discussing</button>
+        <button class="arrow" id="discussArrow" title="How many rounds" aria-label="How many rounds" aria-haspopup="menu">▾</button>
+        <div class="menu" id="discussMenu" role="menu"></div>
+      </div>
+      <div class="split">
+        <button class="main" id="sumBtn" title="One AI sums up where the others agree and differ">Sum up</button>
+        <button class="arrow" id="sumArrow" title="Who sums up" aria-label="Who sums up" aria-haspopup="menu">▾</button>
+        <div class="menu" id="sumMenu" role="menu"></div>
+      </div>
+      <div class="split">
+        <button class="main" id="verifyBtn" title="Independently verify the latest AI reply">Verify</button>
+        <button class="arrow" id="verifyArrow" title="Choose verifier" aria-label="Choose verifier" aria-haspopup="menu">▾</button>
+        <div class="menu" id="verifyMenu" role="menu"></div>
+      </div>
+      <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
+      <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
+
+
+      <span class="hint" id="modeHint"></span>
+    </div>
+      <div class="sec">Recent threads</div>
+      <ul class="chats" id="chats"></ul>
+    </div>
+  </aside>
+</div>
+
+<!-- per-thread agent picker -->
+<div id="pickRoot">
+  <div class="scrim" id="pickScrim"></div>
+  <section class="pick" aria-label="AI settings for this thread">
+    <div class="phead">
+      <span class="av" id="pkAv"></span><h2 id="pkTitle"></h2>
+      <button class="iconbtn" id="pkDone">Done</button>
+    </div>
+    <div class="content" style="overflow-y:auto;padding:4px 16px 18px">
+      <label class="switch" style="margin-top:12px"><input type="checkbox" id="pkOn"> <span id="pkOnLbl">In this thread</span></label>
+      <div class="field"><label for="pkMode">Mode</label>
+        <select id="pkMode"><option value="normal">Normal: chat assistant, like the web/desktop app</option><option value="cli">CLI: coding agent, as the CLI ships it</option></select>
+        <div class="desc" id="pkModeDesc"></div></div>
+      <label class="switch" id="pkWebWrap"><input type="checkbox" id="pkWeb"> <span>Web search</span></label>
+      <div class="field" id="pkDirWrap"><label for="pkDir">Folder the CLI agents can read (this thread)</label>
+        <input type="text" id="pkDir" placeholder="blank = empty sandbox folder · e.g. ~/ai-groupchat">
+        <div class="desc">Read-only. Shared by every AI in CLI mode in this thread.</div></div>
+      <div class="field"><label for="pkModel">Model / version</label><select id="pkModel"></select><div class="desc" id="pkModelDesc"></div></div>
+      <div class="field" id="pkCustomWrap" style="display:none"><label for="pkCustom">Custom model id</label><input type="text" id="pkCustom" placeholder="exact id the CLI accepts"></div>
+      <div class="field"><label for="pkEffort">Reasoning effort</label><select id="pkEffort"></select></div>
+      <div class="field"><label>Speaking order</label><div style="display:flex;gap:8px"><button class="mini" id="pkUp">↑ Earlier</button><button class="mini" id="pkDown">↓ Later</button><span class="hint" id="pkPos" style="align-self:center"></span></div></div>
+      <div class="desc hint" id="pkVia" style="margin-top:8px"></div>
+      <div style="margin-top:10px"><button class="mini" id="pkRefresh">Refresh model list</button> <span class="hint" id="pkSrc"></span></div>
+    </div>
+  </section>
+</div>
+
+<!-- small dialogs: Retry, Blind test -->
+<div id="dlgRoot">
+  <div class="scrim" id="dlgScrim"></div>
+  <section class="pick" aria-label="Dialog">
+    <div class="phead"><h2 id="dlgTitle"></h2><button class="iconbtn" id="dlgClose">Cancel</button></div>
+    <div class="content" id="dlgBody" style="overflow-y:auto;padding:4px 16px 18px"></div>
+  </section>
+</div>
+
+<!-- search -->
+<div id="searchRoot">
+  <div class="scrim" id="searchScrim"></div>
+  <aside class="sheet" aria-label="Search threads">
+    <div class="head"><h2>Search threads</h2><button class="iconbtn" id="closeSearch">Done</button></div>
+    <div class="content">
+      <input type="text" id="searchIn" placeholder="Search every thread…" autocomplete="off">
+      <div class="hint" id="searchInfo" style="margin:6px 2px"></div>
+      <ul class="hits" id="hits"></ul>
+    </div>
+  </aside>
+</div>
+
+<!-- settings -->
+<div id="sheetRoot">
+  <div class="scrim" id="scrim"></div>
+  <aside class="sheet" aria-label="Settings">
+    <div class="head"><h2>Settings</h2><button class="iconbtn" id="closeSet">Done</button></div>
+    <div class="content">
+      <div class="sec">Chat</div>
+      <div class="field"><label for="userName">Your name in the chat</label><input type="text" id="userName" maxlength="40"></div>
+      <div class="grid2">
+        <div class="field"><label for="mode">Turn mode</label>
+          <select id="mode"><option value="sequential">Sequential</option><option value="parallel">Parallel</option></select>
+          <div class="hint">Sequential: each AI reads the replies before it. Parallel: independent answers, faster.</div></div>
+        <div class="field"><label for="style">Reply length</label>
+          <select id="style"><option value="concise">Concise</option><option value="normal">Normal</option><option value="detailed">Detailed</option></select></div>
+      </div>
+      <div class="field"><label for="timeout">Per-reply timeout (seconds)</label><input type="number" id="timeout" min="30" max="1800" step="30"></div>
+      <div class="field"><label for="memoAgent">When a thread gets long</label>
+        <select id="memoAgent"><option value="claude">Claude summarizes the older part</option><option value="gpt">GPT summarizes the older part</option><option value="gemini">Gemini summarizes the older part</option><option value="off">Just drop the older part</option></select>
+        <div class="hint">The AIs see about the last 16,000 characters of a thread. Older messages are condensed into a short summary they also see, so they aren't forgotten. It costs one extra low-effort reply each time about 3,000 more characters drop out.</div></div>
+
+      <div class="sec">Shared memory</div>
+      <label class="switch"><input type="checkbox" id="memOn"> <span>Send memory to all AIs with every reply</span></label>
+      <div class="field"><label for="memText">Memory file</label>
+        <textarea id="memText" rows="12" style="width:100%" placeholder="## ALWAYS&#10;...&#10;## KIDS&#10;..."></textarea>
+        <div class="hint">Lines under ALWAYS go with every reply. Lines under KIDS go only when your message has a keyword below (or when you set Kids notes to On).</div></div>
+      <div class="field"><label for="memKw">Keywords for KIDS (comma separated)</label><input type="text" id="memKw"></div>
+      <div style="display:flex;gap:8px;align-items:center"><button class="mini" id="memSave">Save memory</button><span class="hint" id="memInfo"></span></div>
+      <div class="field"><label>Suggested notes</label>
+        <div id="memProps" class="hint">No suggestions yet.</div>
+        <div class="hint">Drawn from verification reviews: fixes that passed re-review, and issues that keep coming up in reviews you rated. Nothing is added until you press Add. Added notes go under ALWAYS, so all three AIs get them with every reply.</div></div>
+
+      <div class="sec">Blind tests</div>
+      <div id="btStats" class="hint">No blind tests yet.</div>
+
+      <div class="sec">Verification &amp; orchestration</div>
+      <label class="switch"><input type="checkbox" id="orchOn"> <span>Enable independent verification &amp; orchestration</span></label>
+      <div class="field"><label for="verifyPolicy">Verification policy</label>
+        <select id="verifyPolicy"><option value="auto">Auto (selective by risk/uncertainty)</option><option value="manual">Manual (Verify button only)</option><option value="always">Always</option></select></div>
+      <div id="expStats" class="hint">No verification runs yet.</div>
+
+      <div class="sec">CLIs &amp; sign-in</div>
+      <div id="clis"></div>
+      <button class="mini" id="healthBtn">Re-check</button>
+      <div class="sec">Local agent &amp; model discovery</div>
+      <button class="mini" id="scanModelsBtn">Discover models</button>
+      <div class="hint">Executable detection only. Found does not mean authenticated or tested. Optional ACP reviewers require local opt-in.</div>
+      <div id="agentInventory"></div>
+
+      <div class="sec">Thread export</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="mini" id="newBtn2">New thread</button><a class="mini" id="exportLink" href="#">Export this thread (.md)</a></div>
+
+      <p class="hint" id="ver"></p>
+    </div>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+"use strict";
+const $ = id => document.getElementById(id);
+let TOKEN = "";
+try{
+  const u = new URL(location.href);
+  const t = u.searchParams.get("t");
+  if (t){ localStorage.setItem("gc_token", t); u.searchParams.delete("t"); history.replaceState(null, "", u.pathname + (u.search||"")); }
+  TOKEN = t || localStorage.getItem("gc_token") || "";
+}catch(e){ TOKEN = new URLSearchParams(location.search).get("t") || ""; }
+
+let CFG = null, PANEL = null, MODELS = {}, since = 0, chatId = null, busy = false, pollTimer = null, polling = false, pickAid = null;
+let REV = null, JUMP = null;   // thread revision (redraw when a message changes) · message to scroll to after a search
+let VERIFIABLE_SEQS = [];
+const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
+const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
+function syncAgentNames(){
+  for (const [a,m] of Object.entries((CFG && CFG.meta) || {})){
+    if (!/^acp-[a-z0-9-]+$/.test(a)) continue;
+    NAMES[a] = m.name;
+    INIT[a] = m.name.slice(0,2);
+  }
+}
+
+function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),2800); }
+async function api(method, path, body){
+  const r = await fetch(path, {method, headers: {"X-Token": TOKEN, "Content-Type":"application/json"}, body: body ? JSON.stringify(body) : undefined});
+  let d = {}; try{ d = await r.json(); }catch(e){}
+  if (r.status === 401){ lockScreen(); throw new Error("auth"); }
+  if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+  return d;
+}
+function lockScreen(){
+  document.body.innerHTML = '<div class="lock"><h2 style="color:var(--ink)">Open the link from the terminal</h2><p>This page needs the access link that <code>groupchat.py</code> printed when it started (it ends with <code>?t=…</code>).</p></div>';
+}
+
+/* ---------- tiny safe markdown ---------- */
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function inline(s){
+  // Tokenize untrusted source once. Never scan already-generated HTML for links.
+  const tokens = [];
+  const keep = html => "\u0000"+(tokens.push(html)-1)+"\u0000";
+  const emphasis = text => text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+  const anchor = (url,label) => '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+label+'</a>';
+  s = String(s).replace(/\u0000/g, "\ufffd");
+  s = s.replace(/`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s<>"'`)]+)\)|(^|[\s(])(https?:\/\/[^\s<>"'`)]+)/g,
+    (_,code,label,url,prefix,bare) => code !== undefined ? keep("<code>"+esc(code)+"</code>") :
+      url !== undefined ? keep(anchor(url,emphasis(esc(label)))) : prefix+keep(anchor(bare,esc(bare))));
+  return emphasis(esc(s)).replace(/\u0000(\d+)\u0000/g, (_,i)=>tokens[+i]);
+}
+function blocks(src){
+  const lines = src.split("\n"); let html = "", para = [], list = null;
+  const flushP = ()=>{ if(para.length){ html += "<p>"+para.map(inline).join("<br>")+"</p>"; para=[]; } };
+  const flushL = ()=>{ if(list){ html += "<"+list.t+">"+list.items.map(i=>"<li>"+inline(i)+"</li>").join("")+"</"+list.t+">"; list=null; } };
+  for (const raw of lines){
+    const l = raw.replace(/\s+$/,""); let m;
+    if (!l.trim()){ flushP(); flushL(); continue; }
+    if ((m = l.match(/^#{1,6}\s+(.*)$/))){ flushP(); flushL(); html += "<h4>"+inline(m[1])+"</h4>"; continue; }
+    if ((m = l.match(/^\s*[-*•]\s+(.*)$/))){ flushP(); if(!list||list.t!=="ul"){ flushL(); list={t:"ul",items:[]}; } list.items.push(m[1]); continue; }
+    if ((m = l.match(/^\s*\d+[.)]\s+(.*)$/))){ flushP(); if(!list||list.t!=="ol"){ flushL(); list={t:"ol",items:[]}; } list.items.push(m[1]); continue; }
+    flushL(); para.push(l);
+  }
+  flushP(); flushL(); return html;
+}
+function md(src){
+  return String(src||"").split(/```/).map((p,i)=> i%2 ? '<div class="cblock"><button class="mini cpy" type="button">Copy</button><pre><code>'+esc(p.replace(/^[\w+.#-]*\n/,""))+"</code></pre></div>" : blocks(p)).join("");
+}
+
+/* ---------- messages ---------- */
+function fmtMeta(m){
+  const b = [];
+  if (m && m.model) b.push(m.model);
+  if (m && m.effort) b.push(m.effort);
+  if (m && m.secs != null) b.push(m.secs + "s");
+  if (m && m.retry) b.push("retry " + m.retry);
+  if (m && m.stopped) b.push("stopped");
+  return b.join(" · ");
+}
+function addMsg(m){
+  const list = $("list");
+  const empty = list.querySelector(".empty"); if (empty) empty.remove();
+  const meta = m.meta || {};
+  if (m.kind === "system" || m.kind === "files"){ const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq; d.textContent=m.text; list.appendChild(d); return; }
+  if (m.kind === "pass"){
+    const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq;
+    d.textContent=(NAMES[m.role]||m.role)+(meta.retrying ? " is answering again…" : " had nothing to add.");
+    if (!meta.retrying){ const r=document.createElement("button"); r.textContent="retry"; r.title="Ask "+(NAMES[m.role]||m.role)+" again"; r.onclick=()=>openRetry(m); d.appendChild(r); }
+    list.appendChild(d); return;
+  }
+  if (m.kind === "compare"){ list.appendChild(compareRow(m)); return; }
+  const row = document.createElement("div"); const isUser = m.role === "user";
+  row.className = "row " + (isUser ? "user" : "ai"); row.dataset.seq = m.seq;
+  const b = document.createElement("div");
+  b.className = "bubble" + (m.kind === "error" ? " error" : "") + (m.kind === "summary" ? " summary" : "") + (meta.retrying ? " retrying" : "");
+  if (!isUser){
+    const av = document.createElement("div"); av.className = "av " + m.role; av.textContent = INIT[m.role] || "?"; row.appendChild(av);
+    const who = document.createElement("div"); who.className = "who " + m.role;
+    who.innerHTML = esc(NAMES[m.role] || m.role) + (m.kind==="summary" ? ' <span class="badge" title="Sum up">SUM UP</span>' : "") + (meta.mode === "cli" ? ' <span class="badge" title="CLI agent mode">CLI</span>' : "") + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(meta.retrying ? "answering again…" : fmtMeta(meta))+'</span>';
+    b.appendChild(who);
+  }
+  const body = document.createElement("div"); body.className = "body";
+  if (m.kind === "error") body.textContent = m.text;
+  else if (!(isUser && m.text === "(attachments)" && (m.attachments||[]).length)) body.innerHTML = md(m.text);
+  b.appendChild(body);
+  if (meta.team_run){
+    const det=document.createElement("details"); det.className="team-activity";
+    const sum=document.createElement("summary");
+    sum.textContent="Team activity · "+(meta.team_calls||0)+" calls"+(meta.team_verified?" · reviewed":"");
+    det.appendChild(sum);
+    for (const event of (meta.team_activity||[])){
+      const heading=document.createElement("div"); heading.className="team-stage";
+      heading.textContent=event.role+" · "+(NAMES[event.agent]||event.agent)+" · "+event.status;
+      const result=document.createElement("div"); result.className="team-stage-result"; result.textContent=event.text||"";
+      det.append(heading,result);
+    }
+    b.appendChild(det);
+  }
+  if (isUser && meta.blind_test){ const t=document.createElement("div"); t.style.cssText="font-size:11.5px;opacity:.7;margin-top:4px"; t.textContent="Blind test · " + (NAMES[meta.blind_test]||meta.blind_test); b.appendChild(t); }
+  if ((m.attachments||[]).length){
+    const box = document.createElement("div"); box.className = "atts";
+    for (const a of m.attachments){
+      const url = fileUrl(a.id);
+      const link = document.createElement("a"); link.href = url; link.target = "_blank"; link.rel = "noopener";
+      if (a.kind === "image"){ link.innerHTML = '<img class="thumb" loading="lazy" alt="'+esc(a.name)+'" src="'+url+'">'; }
+      else { link.className = "att"; link.innerHTML = '<span class="k">'+esc(a.kind === "other" ? "file" : a.kind)+'</span><span class="n">'+esc(a.name)+'</span><span class="k">'+fmtSize(a.size)+'</span>'; }
+      box.appendChild(link);
+    }
+    b.appendChild(box);
+  }
+  const tools = document.createElement("div"); tools.className = "tools";
+  const multiProvider = m.role.startsWith("acp-") && ((CFG && CFG.agent_inventory) || []).some(a=>a.id===m.role && !a.family);
+  if (!isUser && !meta.retrying && !multiProvider && ["msg","summary"].includes(m.kind)){
+    VERIFIABLE_SEQS.push(m.seq);
+    const vbtn = document.createElement("button"); vbtn.textContent = "verify"; vbtn.title = "Independently verify this reply";
+    vbtn.onclick = ()=>verifyMessage(m.seq, null); tools.appendChild(vbtn);
+  }
+  if (!isUser && !meta.retrying && !meta.team_run && ["msg","error","summary"].includes(m.kind)){
+    const r = document.createElement("button"); r.textContent = "↻"; r.title = "Retry: ask " + (NAMES[m.role]||m.role) + " again, optionally with another model or effort";
+    r.onclick = ()=>openRetry(m); tools.appendChild(r);
+  }
+  if (m.kind !== "error"){
+    const c = document.createElement("button"); c.textContent = "copy"; c.title = "Copy message";
+    c.onclick = async ()=>{ try{ await navigator.clipboard.writeText(m.text); toast("Copied"); }catch(e){ toast("Copy failed"); } };
+    tools.appendChild(c);
+  }
+  if (tools.children.length) b.appendChild(tools);
+  if ((m.versions||[]).length){
+    const det = document.createElement("details"); det.className = "vers";
+    det.innerHTML = '<summary>' + m.versions.length + ' earlier version' + (m.versions.length > 1 ? "s" : "") + '</summary>' +
+      m.versions.map((v,i)=>'<div class="old"><div>'+esc("v" + (i+1) + (fmtMeta(v.meta) ? " · " + fmtMeta(v.meta) : ""))+'</div>' +
+        (v.kind === "pass" ? "<div>(had nothing to add)</div>" : v.kind === "error" ? '<div style="white-space:pre-wrap">'+esc(v.text)+'</div>' : '<div class="body">'+md(v.text)+'</div>') + '</div>').join("");
+    b.appendChild(det);
+  }
+  if (meta.verification && typeof meta.verification === "object"){
+    b.appendChild(renderVerification(meta.verification));
+  }
+  row.appendChild(b); list.appendChild(row);
+}
+function renderVerification(v){
+  const box = document.createElement("div"); box.className = "vfy";
+  const head = document.createElement("div"); head.className = "vfy-head";
+  const rev = v.review && typeof v.review === "object" ? v.review : null;
+  const rawState = String((rev && rev.verdict) || v.status || "verified");
+  const badge = document.createElement("span");
+  let label = rawState.toUpperCase(), cls = "";
+  if (rawState === "approve" || rawState === "delivered"){ label = rawState === "approve" ? "APPROVED" : "VERIFIED"; cls = "ok"; }
+  else if (rawState === "request_changes"){ label = "CHANGES REQUESTED"; cls = "warn"; }
+  else if (rawState === "escalate" || rawState === "escalated"){ label = "ESCALATED"; cls = "warn"; }
+  else if (rawState === "blocked"){ label = "BLOCKED"; cls = "bad"; }
+  badge.className = "vfy-badge" + (cls ? " " + cls : "");
+  badge.textContent = label;
+  head.appendChild(badge);
+  const who = document.createElement("span"); who.className = "vfy-who";
+  const rName = v.reviewer ? (NAMES[v.reviewer] || String(v.reviewer)) : "auto";
+  who.textContent = "Reviewed by " + rName + (v.reviewer_model ? " (" + String(v.reviewer_model) + ")" : "");
+  head.appendChild(who);
+  if (v.manifest_sha256){
+    const h = document.createElement("code"); h.className = "vfy-hash";
+    h.textContent = "#" + String(v.manifest_sha256).slice(0, 12);
+    h.title = "Manifest SHA-256: " + String(v.manifest_sha256);
+    head.appendChild(h);
+  }
+  if (v.trace_id){
+    const fb = document.createElement("span"); fb.className = "vfy-fb";
+    for (const [val, icon, ttl] of [["up","👍","Mark verification helpful"],["down","👎","Mark verification unhelpful"]]){
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "vfy-fbtn" + (v.feedback === val ? " on" : "");
+      btn.textContent = icon; btn.title = ttl;
+      btn.onclick = ()=>sendVerifyFeedback(String(v.trace_id), val);
+      fb.appendChild(btn);
+    }
+    head.appendChild(fb);
+  }
+  box.appendChild(head);
+
+  const det = v.deterministic && typeof v.deterministic === "object" ? v.deterministic : {};
+  const detChecks = Array.isArray(det.checks) ? det.checks : [];
+  const findings = rev && Array.isArray(rev.findings) ? rev.findings : [];
+  const aiChecks = rev && Array.isArray(rev.checks) ? rev.checks : [];
+  const reasons = Array.isArray(v.escalation_reasons) ? v.escalation_reasons : [];
+
+  const details = document.createElement("details"); details.className = "vfy-det";
+  const sum = document.createElement("summary");
+  sum.textContent = "Deterministic: " + (det.passed === false ? "failed" : "passed") +
+    " · AI review: " + (rev ? (findings.length + " finding" + (findings.length === 1 ? "" : "s")) : (reasons.length ? reasons.length + " note" + (reasons.length === 1 ? "" : "s") : "none"));
+  details.appendChild(sum);
+
+  const secDet = document.createElement("div"); secDet.className = "vfy-sec";
+  const tDet = document.createElement("div"); tDet.className = "vfy-stitle"; tDet.textContent = "Deterministic Checks";
+  secDet.appendChild(tDet);
+  const sDet = document.createElement("div"); sDet.className = "vfy-sum";
+  sDet.textContent = (det.passed === false ? "FAILED" : "PASSED") + (det.summary ? " — " + String(det.summary) : "");
+  secDet.appendChild(sDet);
+  for (const chk of detChecks){
+    if (!chk || typeof chk !== "object") continue;
+    const rowC = document.createElement("div"); rowC.className = "vfy-chk";
+    const ic = document.createElement("span"); ic.className = chk.passed ? "ok" : "bad";
+    ic.textContent = chk.passed ? "✓" : "✗";
+    const nm = document.createElement("b"); nm.textContent = String(chk.name || "check");
+    rowC.appendChild(ic); rowC.appendChild(nm);
+    if (chk.detail){
+      const d = document.createElement("span"); d.textContent = "— " + String(chk.detail);
+      rowC.appendChild(d);
+    }
+    secDet.appendChild(rowC);
+  }
+  details.appendChild(secDet);
+
+  const secAi = document.createElement("div"); secAi.className = "vfy-sec";
+  const tAi = document.createElement("div"); tAi.className = "vfy-stitle"; tAi.textContent = "Independent AI Review";
+  secAi.appendChild(tAi);
+  if (rev){
+    if (aiChecks.length){
+      const subC = document.createElement("div"); subC.className = "vfy-sub"; subC.textContent = "Checks:";
+      secAi.appendChild(subC);
+      const ul = document.createElement("ul"); ul.className = "vfy-list";
+      for (const c of aiChecks){
+        const li = document.createElement("li"); li.textContent = String(c); ul.appendChild(li);
+      }
+      secAi.appendChild(ul);
+    }
+    if (findings.length){
+      const subF = document.createElement("div"); subF.className = "vfy-sub"; subF.textContent = "Findings:";
+      secAi.appendChild(subF);
+      for (const f of findings){
+        if (!f || typeof f !== "object") continue;
+        const fd = document.createElement("div"); fd.className = "vfy-finding";
+        const hdr = document.createElement("div");
+        const sev = document.createElement("b"); sev.textContent = "[" + String(f.severity || "note") + "] ";
+        const loc = document.createElement("span"); loc.textContent = String(f.location || "");
+        hdr.appendChild(sev); hdr.appendChild(loc); fd.appendChild(hdr);
+        if (f.issue){ const iss = document.createElement("div"); iss.textContent = String(f.issue); fd.appendChild(iss); }
+        if (f.fix){ const fx = document.createElement("div"); fx.className = "vfy-who"; fx.textContent = "Fix: " + String(f.fix); fd.appendChild(fx); }
+        secAi.appendChild(fd);
+      }
+    } else {
+      const okMsg = document.createElement("div"); okMsg.className = "vfy-sum"; okMsg.textContent = "No findings reported.";
+      secAi.appendChild(okMsg);
+    }
+  } else if (reasons.length){
+    const ulR = document.createElement("ul"); ulR.className = "vfy-list";
+    for (const r of reasons){
+      const li = document.createElement("li"); li.textContent = String(r); ulR.appendChild(li);
+    }
+    secAi.appendChild(ulR);
+  } else {
+    const noneMsg = document.createElement("div"); noneMsg.className = "vfy-sum"; noneMsg.textContent = "No AI review verdict recorded.";
+    secAi.appendChild(noneMsg);
+  }
+  details.appendChild(secAi);
+  box.appendChild(details);
+  return box;
+}
+function compareRow(m){
+  const meta = m.meta || {}, vs = meta.variants || [], order = meta.order || [0,1], vote = meta.vote;
+  const voted = vote !== null && vote !== undefined;
+  const row = document.createElement("div"); row.className = "row ai"; row.dataset.seq = m.seq;
+  row.innerHTML = '<div class="av '+esc(m.role)+'">'+(INIT[m.role]||"?")+'</div>';
+  const b = document.createElement("div"); b.className = "bubble cmpb";
+  b.innerHTML = '<div class="who '+esc(m.role)+'">'+esc(NAMES[m.role]||m.role)+' <span class="badge">BLIND TEST</span> <span class="m">'+(voted ? "settings revealed" : "which answer is better?")+'</span></div>';
+  const grid = document.createElement("div"); grid.className = "cmp";
+  order.forEach((vi, pos)=>{
+    const v = vs[vi] || {};
+    const card = document.createElement("div");
+    card.className = "ans" + (voted && vote === vi ? " win" : "") + (v.ok ? "" : " bad");
+    const setting = (v.model || v.used_model || "default model") + " · " + (v.effort || "default effort") + (v.secs != null ? " · " + v.secs + "s" : "");
+    card.innerHTML = '<h5>Answer ' + (pos+1) + (voted ? ' <span class="m">' + esc(setting) + (vote === vi ? " · your pick" : "") + '</span>' : "") + '</h5>' +
+      '<div class="body">' + (v.ok ? md(v.text) : esc(v.text)) + '</div>';
+    grid.appendChild(card);
+  });
+  b.appendChild(grid);
+  const votes = document.createElement("div"); votes.className = "votes";
+  if (!voted){
+    for (const [pick, lbl] of [["1","1 is better"],["2","2 is better"],["tie","Tie"]]){
+      const btn = document.createElement("button"); btn.className = "ghost"; btn.textContent = lbl;
+      btn.onclick = async ()=>{ try{ await api("POST","/api/vote",{seq:m.seq, pick}); kick(); }catch(e){ if (e.message!=="auth") toast(e.message); } };
+      votes.appendChild(btn);
+    }
+  } else {
+    votes.innerHTML = '<span class="hint">' + (vote === "tie" ? "You called it a tie." : "") + ' Totals are in Settings → Blind tests.</span>';
+  }
+  b.appendChild(votes);
+  row.appendChild(b);
+  return row;
+}
+function showEmpty(){
+  $("list").innerHTML = '<div class="empty"><h2>New conversation</h2><p>Ask the group anything, or choose a specific agent from Workspace.</p><p class="hint">Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code> or an enabled ACP agent ID to address one directly.</p></div>';
+}
+function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
+function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
+function setDrafts(drafts, typing, job){
+  drafts = drafts || {};
+  const order = (PANEL && PANEL.order) || ["gpt","gemini","claude"];
+  const ids = order.filter(a => drafts[a] || (typing||[]).includes(a));
+  let chips = "", rows = "";
+  for (const a of ids){
+    const d = drafts[a] || {text:"", status:"", secs:0};
+    const st = (d.status || (d.text ? "writing" : "thinking")) + (d.secs ? " · " + d.secs + "s" : "");
+    if (d.text){
+      rows += '<div class="row ai"><div class="av '+a+'">'+INIT[a]+'</div><div class="bubble draft"><div class="who '+a+'">'+esc(NAMES[a])+' <span class="m">'+esc(st)+'</span></div><div class="body">'+md(d.text)+'</div></div></div>';
+    } else {
+      chips += '<span class="tchip '+a+'"><b>'+esc(NAMES[a])+'</b> '+esc(st)+' <span class="dots"><span></span><span></span><span></span></span></span>';
+    }
+  }
+  $("typing").innerHTML = (job ? '<div class="jobline">'+esc(job)+'</div>' : "") + rows + (chips ? '<div class="chips">'+chips+'</div>' : "");
+}
+function nearBottom(){ const el=$("main"); return el.scrollHeight - el.scrollTop - el.clientHeight < 160; }
+function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
+function setBusy(b){
+  const wasBusy = busy;
+  busy = b;
+  $("stopBtn").style.display = b ? "" : "none";
+  $("freeOnly").disabled = b || !!(PANEL && (PANEL.full || PANEL.conversation_mode === "team"));
+  $("conversationModeBtn").disabled = b;
+  for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","cmpBtn","sendBtn","newBtn"]) $(id).disabled = b;
+  if (PANEL && PANEL.conversation_mode === "team") for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","cmpBtn","clipBtn"]) $(id).disabled = true;
+  else $("clipBtn").disabled = b;
+  if (b){ closeMenus(); if (!wasBusy && innerWidth < 900 && $("workspaceRoot").classList.contains("open")) closeWorkspace(); }
+}
+
+async function poll(){
+  if (polling) return; polling = true; clearTimeout(pollTimer);
+  try{
+    const s = await api("GET", "/api/state?since=" + since);
+    if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; VERIFIABLE_SEQS = []; $("list").innerHTML = ""; polling = false; return poll(); }
+    if (REV !== null && s.rev !== REV){      // a message changed in place (retry, vote): redraw, keep the scroll position
+      const keep = $("main").scrollTop;
+      REV = s.rev; since = 0; VERIFIABLE_SEQS = []; $("list").innerHTML = ""; polling = false;
+      await poll(); $("main").scrollTop = keep; return;
+    }
+    REV = s.rev;
+    const stick = nearBottom();
+    if (since === 0 && !s.messages.length) showEmpty();
+    for (const m of s.messages) addMsg(m);
+    since = s.seq;
+    $("title").firstChild.nodeValue = s.title || "AI Group Chat";
+    if (JSON.stringify(s.panel) !== JSON.stringify(PANEL)){ PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
+    renderBrief(s);
+    if (s.busy && !busy && window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} }   // Android app: "Replies ready" notification
+    setDrafts(s.drafts, s.typing, s.job); setBusy(s.busy);
+    if (stick) toBottom();
+    if (JUMP != null){
+      const el = document.querySelector('[data-seq="'+JUMP+'"]');
+      if (el){ JUMP = null; el.scrollIntoView({block:"center"}); el.classList.add("flash"); setTimeout(()=>el.classList.remove("flash"), 3200); }
+    }
+    const streaming = Object.keys(s.drafts || {}).length > 0;
+    pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : s.busy ? 700 : 2500);
+  }catch(e){
+    if (e.message !== "auth") pollTimer = setTimeout(()=>{ polling=false; poll(); }, 3000);
+    return;
+  }
+  polling = false;
+}
+function kick(){ clearTimeout(pollTimer); polling = false; poll(); }
+
+/* ---------- lineup (per thread) ---------- */
+function modelLabel(aid, id){
+  if (!id) return "default";
+  const list = (MODELS[aid] && MODELS[aid].models) || [];
+  const hit = list.find(m => m.id === id);
+  return hit ? hit.label : id;
+}
+function statusClass(aid){
+  const x = (CFG && CFG.health || {})[aid];
+  if (!x) return "";
+  if (!x.bin || x.auth_ok === false) return "bad";
+  return "ok";
+}
+function renderLineup(){
+  if (!PANEL) return;
+  const box = $("lineup"); const previousGroups=new Map([...box.querySelectorAll("details[data-provider]")].map(el=>[el.dataset.provider,el.open])); box.innerHTML = "";
+  const free = ((CFG && CFG.agent_inventory) || []).filter(a=>a.pool === "free" && a.chat_enabled && a.found && PANEL.agents[a.id]);
+  $("freeOnly").hidden = !free.length; $("freeOnlyHint").hidden = !free.length;
+  $("freeOnly").disabled = busy || !!PANEL.full || PANEL.conversation_mode === "team";
+  const freeSelect = $("freeModelSelect"), oldFree = freeSelect.value;
+  freeSelect.replaceChildren();
+  for (const a of free){
+    const opt = document.createElement("option"); opt.value=a.id;opt.textContent=a.name;freeSelect.appendChild(opt);
+  }
+  if(free.some(a=>a.id===oldFree))freeSelect.value=oldFree;
+  else if(free.some(a=>PANEL.agents[a.id].enabled))freeSelect.value=free.find(a=>PANEL.agents[a.id].enabled).id;
+  $("freeOnly").onclick = ()=>{const id=freeSelect.value;if(free.some(a=>a.id===id))setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{enabled:id===a}]))});};
+  const teamMode = PANEL.conversation_mode === "team";
+  const activeCount = PANEL.order.filter(a=>PANEL.agents[a].enabled).length;
+  $("conversationModeBtn").textContent = teamMode ? "Orchestrated workspace" : activeCount === 1 ? "Individual chat" : "AI Group Chat";
+  $("conversationModeInfo").textContent = teamMode ? "Orchestrator: "+(NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator)+" · Coordinator: "+(NAMES[PANEL.team.coordinator]||PANEL.team.coordinator) : "Add or remove participants at any time.";
+  const modes = PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>PANEL.agents[a].mode);
+  const allMode = modes.every(m=>m===modes[0]) ? modes[0] : "mixed";
+  const seg = document.createElement("div"); seg.className = "seg"; seg.title = "Normal = chat assistants like the web/desktop apps · CLI = coding agents";
+  for (const [val, lbl] of [["normal","Normal"],["cli","CLI"]]){
+    const b = document.createElement("button"); b.textContent = lbl; if (allMode === val) b.className = "on";
+    b.disabled = teamMode || busy;
+    b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>[a,{mode:val}]))});
+    seg.appendChild(b);
+  }
+  box.appendChild(seg);
+  const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
+  fa.textContent = PANEL.full ? "Full access" : "Read-only";
+  fa.title = "Full access lets native AIs run commands and edit files. ACP agents must be switched off first.";
+  fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
+  fa.disabled = teamMode || busy;
+  box.appendChild(fa);
+  const groups = new Map();
+  function destination(a){
+    const profile=((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a);
+    const provider=profile&&profile.provider;
+    if(!provider)return box;
+    if(!groups.has(provider)){
+      const section=document.createElement("details");section.className="provider-group";section.dataset.provider=provider;
+      const ids=PANEL.order.filter(id=>((CFG&&CFG.agent_inventory)||[]).some(x=>x.id===id&&x.provider===provider));
+      section.open=previousGroups.has(provider)?previousGroups.get(provider):ids.some(id=>PANEL.agents[id].enabled);
+      const title=document.createElement("summary");title.textContent=provider+" · "+ids.length+" models";
+      const rows=document.createElement("div");rows.className="provider-rows";section.append(title,rows);
+      groups.set(provider,{section,rows});
+    }
+    return groups.get(provider).rows;
+  }
+  PANEL.order.forEach(a=>{
+    const s = PANEL.agents[a];
+    const btn = document.createElement("button");
+    btn.className = "chip " + a + (s.enabled ? " on" : " off");
+    btn.title = "Change " + NAMES[a] + " for this thread";
+    const sub = s.enabled ? (a.startsWith("acp-") ? "ACP · " : s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
+    btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(taggedName(a))+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
+    btn.onclick = ()=>openPicker(a);
+    destination(a).appendChild(btn);
+  });
+  for(const g of groups.values())box.appendChild(g.section);
+  $("subtitle").textContent = teamMode ? "Orchestrated · " + (NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator) : PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a] || a).join(" · ") || "No active agents";
+  $("input").placeholder = teamMode ? "Ask the orchestrator…" : "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
+  $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
+}
+/* ---------- Goal / Steering (per thread) ---------- */
+let BRIEF = {goal:"", steering:""}, BRIEF_CHAT = null;
+const BRIEF_IN = {goal:"goalIn", steering:"steerIn"};
+function briefButtons(k){
+  const el = $(BRIEF_IN[k]), dirty = el.value.trim() !== (BRIEF[k] || "");
+  el.classList.toggle("dirty", dirty);
+  $(k === "goal" ? "goalSave" : "steerSave").disabled = !dirty;
+  $(k === "goal" ? "goalClear" : "steerClear").disabled = !el.value && !BRIEF[k];
+}
+function renderBrief(s){
+  const newChat = s.chat_id !== BRIEF_CHAT;
+  BRIEF_CHAT = s.chat_id;
+  for (const k of ["goal","steering"]){
+    const el = $(BRIEF_IN[k]), val = s[k] || "";
+    // keep what you're typing unless the thread changed
+    if (newChat || (document.activeElement !== el && !el.classList.contains("dirty"))) el.value = val;
+    BRIEF[k] = val; briefButtons(k);
+  }
+}
+async function saveBrief(k, val){
+  try{ const d = await api("POST", "/api/brief", {[k]: val}); BRIEF = d; $(BRIEF_IN[k]).value = d[k]; briefButtons(k); toast(k === "goal" ? (d.goal ? "Goal saved" : "Goal cleared") : (d.steering ? "Steering saved" : "Steering cleared")); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+for (const k of ["goal","steering"]){
+  const el = $(BRIEF_IN[k]);
+  el.oninput = ()=>briefButtons(k);
+  el.onkeydown = e=>{ if (e.key === "Enter"){ e.preventDefault(); saveBrief(k, el.value); } else if (e.key === "Escape"){ el.value = BRIEF[k] || ""; briefButtons(k); } };
+  $(k === "goal" ? "goalSave" : "steerSave").onclick = ()=>saveBrief(k, el.value);
+  $(k === "goal" ? "goalClear" : "steerClear").onclick = ()=>saveBrief(k, "");
+}
+async function setPanel(patch){
+  try{ const d = await api("POST", "/api/panel", patch); PANEL = d.panel; renderLineup(); if (pickAid) renderPicker(); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+async function loadModels(force){
+  try{
+    if (force) await api("POST", "/api/models/refresh", {});
+    for (let i=0;i<60;i++){
+      const d = await api("GET", "/api/models");
+      MODELS = d.models || {};
+      if (!d.busy) break;
+      await new Promise(r=>setTimeout(r, 1000));
+    }
+    renderLineup(); if (pickAid) renderPicker();
+  }catch(e){}
+}
+
+/* ---------- picker ---------- */
+function openPicker(aid){ pickAid = aid; renderPicker(); $("pickRoot").classList.add("open"); }
+function closePicker(){ pickAid = null; $("pickRoot").classList.remove("open"); }
+function effortsFor(aid, modelId){
+  const cat = MODELS[aid] || {};
+  const hit = (cat.models||[]).find(m => m.id === modelId);
+  if (hit && hit.efforts && hit.efforts.length) return {list: hit.efforts, def: hit.default_effort || ""};
+  return {list: cat.efforts || [], def: ""};
+}
+function renderPicker(){
+  const a = pickAid; if (!a || !PANEL) return;
+  const s = PANEL.agents[a], acp = a.startsWith("acp-"), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[a] || {models:[], efforts:[]};
+  $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
+  $("pkTitle").textContent = NAMES[a] + " in this thread";
+  $("pkOn").checked = !!s.enabled;
+  $("pkMode").value = s.mode || "normal";
+  const MODE_DESC = {
+    gpt:   {normal:"Codex's coding-agent instructions are replaced with a plain chat-assistant prompt.", cli:"Codex as shipped: coding-agent prompt, read-only sandbox in the folder below."},
+    gemini:{normal:"Runs as a custom Antigravity agent whose system prompt is a plain chat assistant.", cli:"Antigravity's default agent in the folder below; it can't change anything without approval."},
+    claude:{normal:"Claude Code's system prompt is fully replaced with a chat-assistant prompt; no file or shell tools.", cli:"Claude Code as shipped, in the folder below; anything that would ask for permission is refused."}};
+  $("pkModeDesc").textContent = acp ? "ACP preview: text-only, restricted mode, no tools or attachments. Local configuration controls the model." : MODE_DESC[a][s.mode || "normal"];
+  for (const id of ["pkMode","pkModel","pkCustom","pkEffort","pkRefresh"]) $(id).disabled = acp;
+  $("pkOn").disabled = acp && PANEL.full;
+  $("pkWebWrap").style.display = acp || (a === "gemini" && !PANEL.full) ? "none" : "";
+  $("pkWeb").checked = PANEL.full ? s.full_web === true : s.web !== false;
+  $("pkDirWrap").style.display = s.mode === "cli" ? "" : "none";
+  if (document.activeElement !== $("pkDir")) $("pkDir").value = PANEL.workdir || "";
+  const models = cat.models || [];
+  const known = models.some(m => m.id === s.model);
+  const sel = $("pkModel");
+  sel.innerHTML = '<option value="">Default model</option>' +
+    models.map(m => '<option value="'+esc(m.id)+'">'+esc(m.label)+(m.label!==m.id ? '  ('+esc(m.id)+')' : '')+'</option>').join("") +
+    '<option value="__custom__">Custom…</option>';
+  sel.value = !s.model ? "" : (known ? s.model : "__custom__");
+  $("pkCustomWrap").style.display = (s.model && !known) || sel.value === "__custom__" ? "" : "none";
+  $("pkCustom").value = known ? "" : (s.model || "");
+  const hit = models.find(m => m.id === s.model);
+  $("pkModelDesc").textContent = hit ? (hit.description || "") : (s.model ? "Passed to the CLI as-is." : "Whatever model the CLI is configured to use.");
+  const ef = effortsFor(a, s.model);
+  $("pkEffort").innerHTML = '<option value="">Default'+(ef.def ? " ("+esc(ef.def)+")" : "")+'</option>' + ef.list.map(e=>'<option value="'+esc(e)+'">'+esc(e)+'</option>').join("");
+  $("pkEffort").value = ef.list.includes(s.effort) ? s.effort : "";
+  if (s.effort && !ef.list.includes(s.effort)){ $("pkEffort").insertAdjacentHTML("beforeend", '<option value="'+esc(s.effort)+'">'+esc(s.effort)+'</option>'); $("pkEffort").value = s.effort; }
+  const i = PANEL.order.indexOf(a);
+  $("pkUp").disabled = i === 0; $("pkDown").disabled = i === PANEL.order.length - 1;
+  $("pkPos").textContent = "speaks #" + (i+1);
+  $("pkVia").textContent = (CFG && CFG.meta && CFG.meta[a] ? CFG.meta[a].via + " · runs " + CFG.meta[a].cli : "");
+  $("pkSrc").textContent = cat.error ? cat.error : (cat.source ? "list from " + cat.source : "loading…");
+  $("pkSrc").className = "hint" + (cat.error ? " bad" : "");
+}
+
+/* ---------- composer ---------- */
+let PENDING = [];   // {local, name, kind, size, id?, preview?, uploading}
+const MAX_MB = 25;
+function renderPending(){
+  const box = $("pending"); box.innerHTML = "";
+  PENDING.forEach((f, i)=>{
+    const c = document.createElement("span"); c.className = "pchip" + (f.uploading ? " up" : "");
+    c.innerHTML = (f.preview ? '<img alt="" src="'+f.preview+'">' : "") + '<span>'+esc(f.name)+(f.uploading ? " · uploading…" : "")+'</span>';
+    const x = document.createElement("button"); x.textContent = "×"; x.title = "Remove";
+    x.onclick = ()=>{ if (f.preview) URL.revokeObjectURL(f.preview); PENDING.splice(i,1); renderPending(); };
+    c.appendChild(x); box.appendChild(c);
+  });
+}
+async function addFiles(list){
+  for (const file of Array.from(list || [])){
+    if (PENDING.length >= 6){ toast("Up to 6 attachments per message."); break; }
+    if (file.size > MAX_MB*1024*1024){ toast(file.name + " is over " + MAX_MB + " MB."); continue; }
+    const f = {name: file.name || "pasted-image.png", size: file.size, uploading: true,
+               preview: (file.type||"").startsWith("image/") ? URL.createObjectURL(file) : ""};
+    PENDING.push(f); renderPending();
+    try{
+      const r = await fetch("/api/upload", {method:"POST", headers:{"X-Token":TOKEN, "X-Filename":encodeURIComponent(f.name)}, body:file});
+      const d = await r.json().catch(()=>({}));
+      if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+      Object.assign(f, d, {uploading:false});
+    }catch(e){ toast("Upload failed: " + e.message); PENDING.splice(PENDING.indexOf(f),1); }
+    renderPending();
+  }
+}
+async function send(){
+  const ta = $("input"); const text = ta.value.trim();
+  if (busy || (!text && !PENDING.length)) return;
+  if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
+  try{
+    await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id), kids: KIDS});
+    clearComposer();
+    kick();
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+function clearComposer(){
+  const ta = $("input"); ta.value = ""; autosize(); saveDraft();
+  PENDING.forEach(f=>{ if (f.preview && f.preview.startsWith("blob:")) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
+}
+// The unsent text survives reloads and restarts. Attachments don't: unsent uploads live only in server memory.
+function saveDraft(){ try{ const v = $("input").value; if (v) localStorage.setItem("gc_draft", v); else localStorage.removeItem("gc_draft"); }catch(e){} }
+async function copyCode(btn){
+  const code = btn.parentElement.querySelector("code");
+  try{ await navigator.clipboard.writeText(code ? code.textContent : ""); toast("Copied"); }catch(e){ toast("Copy failed"); }
+}
+
+/* ---------- split buttons: Keep discussing ▾ / Sum up ▾ ---------- */
+const ROUND_CHOICES = [[1,"1 round"],[2,"2 rounds"],[3,"3 rounds"],[5,"5 rounds"],[10,"10 rounds"],[0,"Unlimited (until Stop)"]];
+function closeMenus(){ document.querySelectorAll(".menu.open").forEach(m=>m.classList.remove("open")); }
+function toggleMenu(id){
+  const m = $(id), was = m.classList.contains("open");
+  closeMenus(); if (was) return;
+  m.classList.remove("flip"); m.classList.add("open");
+  if (m.getBoundingClientRect().right > innerWidth - 6) m.classList.add("flip");   // keep it on screen
+}
+function menuItem(checked, label, fn){
+  const b = document.createElement("button"); b.setAttribute("role","menuitemradio"); b.setAttribute("aria-checked", String(checked));
+  b.innerHTML = '<span class="chk">'+(checked ? "✓" : "")+'</span>'+esc(label);
+  b.onclick = e=>{ e.stopPropagation(); closeMenus(); fn(); };
+  return b;
+}
+function curRounds(){ const n = CFG ? CFG.discuss_rounds : 1; return (n === 0 || n > 0) ? n : 1; }
+function renderDiscuss(){
+  const n = curRounds();
+  $("discussBtn").textContent = "Keep discussing" + (n === 0 ? " ∞" : n > 1 ? " ×" + n : "");
+  $("discussBtn").title = n === 0 ? "The AIs keep answering each other until you press Stop or nobody has anything new"
+                                  : "The AIs answer each other for " + n + " round" + (n > 1 ? "s" : "");
+  const menu = $("discussMenu"); menu.innerHTML = '<div class="mh">Keep discussing for</div>';
+  for (const [v, lbl] of ROUND_CHOICES) menu.appendChild(menuItem(v === n, lbl, ()=>discuss(v)));
+}
+async function discuss(rounds){
+  const n = rounds === undefined ? curRounds() : rounds;
+  try{ await api("POST", "/api/discuss", {rounds: n}); if (CFG) CFG.discuss_rounds = n; renderDiscuss(); kick(); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+function curSummarizer(){ return (CFG && CFG.summary_agent) || "claude"; }
+function renderSum(){
+  const a = curSummarizer();
+  $("sumBtn").title = NAMES[a] + " sums up where the others agree and differ, then gives one answer";
+  const menu = $("sumMenu"); menu.innerHTML = '<div class="mh">Who sums up</div>';
+  for (const x of ["gpt","gemini","claude"]) menu.appendChild(menuItem(x === a, NAMES[x], ()=>sumUp(x)));
+}
+async function sumUp(aid){
+  const a = aid || curSummarizer();
+  try{ await api("POST", "/api/summary", {aid: a}); if (CFG) CFG.summary_agent = a; renderSum(); kick(); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+const VERIFY_CHOICES = [
+  [null, "Auto (independent)"],
+  ["gpt", "Verify with Codex"],
+  ["claude", "Verify with Claude"],
+  ["gemini", "Verify with Gemini"]
+];
+function renderVerifyMenu(){
+  const menu = $("verifyMenu"); menu.innerHTML = '<div class="mh">Independent verifier</div>';
+  for (const [rev, lbl] of VERIFY_CHOICES) menu.appendChild(menuItem(false, lbl, ()=>verifyMessage(null, rev)));
+  for (const a of ((CFG && CFG.agent_inventory) || []).filter(x=>x.reviewer_enabled)){
+    const item = menuItem(false, "Verify with " + a.name + " (ACP)", ()=>verifyMessage(null, a.id));
+    menu.appendChild(item);
+  }
+}
+async function verifyMessage(seq, reviewer){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  const targetSeq = seq || (VERIFIABLE_SEQS.length ? VERIFIABLE_SEQS[VERIFIABLE_SEQS.length - 1] : null);
+  if (!targetSeq){ toast("No AI reply to verify yet."); return; }
+  const body = reviewer ? {seq: targetSeq, reviewer} : {seq: targetSeq};
+  setBusy(true);
+  try{
+    const d = await api("POST", "/api/verify", body);
+    const v = (d.review && d.review.verdict) || d.status || "done";
+    toast("Verification: " + v);
+    kick();
+  }catch(e){
+    if (e.message !== "auth") toast(e.message);
+  }finally{
+    setBusy(false);
+  }
+}
+async function sendVerifyFeedback(traceId, feedback){
+  try{
+    await api("POST", "/api/verify/feedback", {trace_id: traceId, feedback});
+    toast(feedback === "up" ? "Marked helpful" : "Marked unhelpful");
+    kick();
+  }catch(e){ if (e.message !== "auth") toast(e.message); }
+}
+
+/* ---------- dialogs: Retry, Blind test ---------- */
+function openDlg(title, html){ closeMenus(); $("dlgTitle").textContent = title; $("dlgBody").innerHTML = html; $("dlgRoot").classList.add("open"); }
+function closeDlg(){ $("dlgRoot").classList.remove("open"); }
+function modelOptions(aid, current){
+  const models = (MODELS[aid] && MODELS[aid].models) || [];
+  let h = '<option value="">Default model</option>' + models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join("");
+  if (current && !models.some(m=>m.id === current)) h += '<option value="'+esc(current)+'">'+esc(current)+'</option>';
+  return h;
+}
+function fillEfforts(sel, aid, modelId, want){
+  const ef = effortsFor(aid, modelId);
+  sel.innerHTML = '<option value="">Default'+(ef.def ? " ("+esc(ef.def)+")" : "")+'</option>' + ef.list.map(e=>'<option value="'+esc(e)+'">'+esc(e)+'</option>').join("");
+  if (want && !ef.list.includes(want)) sel.insertAdjacentHTML("beforeend", '<option value="'+esc(want)+'">'+esc(want)+'</option>');
+  sel.value = want || "";
+  return ef.list;
+}
+function openRetry(m){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  const a = m.role, s = (PANEL && PANEL.agents[a]) || {model:"", effort:""};
+  if (a.startsWith("acp-")){
+    openDlg("Retry " + (NAMES[a]||a), '<p class="hint">Retry with the locally pinned ACP model. No native fallback.</p><button class="send" id="rtGo">Retry</button>');
+    $("rtGo").onclick = async ()=>{ try{ await api("POST","/api/retry",{seq:m.seq}); closeDlg(); kick(); }catch(e){ if(e.message!=="auth") toast(e.message); } };
+    return;
+  }
+  openDlg("Retry " + (NAMES[a]||a),
+    '<p class="hint" style="margin:10px 0 4px">'+esc(NAMES[a]||a)+' answers again from the same point in the chat. The current reply stays as an earlier version.</p>' +
+    '<div class="field"><label for="rtModel">Model / version</label><select id="rtModel">'+modelOptions(a, s.model)+'</select></div>' +
+    '<div class="field"><label for="rtEffort">Reasoning effort</label><select id="rtEffort"></select></div>' +
+    '<div style="margin-top:12px"><button class="send" id="rtGo" style="height:40px">Retry</button></div>');
+  $("rtModel").value = s.model || "";
+  fillEfforts($("rtEffort"), a, s.model, s.effort);
+  $("rtModel").onchange = ()=>fillEfforts($("rtEffort"), a, $("rtModel").value, "");
+  $("rtGo").onclick = async ()=>{
+    try{ await api("POST","/api/retry",{seq:m.seq, model:$("rtModel").value, effort:$("rtEffort").value}); closeDlg(); kick(); }
+    catch(e){ if (e.message!=="auth") toast(e.message); }
+  };
+}
+function openCompare(){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  if (!$("input").value.trim() && !PENDING.length){ toast("Write the question to test in the message box first."); $("input").focus(); return; }
+  if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
+  const first = (PANEL && PANEL.order.find(a=>!a.startsWith("acp-") && PANEL.agents[a].enabled)) || "gpt";
+  const side = k=>'<div><div class="sec" style="margin-top:6px">Setting '+k.toUpperCase()+'</div><div class="field"><label for="cmpM'+k+'">Model</label><select id="cmpM'+k+'"></select></div><div class="field"><label for="cmpE'+k+'">Effort</label><select id="cmpE'+k+'"></select></div></div>';
+  openDlg("Blind test",
+    '<p class="hint" style="margin:10px 0 4px">Your message goes to one AI twice, with two settings. You see Answer 1 and Answer 2 without labels, pick the better one, and then the settings are revealed. Blind tests run read-only.</p>' +
+    '<div class="field"><label for="cmpAi">AI</label><select id="cmpAi">'+["gpt","gemini","claude"].map(a=>'<option value="'+a+'">'+NAMES[a]+'</option>').join("")+'</select></div>' +
+    '<div class="grid2">' + side("a") + side("b") + '</div>' +
+    '<div style="margin-top:12px"><button class="send" id="cmpGo" style="height:40px">Run blind test</button></div>');
+  const fill = ()=>{
+    const a = $("cmpAi").value, s = PANEL.agents[a];
+    for (const k of ["a","b"]){ $("cmpM"+k).innerHTML = modelOptions(a, s.model); $("cmpM"+k).value = s.model || ""; }
+    const list = fillEfforts($("cmpEa"), a, s.model, s.effort);
+    fillEfforts($("cmpEb"), a, s.model, list.length ? list[list.length-1] : "");   // default: same model, top effort
+    if ($("cmpEa").value === $("cmpEb").value && list.length > 1) $("cmpEa").value = list[0];
+  };
+  $("cmpAi").value = first; fill();
+  $("cmpAi").onchange = fill;
+  for (const k of ["a","b"]) $("cmpM"+k).onchange = ()=>fillEfforts($("cmpE"+k), $("cmpAi").value, $("cmpM"+k).value, "");
+  $("cmpGo").onclick = async ()=>{
+    const body = {text: $("input").value.trim(), attachments: PENDING.map(f=>f.id), kids: KIDS, aid: $("cmpAi").value,
+                  a: {model: $("cmpMa").value, effort: $("cmpEa").value}, b: {model: $("cmpMb").value, effort: $("cmpEb").value}};
+    try{ await api("POST", "/api/compare", body); closeDlg(); clearComposer(); kick(); }
+    catch(e){ if (e.message!=="auth") toast(e.message); }
+  };
+}
+
+/* ---------- search ---------- */
+let searchTimer = null;
+function openSearch(){ closeMenus(); $("searchRoot").classList.add("open"); setTimeout(()=>$("searchIn").focus(), 60); }
+function closeSearch(){ $("searchRoot").classList.remove("open"); }
+async function runSearch(){
+  const q = $("searchIn").value.trim();
+  if (q.length < 2){ $("hits").innerHTML = ""; $("searchInfo").textContent = q ? "Type at least 2 characters." : ""; return; }
+  try{
+    const d = await api("GET", "/api/search?q=" + encodeURIComponent(q));
+    if (q !== $("searchIn").value.trim()) return;   // a newer search is on its way
+    const n = d.hits.length;
+    $("searchInfo").textContent = n ? (n >= 50 ? "50+ matches" : n + (n > 1 ? " matches" : " match")) : "No matches.";
+    const re = new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig");
+    $("hits").innerHTML = "";
+    for (const h of d.hits){
+      const li = document.createElement("li");
+      const who = h.role === "user" ? (CFG.user_name || "You") : h.role === "title" ? "Thread title" : (NAMES[h.role] || h.role);
+      const when = h.ts ? new Date(h.ts*1000).toLocaleDateString() : "";
+      li.innerHTML = '<b>'+esc(h.title)+'</b><span>'+esc(who)+(when ? " · " + esc(when) : "")+': '+esc(h.snippet).replace(re, s=>'<mark>'+s+'</mark>')+'</span>';
+      li.onclick = ()=>jumpTo(h);
+      $("hits").appendChild(li);
+    }
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+async function jumpTo(h){
+  if (h.chat !== chatId){
+    try{ await api("POST", "/api/open", {id: h.chat}); }catch(e){ toast("Can't switch threads while the AIs are replying."); return; }
+  }
+  JUMP = h.seq; closeSearch(); closeSheet(); closeWorkspace(); kick();
+}
+
+/* ---------- blind-test totals ---------- */
+async function loadBlindStats(){
+  try{
+    const d = await api("GET", "/api/blindtests");
+    const box = $("btStats");
+    if (!d.groups.length){ box.textContent = "No blind tests yet. Write a question, then tap Blind test."; return; }
+    box.innerHTML = d.groups.map(g=>'<div class="agentbox"><b>'+esc(NAMES[g.aid]||g.aid)+'</b> · '+g.tests+' test'+(g.tests > 1 ? "s" : "")+
+      '<div class="stat">'+g.settings.map(s=>esc(s)+": "+g.wins[s]+" win"+(g.wins[s] === 1 ? "" : "s")).join("\n")+(g.ties ? "\nTies: " + g.ties : "")+'</div></div>').join("");
+  }catch(e){}
+}
+
+/* ---------- Android app: files and text shared into the app ---------- */
+window.aigcShared = function(p){
+  try{
+    p = p || {};
+    if (p.text){ const ta = $("input"); ta.value = (ta.value ? ta.value + "\n" : "") + p.text; autosize(); }
+    for (const f of (p.files || [])){
+      if (PENDING.length >= 6){ toast("Up to 6 attachments per message."); break; }
+      PENDING.push({id: f.id, name: f.name, kind: f.kind, size: f.size, uploading: false, preview: f.kind === "image" ? fileUrl(f.id) : ""});
+    }
+    renderPending();
+    if ((p.errors || []).length) toast(p.errors.join(" · "));
+    $("input").focus();
+  }catch(e){}
+};
+function autosize(){ const ta=$("input"); ta.style.height="auto"; ta.style.height=Math.min(ta.scrollHeight, innerHeight*0.4)+"px"; }
+
+/* ---------- settings ---------- */
+let KIDS = "auto";
+function cycleKids(){
+  KIDS = KIDS === "auto" ? "on" : KIDS === "on" ? "off" : "auto";
+  $("kidsBtn").textContent = "Kids notes: " + KIDS.charAt(0).toUpperCase() + KIDS.slice(1);
+}
+let MEM_LOADED = null;   // memory file as last loaded, so a stale textarea can't be saved over an added note
+async function loadMemory(){
+  try{ const d = await api("GET", "/api/memory"); MEM_LOADED = d.text; $("memText").value = d.text; $("memInfo").textContent = d.text.length + " / " + d.max + " characters"; }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+async function saveMemory(){
+  try{
+    await api("POST", "/api/memory", {text: $("memText").value});
+    await saveCfg({memory_keywords: $("memKw").value.split(",").map(x=>x.trim()).filter(Boolean)});
+    toast("Memory saved."); loadMemory();
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+const MEM_KIND = {verified_fix: "Verified fix", confirmed_issue: "Recurring issue you found helpful", rejected_pattern: "Recurring flag you found unhelpful"};
+async function loadMemProposals(){
+  const box = $("memProps");
+  try{
+    const d = await api("GET", "/api/memory/proposals");
+    box.textContent = "";
+    const list = (d && d.proposals) || [];
+    box.className = list.length ? "" : "hint";
+    if (!list.length){ box.textContent = "No suggestions yet."; return; }
+    for (const p of list){
+      const ev = p.evidence || {};
+      const card = document.createElement("div");
+      card.className = "memprop";
+      const head = document.createElement("div");
+      head.className = "hint";
+      const bits =[(ev.reviews || 0) + (ev.reviews === 1 ? " review" : " reviews")];
+      if (ev.fixed_and_reapproved) bits.push(ev.fixed_and_reapproved + " fixed and re-approved");
+      if (ev.helpful) bits.push(ev.helpful + " marked helpful");
+      if (ev.unhelpful) bits.push(ev.unhelpful + " marked unhelpful");
+      head.textContent = (MEM_KIND[p.kind] || p.kind) + " · " + bits.join(" · ") + (p.category ? " · " + p.category : "");
+      card.appendChild(head);
+      if (p.flags && p.flags.length){
+        const warn = document.createElement("div");
+        warn.className = "bad";
+        warn.textContent = "Check before adding: " + p.flags.join("; ");
+        card.appendChild(warn);
+      }
+      const ta = document.createElement("textarea");
+      ta.rows = 3; ta.style.width = "100%"; ta.maxLength = d.max_note_chars || 300; ta.value = p.text || "";
+      ta.setAttribute("aria-label", "Suggested note");
+      card.appendChild(ta);
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;gap:8px";
+      const add = document.createElement("button");
+      add.className = "mini"; add.textContent = "Add to memory";
+      add.onclick = () => decideMemProposal(p.id, "accept", ta.value);
+      const skip = document.createElement("button");
+      skip.className = "mini"; skip.textContent = "Dismiss";
+      skip.onclick = () => decideMemProposal(p.id, "reject");
+      row.appendChild(add); row.appendChild(skip);
+      card.appendChild(row);
+      box.appendChild(card);
+    }
+  }catch(e){ if (e.message!=="auth"){ box.className = "hint"; box.textContent = "Couldn't load suggestions: " + e.message; } }
+}
+async function decideMemProposal(id, action, text){
+  if (action === "accept" && $("memText").value !== (MEM_LOADED === null ? "" : MEM_LOADED)){
+    toast("Save or undo your memory file edits first."); return;
+  }
+  try{
+    await api("POST", "/api/memory/proposals", action === "accept" ? {id, action, text} : {id, action});
+    toast(action === "accept" ? "Added to memory." : "Suggestion dismissed.");
+    if (action === "accept") await loadMemory();
+    loadMemProposals();
+  }catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+function openWorkspace(){
+  closeMenus(); $("workspaceRoot").inert = false; $("workspaceRoot").setAttribute("aria-hidden","false");
+  $("workspaceRoot").classList.add("open"); document.body.classList.add("workspace-open");
+  $("workspaceBtn").setAttribute("aria-expanded","true"); loadChats();
+}
+function closeWorkspace(){
+  closeMenus(); $("workspaceRoot").classList.remove("open"); document.body.classList.remove("workspace-open");
+  if ($("workspaceRoot").contains(document.activeElement)) $("workspaceBtn").focus();
+  $("workspaceRoot").inert = true; $("workspaceRoot").setAttribute("aria-hidden","true");
+  $("workspaceBtn").setAttribute("aria-expanded","false");
+}
+function openSheet(){ closeWorkspace(); closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
+function closeSheet(){ $("sheetRoot").classList.remove("open"); }
+/* Android Back: the app calls WebView.goBack() when there is history, so an open overlay pushes one entry and
+   Back (popstate) closes the top overlay instead of leaving the app. Closing it any other way pops the entry. */
+const OVERLAYS = [["pickRoot", closePicker], ["dlgRoot", closeDlg], ["searchRoot", closeSearch], ["sheetRoot", closeSheet], ["workspaceRoot", closeWorkspace]];
+let BACK_ARMED = false;
+function overlayOpen(){ return !!document.querySelector(".menu.open") || OVERLAYS.some(([id])=>$(id).classList.contains("open")); }
+function syncBack(){
+  const open = overlayOpen();
+  if (open && !BACK_ARMED){ BACK_ARMED = true; history.pushState({gcOverlay: 1}, ""); }
+  else if (!open && BACK_ARMED){ BACK_ARMED = false; history.back(); }
+}
+function onBack(){
+  BACK_ARMED = false;
+  if (document.querySelector(".menu.open")) closeMenus();
+  else { const top = OVERLAYS.find(([id])=>$(id).classList.contains("open")); if (top) top[1](); }
+  syncBack();
+}
+async function loadExperienceStats(){
+  try{
+    const d = await api("GET", "/api/experience");
+    const box = $("expStats");
+    box.textContent = "";
+    const total = +(d && d.total) || 0;
+    if (!total){ box.textContent = "No verification runs yet."; return; }
+    const sum = document.createElement("div");
+    sum.textContent = "Total recorded runs: " + total;
+    box.appendChild(sum);
+    const cands = d.candidates || {};
+    for (const [aid, info] of Object.entries(cands)){
+      const line = document.createElement("div");
+      const sc = info && typeof info === "object" ? (info.lcb != null ? info.lcb : info.score) : info;
+      const n = info && typeof info === "object" && info.samples != null ? " (" + info.samples + " samples)" : "";
+      line.textContent = (NAMES[aid] || aid) + ": score " + Number(sc || 0).toFixed(2) + n;
+      box.appendChild(line);
+    }
+  }catch(e){}
+}
+function statLine(aid){
+  const x = (CFG.health||{})[aid];
+  if (!x) return CFG.health_busy ? "Checking…" : "Not checked yet.";
+  if (!x.bin) return '<span class="bad">CLI not found on PATH.</span> Install it or set its path.';
+  let s = "Path: " + esc(x.bin) + (x.version ? "\nVersion: " + esc(x.version) : "");
+  if (x.auth) s += "\nSign-in: " + (x.auth_ok === true ? '<span class="ok">' : x.auth_ok === false ? '<span class="bad">' : "<span>") + esc(x.auth) + "</span>";
+  return s;
+}
+function renderSettings(){
+  $("userName").value = CFG.user_name; $("mode").value = CFG.mode; $("style").value = CFG.style; $("timeout").value = CFG.timeout_sec;
+  $("memOn").checked = CFG.memory_on !== false; $("memKw").value = (CFG.memory_keywords||[]).join(", ");
+  $("memoAgent").value = CFG.memo_agent || "claude";
+  $("orchOn").checked = CFG.orchestration_enabled !== false;
+  $("verifyPolicy").value = CFG.verify_policy || "auto";
+  $("ver").textContent = "v" + CFG.version;
+  $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
+  const inventory = $("agentInventory");
+  inventory.replaceChildren();
+  for (const a of (CFG.agent_inventory || [])){
+    const row = document.createElement("div");
+    row.className = "stat";
+    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "") + (a.chat_enabled ? " · chat approved" : "") + (["free","deepseek","openrouter"].includes(a.pool) ? " · " + a.pool : "");
+    if (a.found && a.can_scan){
+      const button=document.createElement("button");button.className="mini";button.textContent="Models";
+      button.onclick=()=>openModelCatalog(a.id);row.append(" ",button);
+    }
+    inventory.appendChild(row);
+  }
+  if (CFG.agent_registry_error){
+    const warning = document.createElement("div");
+    warning.textContent = CFG.agent_registry_error;
+    inventory.appendChild(warning);
+  }
+  const box = $("clis"); box.innerHTML = "";
+  ["gpt","gemini","claude"].forEach(a=>{
+    const meta = CFG.meta[a];
+    const d = document.createElement("div"); d.className = "agentbox";
+    d.innerHTML = '<div style="display:flex;gap:8px;align-items:center"><span class="av '+a+'" style="width:22px;height:22px;font-size:9.5px">'+INIT[a]+'</span><b>'+esc(meta.name)+'</b><span class="hint">'+esc(meta.via)+'</span></div>'+
+      '<input type="text" style="margin-top:8px" data-bin placeholder="Path to '+esc(meta.cli)+' (blank = find on PATH)" value="'+esc(CFG.bins[a]||"")+'">'+
+      '<div class="stat">'+statLine(a)+'</div>';
+    d.querySelector("[data-bin]").onchange = e=>saveCfg({bins:{[a]:e.target.value}}).then(()=>{ checkHealth(); loadModels(true); });
+    box.appendChild(d);
+  });
+}
+async function saveCfg(patch){
+  try{ CFG = await api("POST", "/api/config", patch); renderSettings(); renderLineup(); renderDiscuss(); renderSum(); }
+  catch(e){ if (e.message!=="auth") toast(e.message); }
+}
+async function checkHealth(){
+  try{ await api("POST", "/api/health", {}); }catch(e){ return; }
+  for (let i=0;i<45;i++){
+    await new Promise(r=>setTimeout(r, 1000));
+    try{ CFG = await api("GET", "/api/config"); }catch(e){ return; }
+    if (!CFG.health_busy) break;
+  }
+  renderLineup(); if ($("sheetRoot").classList.contains("open")) renderSettings();
+}
+async function loadChats(){
+  try{
+    const d = await api("GET", "/api/chats"); $("chats").innerHTML = "";
+    for (const c of d.chats.slice(0, 60)){
+      const li = document.createElement("li"); if (c.id === d.current) li.className = "cur";
+      const when = c.created ? new Date(c.created*1000).toLocaleDateString() : "";
+      li.innerHTML = "<span>"+esc(c.title)+"</span><small>"+esc(when)+" · "+c.count+"</small>";
+      li.onclick = async ()=>{ try{ await api("POST","/api/open",{id:c.id}); closeSheet(); closeWorkspace(); kick(); }catch(e){ toast("Can't switch while the AIs are replying."); } };
+      $("chats").appendChild(li);
+    }
+  }catch(e){}
+}
+function profileOf(a){return ((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a)||{};}
+function isFree(a){return profileOf(a).pool==="free";}
+function taggedName(a){return (NAMES[a]||a)+(isFree(a)?" · Free":"");}
+function openModelCatalog(initial){
+  if(busy){toast("Stop the active turn before discovering models.");return;}
+  const entries=((CFG&&CFG.agent_inventory)||[]).filter(a=>a.can_scan || ["rpc-codex","cli-kiro","cli-ori","cli-hermes","cli-dsh","cli-openrouter","cli-gemini-api"].includes(a.id));
+  const available=entries.filter(a=>a.found&&a.can_scan);
+  openDlg("Local model catalog",'<div class="hint">Scan an installed harness without a model prompt. Discovered does not mean authenticated or runnable.</div><div class="field"><label>Harness</label><select id="catalogAgent"></select></div><button class="mini" id="catalogScan">Scan models</button><div class="field"><input id="catalogSearch" type="search" placeholder="Search provider or model"></div><label class="switch"><input id="catalogFree" type="checkbox"> Free models only</label><div class="hint" id="catalogStatus"></div><div id="catalogRows"></div>');
+  const select=$("catalogAgent");
+  for(const a of entries){
+    const opt=document.createElement("option");opt.value=a.id;opt.textContent=a.name+(a.found?(a.can_scan?"":" · discovery pending"):" · not installed");opt.disabled=!a.found||!a.can_scan;select.appendChild(opt);
+  }
+  if(available.some(a=>a.id===initial))select.value=initial;else if(available.length)select.value=available[0].id;
+  let rows=((CFG&&CFG.agent_inventory)||[]).filter(a=>a.chat_enabled&&a.pool==="free").map(a=>({id:a.model,name:a.name,provider:a.provider,routes:[a.id],free:true}));
+  function draw(){
+    if(!$("catalogRows"))return;
+    const root=$("catalogRows");root.replaceChildren();
+    const q=$("catalogSearch").value.trim().toLowerCase(), only=$("catalogFree").checked;
+    const groups=new Map();
+    for(const r of rows){
+      const free=r.free===true;
+      if(only&&!free||q&&!((r.name+" "+r.id+" "+r.provider).toLowerCase().includes(q)))continue;
+      const provider=r.provider||"Other";
+      if(!groups.has(provider)){
+        const title=document.createElement("div");title.className="sec";title.textContent=provider;root.appendChild(title);groups.set(provider,true);
+      }
+      const el=document.createElement("div");el.className="catalog-row";
+      const title=document.createElement("strong");title.textContent=r.name||r.id;
+      const meta=document.createElement("div");meta.className="hint";meta.textContent=r.id+" · "+(free?"Free · price checked on execution":(r.id.endsWith(":free")?"Free-labelled · not verified":"Price not verified"));
+      el.append(title,meta);
+      if(r.routes&&r.routes.length){
+        const route=document.createElement("button");route.className="mini";route.textContent="Chat via registered route";
+        route.onclick=()=>{closeDlg();conversationDialog(false);};el.appendChild(route);
+      }else{const tag=document.createElement("div");tag.className="hint";tag.textContent="Discovery only";el.appendChild(tag);}
+      root.appendChild(el);
+    }
+    if(!root.childElementCount)root.textContent="No matching models.";
+  }
+  $("catalogSearch").oninput=draw;$("catalogFree").onchange=draw;
+  $("catalogScan").disabled=!available.length;
+  $("catalogScan").onclick=async()=>{
+    const id=select.value;if(!available.some(a=>a.id===id))return;
+    $("catalogScan").disabled=true;$("catalogStatus").textContent="Inspecting model catalog…";
+    try{
+      const data=await api("POST","/api/agents/models",{agent:id});
+      if(!$("catalogRows"))return;
+      rows=data.models||[];$("catalogStatus").textContent=rows.length+" discovered · "+(data.current?"Current: "+data.current:"No active model confirmed");draw();
+    }catch(e){if($("catalogStatus"))$("catalogStatus").textContent=e.message;}
+    finally{if($("catalogScan"))$("catalogScan").disabled=false;}
+  };
+  $("catalogStatus").textContent="Registered free models · choose a harness to scan its catalog.";draw();
+}
+function conversationDialog(isNew){
+  if (!PANEL || busy) return;
+  const ids=PANEL.order.slice(), current=PANEL.team||{};
+  const freeIds=ids.filter(a=>isFree(a)&&profileOf(a).found);
+  let freeOnly=false;
+  const active=ids.filter(a=>PANEL.agents[a].enabled);
+  let selected=isNew?[active[0]||ids[0]]:active.slice();
+  let chosen=isNew?"single":PANEL.conversation_mode==="team"?"team":selected.length===1?"single":"group";
+  let roles={orchestrator:current.orchestrator||ids[0],coordinator:current.coordinator||ids[1]||ids[0],
+             executors:(current.executors||[]).length?current.executors.slice():[ids[2]||ids[0]],
+             verifier:current.verifier||"",policy:current.policy||"adaptive",instructions:{...(current.instructions||{})}};
+  const providerOf=a=>(((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a)||{}).provider||"";
+  const groups=(render,select=false)=>{
+    const shown=freeOnly?freeIds:ids;
+    const names=[...new Set(shown.map(providerOf).filter(Boolean))];
+    return shown.filter(a=>!providerOf(a)).map(render).join("")+names.map(name=>
+      (select?'<optgroup label="'+esc(name)+'">':'<div class="sec">'+esc(name)+'</div>')+
+      shown.filter(a=>providerOf(a)===name).map(render).join("")+(select?"</optgroup>":"")).join("");
+  };
+  const options=(value,empty=false)=>(empty?'<option value="">None</option>':"")+groups(a=>'<option value="'+esc(a)+'"'+(a===value?" selected":"")+'>'+esc(taggedName(a))+'</option>',true);
+  openDlg(isNew?"New conversation":"Conversation mode",'<div id="convSetup"></div>');
+  function render(){
+    const box=$("convSetup");
+    box.innerHTML='<div class="conv-modes">'+[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants"],["team","Orchestrated workspace","Plan, delegate, synthesize"]].map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div>'+(freeIds.length?'<label class="switch"><input id="convFreeOnly" type="checkbox" '+(freeOnly?'checked':'')+'> Free-only preset</label>':'')+'<div id="convFields"></div><button class="send" id="convSave">'+(isNew?"Start conversation":"Apply mode")+'</button>';
+    box.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{chosen=b.dataset.mode;if(chosen==="single") selected=[selected[0]||ids[0]];render();});
+    if($("convFreeOnly"))$("convFreeOnly").onchange=e=>{
+      freeOnly=e.target.checked;
+      if(freeOnly){
+        selected=selected.filter(a=>freeIds.includes(a));
+        if(!selected.length)selected=[freeIds[0]];
+        if(chosen==="group"&&selected.length<2&&freeIds.length>1)selected=freeIds.slice(0,2);
+        if(!freeIds.includes(roles.orchestrator))roles.orchestrator=freeIds[0];
+        if(!freeIds.includes(roles.coordinator))roles.coordinator=freeIds[1]||freeIds[0];
+        roles.executors=roles.executors.filter(a=>freeIds.includes(a));
+        if(!roles.executors.length)roles.executors=[freeIds[2]||freeIds[0]];
+        roles.verifier="";
+      }render();
+    };
+    const fields=$("convFields");
+    if(chosen!=="team"){
+      fields.innerHTML='<div class="sec">Participants</div>'+groups(a=>'<label class="switch"><input type="'+(chosen==="single"?"radio":"checkbox")+'" name="convAgent" value="'+esc(a)+'" '+(selected.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>');
+      fields.querySelectorAll("input").forEach(el=>el.onchange=()=>{selected=chosen==="single"?[el.value]:ids.filter(a=>[...fields.querySelectorAll("input:checked")].some(x=>x.value===a));});
+    }else{
+      fields.innerHTML='<div class="field"><label>Orchestrator</label><select id="cvOrch">'+options(roles.orchestrator)+'</select></div><div class="field"><label>Coordinator</label><select id="cvCoord">'+options(roles.coordinator)+'</select></div><div class="sec">Executors</div>'+groups(a=>'<label class="switch"><input type="checkbox" name="cvExec" value="'+esc(a)+'" '+(roles.executors.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>')+'<div class="field"><label>Independent verifier (optional)</label><select id="cvVerify">'+(freeOnly?'<option value="">None - independent identity unverified</option>':options(roles.verifier,true))+'</select></div><div class="field"><label>Execution policy</label><select id="cvPolicy"><option value="adaptive">Adaptive</option><option value="always">Always delegate</option></select></div><details><summary>Role instructions</summary>'+["orchestrator","coordinator","executor","verifier"].map(k=>'<div class="field"><label>'+k+'</label><textarea rows="3" maxlength="2000" data-role="'+k+'" placeholder="Use default role instructions">'+esc(roles.instructions[k]||"")+'</textarea></div>').join("")+'</details><p class="hint">Text-only preview. Up to three tasks, seven calls. No automatic agent fallback. Each selected route may consume its own quota.</p>';
+      $("cvPolicy").value=roles.policy;
+      for(const [id,k] of [["cvOrch","orchestrator"],["cvCoord","coordinator"],["cvVerify","verifier"],["cvPolicy","policy"]]) $(id).onchange=e=>roles[k]=e.target.value;
+      fields.querySelectorAll("[name=cvExec]").forEach(el=>el.onchange=()=>roles.executors=[...fields.querySelectorAll("[name=cvExec]:checked")].map(x=>x.value));
+      fields.querySelectorAll("[data-role]").forEach(el=>el.oninput=()=>{if(el.value.trim())roles.instructions[el.dataset.role]=el.value;else delete roles.instructions[el.dataset.role];});
+    }
+    $("convSave").onclick=async()=>{
+      const participants=chosen==="team"?[...new Set([roles.orchestrator,roles.coordinator,...roles.executors,roles.verifier].filter(Boolean))]:selected;
+      if(!participants.length||(chosen==="group"&&participants.length<2)||(chosen==="team"&&!roles.executors.length)){toast("Choose the required participants.");return;}
+      if(freeOnly&&participants.some(a=>!freeIds.includes(a))){toast("Free-only preset requires free participants.");return;}
+      $("convSave").disabled=true;
+      try{
+        const d=await api("POST",isNew?"/api/new":"/api/panel",{conversation_mode:chosen==="team"?"team":"direct",participants,team:roles});
+        if(d.panel){PANEL=d.panel;renderLineup();} closeDlg();closeSheet();closeWorkspace();kick();
+      }catch(e){toast(e.message);if($("convSave"))$("convSave").disabled=false;}
+    };
+  }
+  render();
+}
+function newChat(){ conversationDialog(true); }
+
+/* ---------- wire up ---------- */
+async function init(){
+  if (!TOKEN){ lockScreen(); return; }
+  try{ CFG = await api("GET", "/api/config"); }catch(e){ if (e.message!=="auth") toast(e.message); return; }
+  syncAgentNames();
+  $("sendBtn").onclick = send;
+  $("discussBtn").onclick = ()=>discuss();
+  $("discussArrow").onclick = e=>{ e.stopPropagation(); renderDiscuss(); toggleMenu("discussMenu"); };
+  $("sumBtn").onclick = ()=>sumUp();
+  $("sumArrow").onclick = e=>{ e.stopPropagation(); renderSum(); toggleMenu("sumMenu"); };
+  $("verifyBtn").onclick = ()=>verifyMessage(null, null);
+  $("verifyArrow").onclick = e=>{ e.stopPropagation(); renderVerifyMenu(); toggleMenu("verifyMenu"); };
+  $("cmpBtn").onclick = openCompare;
+  document.addEventListener("click", e=>{ if (!e.target.closest(".split")) closeMenus(); });
+  $("searchBtn").onclick = openSearch; $("closeSearch").onclick = closeSearch; $("searchScrim").onclick = closeSearch;
+  $("searchIn").addEventListener("input", ()=>{ clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
+  $("dlgClose").onclick = closeDlg; $("dlgScrim").onclick = closeDlg;
+  $("memoAgent").onchange = e=>saveCfg({memo_agent: e.target.value});
+  $("orchOn").onchange = e=>saveCfg({orchestration_enabled: e.target.checked});
+  $("verifyPolicy").onchange = e=>saveCfg({verify_policy: e.target.value});
+  renderDiscuss(); renderSum(); renderVerifyMenu();
+  $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
+  $("workspaceBtn").onclick = ()=> $("workspaceRoot").classList.contains("open") ? closeWorkspace() : openWorkspace(); $("closeWorkspace").onclick=closeWorkspace; $("workspaceScrim").onclick=closeWorkspace;
+  $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
+  $("workspaceModelsBtn").onclick=()=>openModelCatalog(); $("scanModelsBtn").onclick=()=>openModelCatalog();
+  $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat; $("conversationModeBtn").onclick=()=>conversationDialog(false);
+  $("healthBtn").onclick = ()=>{ CFG.health_busy = true; renderSettings(); checkHealth(); };
+  $("userName").onchange = e=>saveCfg({user_name:e.target.value});
+  $("memOn").onchange = e=>saveCfg({memory_on:e.target.checked});
+  $("memSave").onclick = saveMemory; $("kidsBtn").onclick = cycleKids;
+  $("mode").onchange = e=>saveCfg({mode:e.target.value});
+  $("style").onchange = e=>saveCfg({style:e.target.value});
+  $("timeout").onchange = e=>saveCfg({timeout_sec:+e.target.value||300});
+  // picker
+  $("pkDone").onclick = closePicker; $("pickScrim").onclick = closePicker;
+  $("pkOn").onchange = e=>setPanel({agents:{[pickAid]:{enabled:e.target.checked}}});
+  $("pkMode").onchange = e=>setPanel({agents:{[pickAid]:{mode:e.target.value}}});
+  $("pkWeb").onchange = e=>setPanel({agents:{[pickAid]:{[PANEL.full ? "full_web" : "web"]:e.target.checked}}});
+  $("pkDir").onchange = e=>setPanel({workdir:e.target.value.trim()});
+  $("pkModel").onchange = e=>{
+    const v = e.target.value;
+    if (v === "__custom__"){ $("pkCustomWrap").style.display = ""; $("pkCustom").focus(); return; }
+    setPanel({agents:{[pickAid]:{model:v, effort:""}}});
+  };
+  $("pkCustom").onchange = e=>setPanel({agents:{[pickAid]:{model:e.target.value.trim(), effort:""}}});
+  $("pkEffort").onchange = e=>setPanel({agents:{[pickAid]:{effort:e.target.value}}});
+  const move = dir=>{ const o = PANEL.order.slice(); const i = o.indexOf(pickAid), j = i+dir; if (j<0||j>=o.length) return; [o[i],o[j]]=[o[j],o[i]]; setPanel({order:o}); };
+  $("pkUp").onclick = ()=>move(-1); $("pkDown").onclick = ()=>move(1);
+  $("pkRefresh").onclick = ()=>{ $("pkSrc").textContent = "refreshing…"; loadModels(true); };
+  document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); closeWorkspace(); } });
+  const ta = $("input");
+  $("clipBtn").onclick = ()=>$("fileIn").click();
+  $("fileIn").onchange = e=>{ addFiles(e.target.files); e.target.value = ""; };
+  ta.addEventListener("paste", e=>{ const fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length){ e.preventDefault(); addFiles(fs); } });
+  const mainEl = $("main");
+  mainEl.addEventListener("dragover", e=>{ e.preventDefault(); mainEl.classList.add("drop"); });
+  mainEl.addEventListener("dragleave", ()=>mainEl.classList.remove("drop"));
+  mainEl.addEventListener("drop", e=>{ e.preventDefault(); mainEl.classList.remove("drop"); addFiles(e.dataTransfer.files); });
+  ta.addEventListener("input", autosize);
+  try{ const d = localStorage.getItem("gc_draft"); if (d && !ta.value){ ta.value = d; autosize(); } }catch(e){}
+  ta.addEventListener("input", saveDraft);
+  document.addEventListener("click", e=>{ const b = e.target.closest && e.target.closest(".cpy"); if (b) copyCode(b); });
+  addEventListener("popstate", onBack);
+  new MutationObserver(syncBack).observe(document.body, {subtree: true, attributes: true, attributeFilter: ["class"]});
+  ta.addEventListener("keydown", e=>{ if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); } });
+  poll();
+  loadModels(false);
+  if (CFG.health_busy || !Object.keys(CFG.health||{}).length) checkHealth();
+}
+init();
+})();
+</script>
+</body>
+</html>

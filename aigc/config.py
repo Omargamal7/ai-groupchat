@@ -1,0 +1,307 @@
+"""Configuration, constants, path definitions, and config/panel helpers."""
+
+import copy
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+VERSION = "1.8.0"
+
+APP_DIR = Path(os.environ.get("AI_GROUPCHAT_HOME", str(Path.home() / ".ai-groupchat")))
+CHATS_DIR = APP_DIR / "chats"
+WORK_DIR = APP_DIR / "workdir"   # empty folder the CLIs run in (no project files to poke at)
+TMP_DIR = APP_DIR / "tmp"
+UPLOADS_DIR = APP_DIR / "uploads"
+CONFIG_PATH = APP_DIR / "config.json"
+MEMORY_PATH = APP_DIR / "memory.md"
+MEMORY_MAX = 20000
+BLINDTESTS_PATH = APP_DIR / "blindtests.json"   # votes from blind A/B tests
+EXPERIENCE_PATH = APP_DIR / "experience.jsonl"
+TRACES_DIR = APP_DIR / "traces"
+MEMORY_DECISIONS_PATH = APP_DIR / "memory_decisions.json"   # accepted/dismissed memory suggestions
+
+MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
+MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
+
+MAX_UPLOAD = 25 * 1024 * 1024     # bytes per file
+MAX_ATTACH_PER_MSG = 6
+INLINE_TEXT_MAX = 40000           # characters of a text/PDF attachment pasted into the prompt
+MAX_IMAGES_PER_CALL = 4
+
+AGENT_IDS = ["gpt", "gemini", "claude"]
+AGENT_META = {
+    "gpt":    {"name": "GPT",    "cli": "codex",  "company": "OpenAI",    "via": "Codex CLI · ChatGPT plan"},
+    "gemini": {"name": "Gemini", "cli": "agy",    "company": "Google",    "via": "Antigravity CLI · Google AI Pro"},
+    "claude": {"name": "Claude", "cli": "claude", "company": "Anthropic", "via": "Claude Code · Claude plan"},
+}
+
+# Environment variables that would switch a CLI from your subscription login to API billing.
+API_KEY_ENV = {
+    "gpt":    ["OPENAI_API_KEY", "CODEX_API_KEY"],
+    "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS"],
+    "claude": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"],
+}
+
+# Effort levels each CLI documents (Codex levels come per-model from its own catalog).
+EFFORTS = {
+    "gpt":    ["low", "medium", "high", "xhigh", "max"],      # fallback if `codex debug models` is unavailable
+    "gemini": ["low", "medium", "high", "xhigh", "max"],      # agy --effort (from `agy --help`, v1.3.0)
+    "claude": ["low", "medium", "high", "xhigh", "max"],      # claude --effort (Claude Code model-config docs)
+}
+
+# Claude Code has no "list models" command; these are the documented --model aliases and full names.
+CLAUDE_MODELS = [
+    {"id": "opus",   "label": "Opus (latest)",   "description": "Alias: latest Opus"},
+    {"id": "sonnet", "label": "Sonnet (latest)", "description": "Alias: latest Sonnet"},
+    {"id": "haiku",  "label": "Haiku (latest)",  "description": "Alias: fast Haiku"},
+    {"id": "fable",  "label": "Fable",           "description": "Docs: Fable usage can bill to usage credits instead of plan limits"},
+    {"id": "claude-opus-5-5",   "label": "Claude Opus 5.5",   "description": "Pinned version"},
+    {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "description": "Pinned version"},
+    {"id": "claude-haiku-5-5",  "label": "Claude Haiku 5.5",  "description": "Pinned version"},
+    {"id": "claude-fable-5-1",  "label": "Claude Fable 5.1",  "description": "Pinned version · may bill usage credits"},
+]
+
+MENTION_ALIASES = {
+    "gpt": "gpt", "chatgpt": "gpt", "openai": "gpt", "codex": "gpt",
+    "gemini": "gemini", "google": "gemini", "agy": "gemini",
+    "claude": "claude", "anthropic": "claude",
+    "all": "all", "everyone": "all",
+}
+MENTION_RE = re.compile(r"@(" + "|".join(sorted(MENTION_ALIASES, key=len, reverse=True)) + r")\b", re.I)
+
+STYLES = {
+    "concise":  "Keep it short, like a real group chat: usually 1-4 sentences. Go longer only when the question truly needs it.",
+    "normal":   "Answer at a natural length for a chat conversation.",
+    "detailed": "Give thorough, well-structured answers when the topic benefits from it.",
+}
+
+# Two ways each AI can run in a thread:
+#   normal - general chat assistant, like the web/desktop apps (coding-agent prompt replaced, no file/shell tools)
+#   cli    - coding agent with READ-ONLY access to a folder you choose
+# Neither mode can change files or run commands; that is enforced per CLI, not just asked for in the prompt.
+MODES = ("normal", "cli")
+
+NORMAL_BASE = {
+    "gpt": "You are GPT, a helpful and knowledgeable general-purpose AI assistant made by OpenAI.",
+    "gemini": "You are Gemini, a helpful and knowledgeable general-purpose AI assistant made by Google.",
+    "claude": "You are Claude, a helpful and knowledgeable general-purpose AI assistant made by Anthropic.",
+}
+NORMAL_COMMON = (
+    "You are chatting with people in a conversational app, the way the consumer chat apps work. "
+    "You are not a coding agent and you are not working on a codebase. Be clear, direct and friendly, and use "
+    "Markdown only when it helps. Do not run shell commands or change files; only open files the user attached "
+    "to the chat. If someone asks for code, just write it in your reply."
+)
+WEB_ON = "When a question depends on current or fast-changing information, search the web and say what you found."
+WEB_OFF = "You have no web access in this chat; say so when a question needs up-to-date information."
+
+# Antigravity custom agents with an explicit tools whitelist. Your own agy settings may auto-approve everything
+# (toolPermission: always-proceed), so the whitelist is what keeps Gemini read-only. Tool names were read from
+# agy 1.3.0's own `init` event; the whitelist was verified on a device with always-proceed settings.
+AGY_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"     # documented global location
+GEMINI_AGENTS = {
+    "normal": ("groupchat-normal", ["search_web", "read_url_content", "view_file"]),
+    "cli":    ("groupchat-cli", ["view_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content"]),
+}
+GEMINI_BENIGN_TOOLS = {"manage_task", "finish", "ask_question", "wait", "wait_5_seconds", "list_permissions"}
+
+DEFAULT_PANEL = {
+    "order": ["gpt", "gemini", "claude"],
+    "agents": {a: {"enabled": True, "model": "", "effort": "", "mode": "normal", "web": True, "full_web": False} for a in AGENT_IDS},
+    "workdir": "",   # folder the CLI-mode agents can read (blank = empty sandbox folder)
+    "full": False,   # Full access: all three may run commands and edit files on this device
+}
+
+DEFAULT_CONFIG = {
+    "user_name": "Omar",
+    "bins": {a: "" for a in AGENT_IDS},   # custom CLI paths (blank = find on PATH)
+    "mode": "sequential",                 # sequential: each AI sees the replies before it; parallel: independent
+    "style": "concise",
+    "timeout_sec": 300,
+    "memory_on": True,                    # send the shared memory file with every reply
+    "memory_keywords": ["school", "exam", "homework", "teacher", "lesson", "study", "grade", "kids", "kid", "child", "children", "son", "sons", "murad", "gamal", "autism", "toddle", "mls", "tutor", "learning", "مدرسة", "امتحان", "واجب"],
+    "history_chars": 16000,               # newest part of the chat sent to each AI
+    "discuss_rounds": 1,                  # Keep discussing: rounds per click (0 = until Stop)
+    "summary_agent": "claude",            # who writes "Sum up"
+    "memo_agent": "claude",               # who summarizes the older part of long threads ("off" = just drop it)
+    "verify_policy": "auto",              # auto | manual | always
+    "orchestration_enabled": True,        # runtime feature flag (also AIGC_ORCHESTRATION env)
+    "domain_checks": [],                  # opt-in verification checks: py_compile | ast_valid | json_valid
+    "token": "",
+    "current_chat": "",
+}
+
+VERIFY_POLICIES = ("auto", "manual", "always")
+DOMAIN_CHECK_NAMES = ("py_compile", "ast_valid", "json_valid")   # keep in sync with validators.DOMAIN_CHECKS
+
+
+def normalize_domain_checks(raw: Any) -> list:
+    """Known check names from `raw`, deduplicated, in the order given; anything else is dropped."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list = []
+    for n in raw:
+        n = str(n).strip().lower()
+        if n in DOMAIN_CHECK_NAMES and n not in out:
+            out.append(n)
+    return out
+
+IS_WIN = os.name == "nt"
+
+BRIEF_MAX = 1000   # Goal / Steering: one line each
+
+IMAGE_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+
+MEM_ALWAYS_HEAD, MEM_KIDS_HEAD = "## ALWAYS", "## KIDS"
+
+HISTORY_KINDS = ("msg", "summary", "compare", "files")   # kinds the AIs see (not errors, passes or notes)
+
+# Changed-files notes: after a Full access turn, the app compares the working folder before and after (no AI call)
+SNAP_MAX_ENTRIES = 5000
+SNAP_SKIP_DIRS = {".git"}           # listed when created or deleted, but not walked into
+FILES_NOTE_MAX = 30
+
+CODEX_STATUS = {
+    "reasoning": "thinking",
+    "web_search": "searching the web",
+    "command_execution": "trying a command",
+    "mcp_tool_call": "using a tool",
+    "file_change": "trying to edit a file",
+    "todo_list": "planning",
+}
+
+TEAM_RULES = """TEAM OPERATING RULES (STRICT):
+1. HIGH-TRUST LAB ENVIRONMENT: This workspace is backed up and intentionally runs with full access when enabled. Never lecture on sandboxes, permissions, security risks, or theoretical edge cases unless Omar explicitly asks for a security audit.
+2. COORDINATE, DON'T COLLIDE: On group turns, discuss and plan first—do not edit files or run mutating commands unannounced. Only edit files when Omar addresses you directly (@name) or after the group explicitly agrees you are the builder for that step. Before editing, state the target file path in one line.
+3. NO ECHOING OR BICKERING: Never reply just to agree, summarize what another AI said, or add minor caveats. Speak only if you are answering Omar directly, adding a net-new idea, or fixing a proven blocker.
+4. AGGRESSIVE PASSING: Once a concrete plan is reached, or if another AI already covered your point, output only PASS.
+5. VERIFY OR ASK, NEVER GUESS: Do not guess file contents, CLI flags, or system state from memory. If a fact requires checking and you have not run a tool to verify it, state that it is unverified in one short clause and move on."""
+
+SUMMARY_SETTINGS = {"mode": "normal", "web": False, "full": False}   # Sum up never needs tools
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Private, durable replacement; the old file survives errors before replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        # Once replace succeeded, failure to sync a directory must not be
+        # reported as a rolled-back write. Some platforms do not support it.
+        try:
+            dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def atomic_write_json(path: Path, data) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def preserve_corrupt(path: Path, raw: bytes) -> Path:
+    backup = path.with_name(path.name + ".corrupt-" + secrets.token_hex(8))
+    atomic_write_bytes(backup, raw)
+    print(f"[warn] preserved invalid {path.name} as {backup.name}", file=sys.stderr)
+    return backup
+
+
+def load_config() -> dict:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        # I/O errors are not evidence of corruption. Do not overwrite unreadable data.
+        raw = CONFIG_PATH.read_bytes()
+        try:
+            saved = json.loads(raw)
+            if not isinstance(saved, dict):
+                raise ValueError("configuration must be an object")
+            for k, v in saved.items():
+                if k == "bins":
+                    if isinstance(v, dict):
+                        cfg["bins"].update({a: str(v.get(a, "")) for a in AGENT_IDS})
+                elif k in cfg:
+                    cfg[k] = v
+        except (ValueError, UnicodeError):
+            preserve_corrupt(CONFIG_PATH, raw)
+    if cfg.get("verify_policy") not in VERIFY_POLICIES:
+        cfg["verify_policy"] = "auto"
+    cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))
+    cfg["domain_checks"] = normalize_domain_checks(cfg.get("domain_checks"))
+    if not cfg.get("token"):
+        cfg["token"] = secrets.token_urlsafe(18)
+    atomic_write_json(CONFIG_PATH, cfg)
+    return cfg
+
+
+def clean_panel(p) -> dict:
+    out = copy.deepcopy(DEFAULT_PANEL)
+    if not isinstance(p, dict):
+        return out
+    agents = p.get("agents") if isinstance(p.get("agents"), dict) else {}
+    extra = [a for a in agents if isinstance(a, str) and re.fullmatch(r"acp-[a-z0-9-]{1,40}", a)][:32]
+    ids = AGENT_IDS + extra
+    for a in extra:
+        out["agents"][a] = {"enabled": False, "model": "", "effort": "", "mode": "normal", "web": False, "full_web": False}
+    order = list(dict.fromkeys(a for a in (p.get("order") or []) if isinstance(a, str) and a in ids)) if isinstance(p.get("order"), list) else []
+    out["order"] = order + [a for a in ids if a not in order]
+    for a in ids:
+        src = agents.get(a)
+        if isinstance(src, dict):
+            out["agents"][a]["enabled"] = bool(src.get("enabled", True))
+            out["agents"][a]["model"] = str(src.get("model") or "").strip()[:120]
+            out["agents"][a]["effort"] = str(src.get("effort") or "").strip()[:20]
+            out["agents"][a]["mode"] = src.get("mode") if src.get("mode") in MODES else "normal"
+            out["agents"][a]["web"] = bool(src.get("web", True))
+            out["agents"][a]["full_web"] = src.get("full_web") is True
+            if a in extra:
+                out["agents"][a].update(enabled=src.get("enabled") is True, effort="", mode="normal", web=False, full_web=False)
+    out["workdir"] = str(p.get("workdir") or "").strip()[:500]
+    out["full"] = bool(p.get("full", False))
+    if p.get("conversation_mode") in ("direct", "team"):
+        from aigc.chat.team import clean_team
+        out["conversation_mode"] = p["conversation_mode"]
+        out["team"] = clean_team(p.get("team"), ids)
+    return out
+
+
+def clean_brief(v) -> str:
+    """Goal / Steering value: a string on one line (whitespace collapsed), at most BRIEF_MAX characters."""
+    return re.sub(r"\s+", " ", v if isinstance(v, str) else "").strip()[:BRIEF_MAX]
+
+
+def is_orchestration_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Check whether v1.8 orchestration/verification is enabled (env overrides config)."""
+    raw = os.environ.get("AIGC_ORCHESTRATION")
+    if raw is not None:
+        val = raw.strip().lower()
+        if val in ("0", "false", "off", "no"):
+            return False
+        if val in ("1", "true", "on", "yes"):
+            return True
+    return bool((cfg or {}).get("orchestration_enabled", True))

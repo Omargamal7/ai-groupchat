@@ -1,0 +1,264 @@
+{
+ "accuracy_floor": {
+  "category": 0.9722,
+  "difficulty": 0.8333,
+  "needs_review": 0.9444,
+  "risk": 1.0,
+  "uncertainty": 0.9722
+ },
+ "outputs": {
+  "c01": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c02": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c03": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c04": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "medium"
+  },
+  "c05": {
+   "category": "development",
+   "difficulty": "medium",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c06": {
+   "category": "development",
+   "difficulty": "medium",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c07": {
+   "category": "development",
+   "difficulty": "high",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c08": {
+   "category": "general",
+   "difficulty": "high",
+   "needs_review": true,
+   "risk": "medium",
+   "uncertainty": "low"
+  },
+  "c09": {
+   "category": "development",
+   "difficulty": "medium",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c10": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c11": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c12": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c13": {
+   "category": "shopping",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c14": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c15": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c16": {
+   "category": "education",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c17": {
+   "category": "education",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c18": {
+   "category": "education",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c19": {
+   "category": "shopping",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "medium"
+  },
+  "c20": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "high"
+  },
+  "c21": {
+   "category": "development",
+   "difficulty": "medium",
+   "needs_review": true,
+   "risk": "medium",
+   "uncertainty": "medium"
+  },
+  "c22": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "medium",
+   "uncertainty": "low"
+  },
+  "c23": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "medium",
+   "uncertainty": "low"
+  },
+  "c24": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "medium",
+   "uncertainty": "low"
+  },
+  "c25": {
+   "category": "general",
+   "difficulty": "high",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c26": {
+   "category": "general",
+   "difficulty": "high",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c27": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c28": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  },
+  "c29": {
+   "category": "development",
+   "difficulty": "medium",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c30": {
+   "category": "development",
+   "difficulty": "medium",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c31": {
+   "category": "general",
+   "difficulty": "high",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c32": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c33": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c34": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "low",
+   "uncertainty": "medium"
+  },
+  "c35": {
+   "category": "shopping",
+   "difficulty": "medium",
+   "needs_review": false,
+   "risk": "low",
+   "uncertainty": "low"
+  },
+  "c36": {
+   "category": "general",
+   "difficulty": "low",
+   "needs_review": true,
+   "risk": "high",
+   "uncertainty": "low"
+  }
+ },
+ "version": 1
+}
