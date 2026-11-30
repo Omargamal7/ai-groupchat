@@ -228,31 +228,99 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 .vfy-sub{font-size:12px;color:var(--muted);margin:4px 0 2px}
 .vfy-list{margin:2px 0 4px;padding-left:1.2em}
 .vfy-finding{border-left:2px solid var(--line);padding-left:8px;margin:4px 0}
+
+/* Conversation-first workspace. Mobile drawer; wide screens can dock it. */
+:root{--workspace-width:320px}
+header.top{padding:8px 12px;gap:8px;flex:none}
+header.top h1{font-size:15px}
+header.top h1 small{font-size:11px}
+.nav-toggle{width:38px;height:38px;display:grid;place-items:center;padding:7px;flex:none}
+.nav-toggle svg{width:22px;height:22px}
+main{min-height:0;padding:12px 12px 8px}
+footer{flex:none;padding-top:8px}
+.composer textarea{min-width:0}
+.composer .stop{height:44px;border-radius:12px;flex:none;font-weight:650}
+.row.ai .bubble{max-width:calc(100% - 40px)}
+.av[class*="acp-"]{background:#64748b}
+.workspace{left:0;right:auto;width:min(var(--workspace-width),90vw);transform:translateX(-105%);border-left:0;border-right:1px solid var(--line);z-index:21}
+#workspaceRoot:not(.open) .workspace{visibility:hidden}
+.workspace .content{padding:12px 14px 30px}
+.workspace-intro{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:650}
+.workspace .lineup{display:grid;grid-template-columns:1fr 1fr;gap:6px;overflow:visible;padding:0}
+.workspace .chip{max-width:none;grid-column:1/-1;padding:8px;min-height:44px}
+.workspace .chip .av{display:grid}
+.workspace .chip .t{flex:1}
+.workspace .seg{min-height:36px}
+.workspace .brief{border:0;padding:0}
+.workspace .brief .wrap{gap:10px}
+.workspace .brief .bl{display:grid;grid-template-columns:1fr auto auto}
+.workspace .brief label{grid-column:1/-1;width:auto}
+.workspace .brief input{width:100%;min-height:36px}
+.workspace .actions{display:flex;flex-direction:column;align-items:stretch;gap:8px}
+.workspace .split{border-radius:10px;flex-wrap:wrap}
+.workspace .split .main{flex:1;text-align:left;padding:9px 12px}
+.workspace .split .arrow{min-width:40px}
+.workspace .menu{position:static;flex-basis:100%;min-width:0;box-shadow:none;margin:4px;border-radius:8px}
+.workspace .ghost{text-align:left;border-radius:10px;padding:8px 12px}
+.workspace .chats li{min-height:42px}
+@media(min-width:900px){
+ body.workspace-open > header,body.workspace-open > main,body.workspace-open > footer{margin-left:var(--workspace-width)}
+ #workspaceRoot.open > .scrim{display:none}
+ .workspace{width:var(--workspace-width)}
+}
+@media(max-width:480px){
+ .row{gap:6px}
+ .row.ai .bubble{max-width:calc(100% - 32px);padding:9px 11px}
+ .row.ai .av{width:26px;height:26px}
+ .row.user .bubble{max-width:91%}
+ .who{padding-right:54px}
+ .clip{width:38px}
+ .send{padding:0 13px}
+}
 </style>
 </head>
 <body>
 <header class="top">
-  <h1 id="title">AI Group Chat<small id="subtitle">Your ChatGPT · Google AI Pro · Claude plans</small></h1>
+  <button class="iconbtn nav-toggle" id="workspaceBtn" aria-label="Open workspace" aria-expanded="false" title="Workspace"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
+  <h1 id="title">AI Group Chat<small id="subtitle">Local agents</small></h1>
   <button class="iconbtn" id="searchBtn" title="Search all threads" aria-label="Search all threads"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
   <button class="iconbtn" id="newBtn" title="New thread with the same lineup">New</button>
-  <button class="iconbtn" id="setBtn" title="Settings">Settings</button>
+
 </header>
-<div class="brief" id="brief"><div class="wrap">
-  <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
-  <div class="bl"><label for="steerIn">Steering</label><input id="steerIn" maxlength="1000" placeholder="How the AIs should behave or coordinate right now (optional)" enterkeyhint="done"><button id="steerSave">Save</button><button id="steerClear">Clear</button></div>
-</div></div>
 <main id="main"><div class="wrap" id="list"></div><div class="wrap"><div class="typing" id="typing"></div></div></main>
 <footer>
   <div class="wrap">
-    <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
+
     <div class="pending" id="pending"></div>
     <div class="composer">
       <button class="clip" id="clipBtn" title="Attach images, PDFs or text files (you can also paste or drop them)">+</button>
       <input type="file" id="fileIn" multiple hidden>
       <textarea id="input" rows="1" placeholder="Message the group…"></textarea>
+      <button class="ghost stop" id="stopBtn" style="display:none">Stop</button>
       <button class="send" id="sendBtn">Send</button>
     </div>
-    <div class="actions">
+
+  </div>
+</footer>
+
+<!-- Workspace -->
+<div id="workspaceRoot" inert aria-hidden="true">
+  <div class="scrim" id="workspaceScrim"></div>
+  <aside class="sheet workspace" aria-label="Workspace">
+    <div class="head"><h2>Workspace</h2><button class="iconbtn" id="closeWorkspace">Done</button></div>
+    <div class="content">
+      <div class="workspace-intro"><span>AI Group Chat</span><button class="mini" id="setBtn" title="Settings">Settings</button></div>
+      <div class="sec">Active agents</div>
+      <button class="mini" id="freeOnly" hidden>Free models only</button><div class="hint" id="freeOnlyHint" hidden>Choose one approved free agent; turns will not fall back to a paid model.</div>
+      <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
+      <div class="sec">Thread context</div>
+      <div class="brief" id="brief"><div class="wrap">
+  <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
+  <div class="bl"><label for="steerIn">Steering</label><input id="steerIn" maxlength="1000" placeholder="How the AIs should behave or coordinate right now (optional)" enterkeyhint="done"><button id="steerSave">Save</button><button id="steerClear">Clear</button></div>
+</div></div>
+
+      <div class="sec">Team actions</div>
+          <div class="actions">
       <div class="split">
         <button class="main" id="discussBtn" title="Let the AIs answer each other">Keep discussing</button>
         <button class="arrow" id="discussArrow" title="How many rounds" aria-label="How many rounds" aria-haspopup="menu">▾</button>
@@ -270,12 +338,15 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
       </div>
       <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
       <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
-      <button class="ghost stop" id="stopBtn" style="display:none">Stop</button>
-      <span class="spacer"></span>
+
+
       <span class="hint" id="modeHint"></span>
     </div>
-  </div>
-</footer>
+      <div class="sec">Recent threads</div>
+      <ul class="chats" id="chats"></ul>
+    </div>
+  </aside>
+</div>
 
 <!-- per-thread agent picker -->
 <div id="pickRoot">
@@ -373,9 +444,9 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
       <div class="hint">Executable detection only. Found does not mean authenticated or tested. Optional ACP reviewers require local opt-in.</div>
       <div id="agentInventory"></div>
 
-      <div class="sec">Threads</div>
+      <div class="sec">Thread export</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="mini" id="newBtn2">New thread</button><a class="mini" id="exportLink" href="#">Export this thread (.md)</a></div>
-      <ul class="chats" id="chats"></ul>
+
       <p class="hint" id="ver"></p>
     </div>
   </aside>
@@ -501,7 +572,8 @@ function addMsg(m){
     b.appendChild(box);
   }
   const tools = document.createElement("div"); tools.className = "tools";
-  if (!isUser && !meta.retrying && ["msg","summary"].includes(m.kind)){
+  const multiProvider = m.role.startsWith("acp-") && ((CFG && CFG.agent_inventory) || []).some(a=>a.id===m.role && !a.family);
+  if (!isUser && !meta.retrying && !multiProvider && ["msg","summary"].includes(m.kind)){
     VERIFIABLE_SEQS.push(m.seq);
     const vbtn = document.createElement("button"); vbtn.textContent = "verify"; vbtn.title = "Independently verify this reply";
     vbtn.onclick = ()=>verifyMessage(m.seq, null); tools.appendChild(vbtn);
@@ -677,7 +749,7 @@ function compareRow(m){
   return row;
 }
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: tap a name above the message box. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code>, or an enabled ACP agent ID to ask one directly. <b>Keep discussing</b> lets them answer each other (▾ picks how many rounds). <b>Sum up</b> has one AI pull it together. <b>Blind test</b> sends your question to one AI at two settings and hides which is which. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with native agents. ACP preview is text-only.</p></div>';
+  $("list").innerHTML = '<div class="empty"><h2>New thread</h2><p>Choose who is in this thread and which model each one uses: open Workspace and tap an agent. <b>Normal</b> makes them chat assistants like the web and desktop apps. <b>CLI</b> runs them as coding agents that can read a folder you pick.</p><p>Each AI replies in turn and reads what the others said. Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code>, or an enabled ACP agent ID to ask one directly. <b>Keep discussing</b> lets them answer each other (▾ picks how many rounds). <b>Sum up</b> has one AI pull it together. <b>Blind test</b> sends your question to one AI at two settings and hides which is which. Tap <b>+</b>, paste, or drop files to share images, PDFs or text with native agents. ACP preview is text-only.</p></div>';
 }
 function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
 function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
@@ -700,10 +772,12 @@ function setDrafts(drafts, typing, job){
 function nearBottom(){ const el=$("main"); return el.scrollHeight - el.scrollTop - el.clientHeight < 160; }
 function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
 function setBusy(b){
+  const wasBusy = busy;
   busy = b;
   $("stopBtn").style.display = b ? "" : "none";
+  $("freeOnly").disabled = b || !!(PANEL && PANEL.full);
   for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","cmpBtn","sendBtn","newBtn"]) $(id).disabled = b;
-  if (b) closeMenus();
+  if (b){ closeMenus(); if (!wasBusy && innerWidth < 900 && $("workspaceRoot").classList.contains("open")) closeWorkspace(); }
 }
 
 async function poll(){
@@ -757,6 +831,10 @@ function statusClass(aid){
 function renderLineup(){
   if (!PANEL) return;
   const box = $("lineup"); box.innerHTML = "";
+  const free = ((CFG && CFG.agent_inventory) || []).filter(a=>a.pool === "free" && a.chat_enabled && a.found && PANEL.agents[a.id]);
+  $("freeOnly").hidden = !free.length; $("freeOnlyHint").hidden = !free.length;
+  $("freeOnly").disabled = busy || !!PANEL.full;
+  $("freeOnly").onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{enabled:free[0].id===a}]))});
   const modes = PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>PANEL.agents[a].mode);
   const allMode = modes.every(m=>m===modes[0]) ? modes[0] : "mixed";
   const seg = document.createElement("div"); seg.className = "seg"; seg.title = "Normal = chat assistants like the web/desktop apps · CLI = coding agents";
@@ -781,6 +859,7 @@ function renderLineup(){
     btn.onclick = ()=>openPicker(a);
     box.appendChild(btn);
   });
+  $("subtitle").textContent = PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a] || a).join(" · ") || "No active agents";
   $("input").placeholder = "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
   $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
 }
@@ -1105,7 +1184,7 @@ async function jumpTo(h){
   if (h.chat !== chatId){
     try{ await api("POST", "/api/open", {id: h.chat}); }catch(e){ toast("Can't switch threads while the AIs are replying."); return; }
   }
-  JUMP = h.seq; closeSearch(); closeSheet(); kick();
+  JUMP = h.seq; closeSearch(); closeSheet(); closeWorkspace(); kick();
 }
 
 /* ---------- blind-test totals ---------- */
@@ -1209,11 +1288,22 @@ async function decideMemProposal(id, action, text){
     loadMemProposals();
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
-function openSheet(){ closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
+function openWorkspace(){
+  closeMenus(); $("workspaceRoot").inert = false; $("workspaceRoot").setAttribute("aria-hidden","false");
+  $("workspaceRoot").classList.add("open"); document.body.classList.add("workspace-open");
+  $("workspaceBtn").setAttribute("aria-expanded","true"); loadChats();
+}
+function closeWorkspace(){
+  closeMenus(); $("workspaceRoot").classList.remove("open"); document.body.classList.remove("workspace-open");
+  if ($("workspaceRoot").contains(document.activeElement)) $("workspaceBtn").focus();
+  $("workspaceRoot").inert = true; $("workspaceRoot").setAttribute("aria-hidden","true");
+  $("workspaceBtn").setAttribute("aria-expanded","false");
+}
+function openSheet(){ closeWorkspace(); closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
 /* Android Back: the app calls WebView.goBack() when there is history, so an open overlay pushes one entry and
    Back (popstate) closes the top overlay instead of leaving the app. Closing it any other way pops the entry. */
-const OVERLAYS = [["pickRoot", closePicker], ["dlgRoot", closeDlg], ["searchRoot", closeSearch], ["sheetRoot", closeSheet]];
+const OVERLAYS = [["pickRoot", closePicker], ["dlgRoot", closeDlg], ["searchRoot", closeSearch], ["sheetRoot", closeSheet], ["workspaceRoot", closeWorkspace]];
 let BACK_ARMED = false;
 function overlayOpen(){ return !!document.querySelector(".menu.open") || OVERLAYS.some(([id])=>$(id).classList.contains("open")); }
 function syncBack(){
@@ -1268,7 +1358,7 @@ function renderSettings(){
   for (const a of (CFG.agent_inventory || [])){
     const row = document.createElement("div");
     row.className = "stat";
-    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "") + (a.chat_enabled ? " · chat approved" : "");
+    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "") + (a.chat_enabled ? " · chat approved" : "") + (["free","deepseek","openrouter"].includes(a.pool) ? " · " + a.pool : "");
     inventory.appendChild(row);
   }
   if (CFG.agent_registry_error){
@@ -1307,13 +1397,13 @@ async function loadChats(){
       const li = document.createElement("li"); if (c.id === d.current) li.className = "cur";
       const when = c.created ? new Date(c.created*1000).toLocaleDateString() : "";
       li.innerHTML = "<span>"+esc(c.title)+"</span><small>"+esc(when)+" · "+c.count+"</small>";
-      li.onclick = async ()=>{ try{ await api("POST","/api/open",{id:c.id}); closeSheet(); kick(); }catch(e){ toast("Can't switch while the AIs are replying."); } };
+      li.onclick = async ()=>{ try{ await api("POST","/api/open",{id:c.id}); closeSheet(); closeWorkspace(); kick(); }catch(e){ toast("Can't switch while the AIs are replying."); } };
       $("chats").appendChild(li);
     }
   }catch(e){}
 }
 async function newChat(){
-  try{ await api("POST", "/api/new", {}); closeSheet(); kick(); }catch(e){ toast("Can't start a new thread while the AIs are replying."); }
+  try{ await api("POST", "/api/new", {}); closeSheet(); closeWorkspace(); kick(); }catch(e){ toast("Can't start a new thread while the AIs are replying."); }
 }
 
 /* ---------- wire up ---------- */
@@ -1338,6 +1428,7 @@ async function init(){
   $("verifyPolicy").onchange = e=>saveCfg({verify_policy: e.target.value});
   renderDiscuss(); renderSum(); renderVerifyMenu();
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
+  $("workspaceBtn").onclick = ()=> $("workspaceRoot").classList.contains("open") ? closeWorkspace() : openWorkspace(); $("closeWorkspace").onclick=closeWorkspace; $("workspaceScrim").onclick=closeWorkspace;
   $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
   $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat;
   $("healthBtn").onclick = ()=>{ CFG.health_busy = true; renderSettings(); checkHealth(); };
@@ -1363,7 +1454,7 @@ async function init(){
   const move = dir=>{ const o = PANEL.order.slice(); const i = o.indexOf(pickAid), j = i+dir; if (j<0||j>=o.length) return; [o[i],o[j]]=[o[j],o[i]]; setPanel({order:o}); };
   $("pkUp").onclick = ()=>move(-1); $("pkDown").onclick = ()=>move(1);
   $("pkRefresh").onclick = ()=>{ $("pkSrc").textContent = "refreshing…"; loadModels(true); };
-  document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); } });
+  document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); closeWorkspace(); } });
   const ta = $("input");
   $("clipBtn").onclick = ()=>$("fileIn").click();
   $("fileIn").onchange = e=>{ addFiles(e.target.files); e.target.value = ""; };
