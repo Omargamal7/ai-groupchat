@@ -491,6 +491,40 @@ class TestHttpHappyPaths(_ServerTestBase):
 
 
 class TestFailuresAndConcurrency(_ServerTestBase):
+    def test_invalid_attachment_container_returns_bad_request(self):
+        for path in ("/api/send", "/api/compare"):
+            for attachments in (1, "file", {"file": True}):
+                with self.subTest(path=path, attachments=attachments):
+                    status, _, _ = self._api_post(
+                        path, {"attachments": attachments}, token=self.token,
+                    )
+                    self.assertEqual(status, 400)
+
+    def test_infinite_numeric_inputs_return_bad_request(self):
+        for path, key in (("/api/discuss", "rounds"), ("/api/retry", "seq"), ("/api/vote", "seq")):
+            with self.subTest(path=path):
+                status, _, _ = self._raw_req(
+                    "POST", path, body=('{"' + key + '":1e999}').encode("ascii"),
+                    headers={"X-Token": self.token},
+                )
+                self.assertEqual(status, 400)
+
+    def test_truncated_bodies_are_rejected(self):
+        for path, body in (("/api/upload", b"partial file"), ("/api/stop", b"{}")):
+            with self.subTest(path=path):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                    request = (
+                        f"POST {path} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{self.port}\r\n"
+                        f"X-Token: {self.token}\r\n"
+                        f"Content-Length: {len(body) + 1}\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(request + body)
+                    sock.shutdown(socket.SHUT_WR)
+                    with sock.makefile("rb") as response:
+                        self.assertTrue(response.readline().startswith(b"HTTP/1.0 400 "))
+        self.assertFalse(self.app.pending_uploads)
+
     def test_malformed_json_and_missing_attachment(self):
         st, _, body = self._api_post("/api/send", "{not valid json", token=self.token)
         self.assertEqual(st, 400)
