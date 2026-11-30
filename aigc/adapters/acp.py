@@ -407,6 +407,39 @@ class AcpExecutionBackend:
                     pass
                 return
 
+    def discover_models(self):
+        """Handshake only; do not select a model or submit a prompt."""
+        import re
+        with tempfile.TemporaryDirectory(prefix="aigc-acp-catalog-") as scratch:
+            conn = None
+            try:
+                conn, guard, init, new = self._open(scratch, time.monotonic()+self.probe_timeout_sec, [])
+                rows = []
+                for option in new.get("configOptions") or []:
+                    if not isinstance(option, dict) or option.get("category") != "model":
+                        continue
+                    for item in option.get("options") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        value=item.get("value")
+                        if isinstance(value,str):
+                            rows.append((value,item.get("name",value)))
+                for item in (new.get("models") or {}).get("availableModels", []):
+                    if isinstance(item,dict):
+                        rows.append((item.get("modelId"),item.get("name")))
+                result={}
+                for value,label in rows:
+                    if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.:/@~+-]{1,200}",value):
+                        result[value]={"id":value,"name":str(label or value)[:160]}
+                current=_model_value(new)
+                if not result and isinstance(current,str) and re.fullmatch(r"[A-Za-z0-9_.:/@~+-]{1,200}",current):
+                    result[current]={"id":current,"name":current}
+                self._delete_session(conn,guard,init,new["sessionId"])
+                return {"models":list(result.values())[:600],"current":current if current in result else "",
+                        "modes":_advertised_modes(new)}
+            finally:
+                if conn is not None:conn.terminate()
+
     # -- probing
 
     def probe(self, force: bool = False) -> Tuple[ProviderCapabilities, Dict[str, Any]]:

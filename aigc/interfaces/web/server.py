@@ -264,6 +264,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/stop":
             app.stop()
             return self._send(200, {"ok": True})
+        if u.path == "/api/agents/models":
+            if app.busy:
+                return self._send(409, {"error": "Stop the current turn before scanning local models."})
+            try:
+                return self._send(200, app.agent_registry.discover_models(body.get("agent")))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except Exception:
+                return self._send(503, {"error": "Agent handshake failed; no model prompt was sent."})
         if u.path == "/api/panel":
             try:
                 return self._send(200, {"panel": app.update_panel(body)})

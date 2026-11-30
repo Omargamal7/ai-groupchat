@@ -134,3 +134,28 @@ pricing catalog does not prove that an arbitrary local proxy actually honors it.
 Do not activate all agents at startup. On a constrained device use lazy initialization,
 bounded concurrency and idle eviction. Keep the current native paths as compatibility
 fallbacks for existing chats, not silent billing fallbacks for explicitly selected ACP tasks.
+
+## Provider groups and individual free models
+
+The registered OpenRouter free pool now contains ten independently selectable
+model profiles, with stable IDs and exact model pins. The original
+acp-opencode-free ID remains compatible with the historical pinned route.
+New profiles are individually approved in the local registry and switched off
+by default in each conversation. The catalog is a snapshot; pricing and exact
+availability are rechecked before every free inference.
+
+Workspace → Models (or Settings → Discover models) opens the local model
+catalog. The scan is an explicit, handshake-only operation for supported ACP
+agents or Pi's list-models command; it does not send prompts or expose
+credentials. Results are grouped by provider and marked Free only when their
+exact OpenRouter model ID matches the live zero-price catalog. An available
+registered route may use a different harness than the one being scanned.
+Discovery alone does not activate an agent or prove authentication. Kiro and
+unsupported transports remain inventory-only. Pi's own RPC execution is not
+yet integrated.
+
+The new conversation dialog provides a Free-only selection preset, and the
+workspace provides an exact free-model dropdown. These are selection presets,
+not an account-level spending cap. Free ACP routes retain their fail-closed
+pricing, mode and model checks. An independent verifier cannot be selected
+inside the free-only team preset until independent provider identity is known.
