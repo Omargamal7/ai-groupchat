@@ -290,7 +290,13 @@ footer{flex:none;padding-top:8px}
 .team-activity summary{cursor:pointer;font-weight:650}
 .team-stage{margin-top:8px;font-weight:650;text-transform:capitalize}
 .team-stage-result{white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow:auto;padding:5px;background:var(--soft);border-radius:7px}
-</style>
+#freeOnlyHint{display:grid;gap:6px;margin-bottom:8px}
+#freeOnlyHint[hidden]{display:none}
+#freeModelSelect{max-width:100%;width:100%;min-height:38px}
+.provider-group{grid-column:1/-1;border:1px solid var(--line);border-radius:10px;padding:8px}
+.provider-group summary{cursor:pointer;font-weight:650;padding:4px}
+.provider-rows{display:grid;gap:6px;margin-top:8px}
+.catalog-row{padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.catalog-row .mini{margin-top:5px}.workspace-intro{flex-wrap:wrap}</style>
 </head>
 <body>
 <header class="top">
@@ -322,12 +328,12 @@ footer{flex:none;padding-top:8px}
   <aside class="sheet workspace" aria-label="Workspace">
     <div class="head"><h2>Workspace</h2><button class="iconbtn" id="closeWorkspace">Done</button></div>
     <div class="content">
-      <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="setBtn" title="Settings">Settings</button></div>
+      <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="workspaceModelsBtn">Models</button><button class="mini" id="setBtn" title="Settings">Settings</button></div>
       <div class="sec">Conversation mode</div>
       <button class="mini" id="conversationModeBtn">Change mode</button>
       <div class="hint" id="conversationModeInfo"></div>
       <div class="sec">Active agents</div>
-      <button class="mini" id="freeOnly" hidden>Free models only</button><div class="hint" id="freeOnlyHint" hidden>Choose one approved free agent; turns will not fall back to a paid model.</div>
+      <div id="freeOnlyHint" hidden><select id="freeModelSelect" aria-label="Choose OpenRouter free model"></select><button class="mini" id="freeOnly" hidden>Use this free model only</button></div>
       <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
       <details class="workspace-context"><summary class="sec">Thread context</summary>
       <div class="brief" id="brief"><div class="wrap">
@@ -456,7 +462,8 @@ footer{flex:none;padding-top:8px}
       <div class="sec">CLIs &amp; sign-in</div>
       <div id="clis"></div>
       <button class="mini" id="healthBtn">Re-check</button>
-      <div class="sec">Local agent discovery (preview)</div>
+      <div class="sec">Local agent &amp; model discovery</div>
+      <button class="mini" id="scanModelsBtn">Discover models</button>
       <div class="hint">Executable detection only. Found does not mean authenticated or tested. Optional ACP reviewers require local opt-in.</div>
       <div id="agentInventory"></div>
 
@@ -862,11 +869,18 @@ function statusClass(aid){
 }
 function renderLineup(){
   if (!PANEL) return;
-  const box = $("lineup"); box.innerHTML = "";
+  const box = $("lineup"); const previousGroups=new Map([...box.querySelectorAll("details[data-provider]")].map(el=>[el.dataset.provider,el.open])); box.innerHTML = "";
   const free = ((CFG && CFG.agent_inventory) || []).filter(a=>a.pool === "free" && a.chat_enabled && a.found && PANEL.agents[a.id]);
   $("freeOnly").hidden = !free.length; $("freeOnlyHint").hidden = !free.length;
   $("freeOnly").disabled = busy || !!PANEL.full || PANEL.conversation_mode === "team";
-  $("freeOnly").onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{enabled:free[0].id===a}]))});
+  const freeSelect = $("freeModelSelect"), oldFree = freeSelect.value;
+  freeSelect.replaceChildren();
+  for (const a of free){
+    const opt = document.createElement("option"); opt.value=a.id;opt.textContent=a.name;freeSelect.appendChild(opt);
+  }
+  if(free.some(a=>a.id===oldFree))freeSelect.value=oldFree;
+  else if(free.some(a=>PANEL.agents[a.id].enabled))freeSelect.value=free.find(a=>PANEL.agents[a.id].enabled).id;
+  $("freeOnly").onclick = ()=>{const id=freeSelect.value;if(free.some(a=>a.id===id))setPanel({agents:Object.fromEntries(PANEL.order.map(a=>[a,{enabled:id===a}]))});};
   const teamMode = PANEL.conversation_mode === "team";
   const activeCount = PANEL.order.filter(a=>PANEL.agents[a].enabled).length;
   $("conversationModeBtn").textContent = teamMode ? "Orchestrated workspace" : activeCount === 1 ? "Individual chat" : "AI Group Chat";
@@ -887,16 +901,32 @@ function renderLineup(){
   fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
   fa.disabled = teamMode || busy;
   box.appendChild(fa);
+  const groups = new Map();
+  function destination(a){
+    const profile=((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a);
+    const provider=profile&&profile.provider;
+    if(!provider)return box;
+    if(!groups.has(provider)){
+      const section=document.createElement("details");section.className="provider-group";section.dataset.provider=provider;
+      const ids=PANEL.order.filter(id=>((CFG&&CFG.agent_inventory)||[]).some(x=>x.id===id&&x.provider===provider));
+      section.open=previousGroups.has(provider)?previousGroups.get(provider):ids.some(id=>PANEL.agents[id].enabled);
+      const title=document.createElement("summary");title.textContent=provider+" · "+ids.length+" models";
+      const rows=document.createElement("div");rows.className="provider-rows";section.append(title,rows);
+      groups.set(provider,{section,rows});
+    }
+    return groups.get(provider).rows;
+  }
   PANEL.order.forEach(a=>{
     const s = PANEL.agents[a];
     const btn = document.createElement("button");
     btn.className = "chip " + a + (s.enabled ? " on" : " off");
     btn.title = "Change " + NAMES[a] + " for this thread";
     const sub = s.enabled ? (a.startsWith("acp-") ? "ACP · " : s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
-    btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(NAMES[a])+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
+    btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(taggedName(a))+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
     btn.onclick = ()=>openPicker(a);
-    box.appendChild(btn);
+    destination(a).appendChild(btn);
   });
+  for(const g of groups.values())box.appendChild(g.section);
   $("subtitle").textContent = teamMode ? "Orchestrated · " + (NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator) : PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a] || a).join(" · ") || "No active agents";
   $("input").placeholder = teamMode ? "Ask the orchestrator…" : "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
   $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
@@ -1397,6 +1427,10 @@ function renderSettings(){
     const row = document.createElement("div");
     row.className = "stat";
     row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "") + (a.chat_enabled ? " · chat approved" : "") + (["free","deepseek","openrouter"].includes(a.pool) ? " · " + a.pool : "");
+    if (a.found && a.can_scan){
+      const button=document.createElement("button");button.className="mini";button.textContent="Models";
+      button.onclick=()=>openModelCatalog(a.id);row.append(" ",button);
+    }
     inventory.appendChild(row);
   }
   if (CFG.agent_registry_error){
@@ -1440,27 +1474,102 @@ async function loadChats(){
     }
   }catch(e){}
 }
+function profileOf(a){return ((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a)||{};}
+function isFree(a){return profileOf(a).pool==="free";}
+function taggedName(a){return (NAMES[a]||a)+(isFree(a)?" · Free":"");}
+function openModelCatalog(initial){
+  if(busy){toast("Stop the active turn before discovering models.");return;}
+  const entries=((CFG&&CFG.agent_inventory)||[]).filter(a=>a.can_scan || ["rpc-codex","cli-kiro","cli-ori","cli-hermes","cli-dsh","cli-openrouter","cli-gemini-api"].includes(a.id));
+  const available=entries.filter(a=>a.found&&a.can_scan);
+  openDlg("Local model catalog",'<div class="hint">Scan an installed harness without a model prompt. Discovered does not mean authenticated or runnable.</div><div class="field"><label>Harness</label><select id="catalogAgent"></select></div><button class="mini" id="catalogScan">Scan models</button><div class="field"><input id="catalogSearch" type="search" placeholder="Search provider or model"></div><label class="switch"><input id="catalogFree" type="checkbox"> Free models only</label><div class="hint" id="catalogStatus"></div><div id="catalogRows"></div>');
+  const select=$("catalogAgent");
+  for(const a of entries){
+    const opt=document.createElement("option");opt.value=a.id;opt.textContent=a.name+(a.found?(a.can_scan?"":" · discovery pending"):" · not installed");opt.disabled=!a.found||!a.can_scan;select.appendChild(opt);
+  }
+  if(available.some(a=>a.id===initial))select.value=initial;else if(available.length)select.value=available[0].id;
+  let rows=((CFG&&CFG.agent_inventory)||[]).filter(a=>a.chat_enabled&&a.pool==="free").map(a=>({id:a.model,name:a.name,provider:a.provider,routes:[a.id],free:true}));
+  function draw(){
+    if(!$("catalogRows"))return;
+    const root=$("catalogRows");root.replaceChildren();
+    const q=$("catalogSearch").value.trim().toLowerCase(), only=$("catalogFree").checked;
+    const groups=new Map();
+    for(const r of rows){
+      const free=r.free===true;
+      if(only&&!free||q&&!((r.name+" "+r.id+" "+r.provider).toLowerCase().includes(q)))continue;
+      const provider=r.provider||"Other";
+      if(!groups.has(provider)){
+        const title=document.createElement("div");title.className="sec";title.textContent=provider;root.appendChild(title);groups.set(provider,true);
+      }
+      const el=document.createElement("div");el.className="catalog-row";
+      const title=document.createElement("strong");title.textContent=r.name||r.id;
+      const meta=document.createElement("div");meta.className="hint";meta.textContent=r.id+" · "+(free?"Free · price checked on execution":(r.id.endsWith(":free")?"Free-labelled · not verified":"Price not verified"));
+      el.append(title,meta);
+      if(r.routes&&r.routes.length){
+        const route=document.createElement("button");route.className="mini";route.textContent="Chat via registered route";
+        route.onclick=()=>{closeDlg();conversationDialog(false);};el.appendChild(route);
+      }else{const tag=document.createElement("div");tag.className="hint";tag.textContent="Discovery only";el.appendChild(tag);}
+      root.appendChild(el);
+    }
+    if(!root.childElementCount)root.textContent="No matching models.";
+  }
+  $("catalogSearch").oninput=draw;$("catalogFree").onchange=draw;
+  $("catalogScan").disabled=!available.length;
+  $("catalogScan").onclick=async()=>{
+    const id=select.value;if(!available.some(a=>a.id===id))return;
+    $("catalogScan").disabled=true;$("catalogStatus").textContent="Inspecting model catalog…";
+    try{
+      const data=await api("POST","/api/agents/models",{agent:id});
+      if(!$("catalogRows"))return;
+      rows=data.models||[];$("catalogStatus").textContent=rows.length+" discovered · "+(data.current?"Current: "+data.current:"No active model confirmed");draw();
+    }catch(e){if($("catalogStatus"))$("catalogStatus").textContent=e.message;}
+    finally{if($("catalogScan"))$("catalogScan").disabled=false;}
+  };
+  $("catalogStatus").textContent="Registered free models · choose a harness to scan its catalog.";draw();
+}
 function conversationDialog(isNew){
   if (!PANEL || busy) return;
   const ids=PANEL.order.slice(), current=PANEL.team||{};
+  const freeIds=ids.filter(a=>isFree(a)&&profileOf(a).found);
+  let freeOnly=false;
   const active=ids.filter(a=>PANEL.agents[a].enabled);
   let selected=isNew?[active[0]||ids[0]]:active.slice();
   let chosen=isNew?"single":PANEL.conversation_mode==="team"?"team":selected.length===1?"single":"group";
   let roles={orchestrator:current.orchestrator||ids[0],coordinator:current.coordinator||ids[1]||ids[0],
              executors:(current.executors||[]).length?current.executors.slice():[ids[2]||ids[0]],
              verifier:current.verifier||"",policy:current.policy||"adaptive",instructions:{...(current.instructions||{})}};
-  const options=(value,empty=false)=>(empty?'<option value="">None</option>':"")+ids.map(a=>'<option value="'+esc(a)+'"'+(a===value?" selected":"")+'>'+esc(NAMES[a]||a)+'</option>').join("");
+  const providerOf=a=>(((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a)||{}).provider||"";
+  const groups=(render,select=false)=>{
+    const shown=freeOnly?freeIds:ids;
+    const names=[...new Set(shown.map(providerOf).filter(Boolean))];
+    return shown.filter(a=>!providerOf(a)).map(render).join("")+names.map(name=>
+      (select?'<optgroup label="'+esc(name)+'">':'<div class="sec">'+esc(name)+'</div>')+
+      shown.filter(a=>providerOf(a)===name).map(render).join("")+(select?"</optgroup>":"")).join("");
+  };
+  const options=(value,empty=false)=>(empty?'<option value="">None</option>':"")+groups(a=>'<option value="'+esc(a)+'"'+(a===value?" selected":"")+'>'+esc(taggedName(a))+'</option>',true);
   openDlg(isNew?"New conversation":"Conversation mode",'<div id="convSetup"></div>');
   function render(){
     const box=$("convSetup");
-    box.innerHTML='<div class="conv-modes">'+[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants"],["team","Orchestrated workspace","Plan, delegate, synthesize"]].map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div><div id="convFields"></div><button class="send" id="convSave">'+(isNew?"Start conversation":"Apply mode")+'</button>';
+    box.innerHTML='<div class="conv-modes">'+[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants"],["team","Orchestrated workspace","Plan, delegate, synthesize"]].map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div>'+(freeIds.length?'<label class="switch"><input id="convFreeOnly" type="checkbox" '+(freeOnly?'checked':'')+'> Free-only preset</label>':'')+'<div id="convFields"></div><button class="send" id="convSave">'+(isNew?"Start conversation":"Apply mode")+'</button>';
     box.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{chosen=b.dataset.mode;if(chosen==="single") selected=[selected[0]||ids[0]];render();});
+    if($("convFreeOnly"))$("convFreeOnly").onchange=e=>{
+      freeOnly=e.target.checked;
+      if(freeOnly){
+        selected=selected.filter(a=>freeIds.includes(a));
+        if(!selected.length)selected=[freeIds[0]];
+        if(chosen==="group"&&selected.length<2&&freeIds.length>1)selected=freeIds.slice(0,2);
+        if(!freeIds.includes(roles.orchestrator))roles.orchestrator=freeIds[0];
+        if(!freeIds.includes(roles.coordinator))roles.coordinator=freeIds[1]||freeIds[0];
+        roles.executors=roles.executors.filter(a=>freeIds.includes(a));
+        if(!roles.executors.length)roles.executors=[freeIds[2]||freeIds[0]];
+        roles.verifier="";
+      }render();
+    };
     const fields=$("convFields");
     if(chosen!=="team"){
-      fields.innerHTML='<div class="sec">Participants</div>'+ids.map(a=>'<label class="switch"><input type="'+(chosen==="single"?"radio":"checkbox")+'" name="convAgent" value="'+esc(a)+'" '+(selected.includes(a)?"checked":"")+'> '+esc(NAMES[a]||a)+'</label>').join("");
+      fields.innerHTML='<div class="sec">Participants</div>'+groups(a=>'<label class="switch"><input type="'+(chosen==="single"?"radio":"checkbox")+'" name="convAgent" value="'+esc(a)+'" '+(selected.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>');
       fields.querySelectorAll("input").forEach(el=>el.onchange=()=>{selected=chosen==="single"?[el.value]:ids.filter(a=>[...fields.querySelectorAll("input:checked")].some(x=>x.value===a));});
     }else{
-      fields.innerHTML='<div class="field"><label>Orchestrator</label><select id="cvOrch">'+options(roles.orchestrator)+'</select></div><div class="field"><label>Coordinator</label><select id="cvCoord">'+options(roles.coordinator)+'</select></div><div class="sec">Executors</div>'+ids.map(a=>'<label class="switch"><input type="checkbox" name="cvExec" value="'+esc(a)+'" '+(roles.executors.includes(a)?"checked":"")+'> '+esc(NAMES[a]||a)+'</label>').join("")+'<div class="field"><label>Independent verifier (optional)</label><select id="cvVerify">'+options(roles.verifier,true)+'</select></div><div class="field"><label>Execution policy</label><select id="cvPolicy"><option value="adaptive">Adaptive</option><option value="always">Always delegate</option></select></div><details><summary>Role instructions</summary>'+["orchestrator","coordinator","executor","verifier"].map(k=>'<div class="field"><label>'+k+'</label><textarea rows="3" maxlength="2000" data-role="'+k+'" placeholder="Use default role instructions">'+esc(roles.instructions[k]||"")+'</textarea></div>').join("")+'</details><p class="hint">Text-only preview. Up to three tasks, seven calls. No automatic agent fallback. Each selected route may consume its own quota.</p>';
+      fields.innerHTML='<div class="field"><label>Orchestrator</label><select id="cvOrch">'+options(roles.orchestrator)+'</select></div><div class="field"><label>Coordinator</label><select id="cvCoord">'+options(roles.coordinator)+'</select></div><div class="sec">Executors</div>'+groups(a=>'<label class="switch"><input type="checkbox" name="cvExec" value="'+esc(a)+'" '+(roles.executors.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>')+'<div class="field"><label>Independent verifier (optional)</label><select id="cvVerify">'+(freeOnly?'<option value="">None - independent identity unverified</option>':options(roles.verifier,true))+'</select></div><div class="field"><label>Execution policy</label><select id="cvPolicy"><option value="adaptive">Adaptive</option><option value="always">Always delegate</option></select></div><details><summary>Role instructions</summary>'+["orchestrator","coordinator","executor","verifier"].map(k=>'<div class="field"><label>'+k+'</label><textarea rows="3" maxlength="2000" data-role="'+k+'" placeholder="Use default role instructions">'+esc(roles.instructions[k]||"")+'</textarea></div>').join("")+'</details><p class="hint">Text-only preview. Up to three tasks, seven calls. No automatic agent fallback. Each selected route may consume its own quota.</p>';
       $("cvPolicy").value=roles.policy;
       for(const [id,k] of [["cvOrch","orchestrator"],["cvCoord","coordinator"],["cvVerify","verifier"],["cvPolicy","policy"]]) $(id).onchange=e=>roles[k]=e.target.value;
       fields.querySelectorAll("[name=cvExec]").forEach(el=>el.onchange=()=>roles.executors=[...fields.querySelectorAll("[name=cvExec]:checked")].map(x=>x.value));
@@ -1469,6 +1578,7 @@ function conversationDialog(isNew){
     $("convSave").onclick=async()=>{
       const participants=chosen==="team"?[...new Set([roles.orchestrator,roles.coordinator,...roles.executors,roles.verifier].filter(Boolean))]:selected;
       if(!participants.length||(chosen==="group"&&participants.length<2)||(chosen==="team"&&!roles.executors.length)){toast("Choose the required participants.");return;}
+      if(freeOnly&&participants.some(a=>!freeIds.includes(a))){toast("Free-only preset requires free participants.");return;}
       $("convSave").disabled=true;
       try{
         const d=await api("POST",isNew?"/api/new":"/api/panel",{conversation_mode:chosen==="team"?"team":"direct",participants,team:roles});
@@ -1504,6 +1614,7 @@ async function init(){
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
   $("workspaceBtn").onclick = ()=> $("workspaceRoot").classList.contains("open") ? closeWorkspace() : openWorkspace(); $("closeWorkspace").onclick=closeWorkspace; $("workspaceScrim").onclick=closeWorkspace;
   $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
+  $("workspaceModelsBtn").onclick=()=>openModelCatalog(); $("scanModelsBtn").onclick=()=>openModelCatalog();
   $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat; $("conversationModeBtn").onclick=()=>conversationDialog(false);
   $("healthBtn").onclick = ()=>{ CFG.health_busy = true; renderSettings(); checkHealth(); };
   $("userName").onchange = e=>saveCfg({user_name:e.target.value});

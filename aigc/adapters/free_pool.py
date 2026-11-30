@@ -30,12 +30,8 @@ def is_free_row(row, exact_id):
     except (InvalidOperation, ValueError, TypeError):
         return False
 
-def check_free_model(model):
-    if not valid_id(model):
-        raise Blocked("An exact OpenRouter :free model ID is required.")
-    with LOCK:
-        if time.monotonic() < cooldown:
-            raise Blocked("Free pool cooling down after quota error; no fallback.")
+def fetch_free_ids():
+    """Fresh public catalog; no account or inference request."""
     try:
         request = urllib.request.Request(URL, headers={"Accept": "application/json"})
         with urllib.request.urlopen(request, timeout=8) as response:
@@ -45,9 +41,21 @@ def check_free_model(model):
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError("catalog too large")
         rows = json.loads(raw).get("data", [])
+        if not isinstance(rows,list):
+            raise ValueError("invalid catalog")
+        return {"openrouter/"+row["id"] for row in rows if isinstance(row,dict)
+                and isinstance(row.get("id"),str) and valid_id("openrouter/"+row["id"])
+                and is_free_row(row,row["id"])}
     except (OSError, ValueError, AttributeError) as exc:
         raise Blocked("Free-model catalog unavailable; no inference or fallback.") from exc
-    if not isinstance(rows, list) or not any(is_free_row(row, model[len("openrouter/"):]) for row in rows):
+
+def check_free_model(model):
+    if not valid_id(model):
+        raise Blocked("An exact OpenRouter :free model ID is required.")
+    with LOCK:
+        if time.monotonic() < cooldown:
+            raise Blocked("Free pool cooling down after quota error; no fallback.")
+    if model not in fetch_free_ids():
         raise Blocked("Selected model is not currently advertised at zero price; no fallback.")
 
 def record_failure(error):
