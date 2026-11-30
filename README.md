@@ -244,6 +244,14 @@ File uploads use Android's picker; exports go to Downloads; links in replies ope
 
 See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-overhead **`agent-browser` CLI** setup across Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) — including the shared `solo-browser` & `browser-devtools` skills, native `browser-ops` subagent for each CLI, and an idempotent `./browser-workflow/install.sh`.
 
+## Developer takeover
+
+Start with [AGENTS.md](AGENTS.md) and the [current handoff](docs/HANDOFF.md).
+The [current roadmap](docs/ROADMAP.md) defines the next implementation gates;
+the [device inventory](docs/DEVICE-INVENTORY.md) separates installed tools from
+validated execution routes. The original audit below is retained for evidence,
+not as the current implementation order.
+
 ## Development audit and roadmap
 
 - [Audit job tracker and visual overview](docs/audit/README.md)
