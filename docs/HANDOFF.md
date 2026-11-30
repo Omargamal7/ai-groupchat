@@ -82,11 +82,15 @@ not a dependency to merge wholesale.
   Installed binaries and model lists do not establish successful inference.
 - The laptop checkout was older with dirty imported submodules; inspect it
   before updating. Pong is the latest previously validated deployment host.
-- Residual security concerns: launcher race/rollback, secret redaction and
+- Residual security concerns: launcher startup rollback, broader secret redaction and
   permissions, historical signing artifacts, weak audit test leads, incomplete
   Android end-to-end validation. See audit backlog; do not treat all leads as bugs.
 
 ## Local runtime
+
+The Termux launcher uses `flock` (provided by `util-linux`) to serialize startup
+per user and port. Startup logs are private and the launcher does not echo their
+contents on failure.
 
 Pong repo: ~/ai-groupchat; state defaults to ~/.ai-groupchat (or AI_GROUPCHAT_HOME).
 The private agents.json is per-host, not tracked. Current phone registry has

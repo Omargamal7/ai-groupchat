@@ -20,6 +20,10 @@ APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 DATA_DIR="${AI_GROUPCHAT_HOME:-$HOME/.ai-groupchat}"
 PORT="${GC_PORT:-8765}"
 LOG="${GC_LOG:-$HOME/ai-groupchat.log}"
+if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
+  echo "GC_PORT must be a port number from 1 to 65535." >&2
+  exit 1
+fi
 BASE="http://127.0.0.1:$PORT"
 
 probe() { curl -s -o /dev/null -m 3 "$BASE/"; }   # exit 0 = up, 7 = nothing listening
@@ -36,21 +40,34 @@ if [ -n "$DC_LOOP" ] && [ -f "$DC_LOOP" ] && ! pgrep -f "$DC_LOOP" >/dev/null 2>
   setsid nohup sh "$DC_LOOP" >/dev/null 2>&1 < /dev/null &
 fi
 
+# Serialize probe, startup and identity verification for this user's port.
+umask 077
+LOCK_DIR="$HOME/.ai-groupchat-launch"
+mkdir -p -- "$LOCK_DIR" || exit 1
+exec 9>"$LOCK_DIR/$PORT.lock" || exit 1
+if ! flock -w 30 9; then
+  echo "Could not acquire the AI Group Chat startup lock for port $PORT." >&2
+  exit 1
+fi
+
 probe; rc=$?
 if [ "$rc" -eq 7 ]; then
   echo "$(date '+%F %T') launcher: server down, starting it" >&2
   cd "$APP_DIR" || exit 1
+  # Tighten existing logs before truncating them. New logs inherit the umask.
+  if [ -e "$LOG" ]; then
+    chmod 600 -- "$LOG" || exit 1
+  fi
   AI_GROUPCHAT_HOME="$DATA_DIR" setsid nohup python3 groupchat.py --port "$PORT" --no-print-token \
-    > "$LOG" 2>&1 < /dev/null &
+    > "$LOG" 2>&1 < /dev/null 9>&- &
 fi
 
 up=0
 for _ in $(seq 1 40); do probe && { up=1; break; }; sleep 0.25; done
 
 if [ "$up" -ne 1 ]; then
-  echo "AI Group Chat didn't start on port $PORT. Last lines of $LOG:" >&2
-  tail -n 8 "$LOG" >&2 2>/dev/null
-  [ -n "$GC_NO_OPEN" ] && exit 1
+  echo "AI Group Chat didn't start on port $PORT. See the private log at $LOG." >&2
+  exit 1
 fi
 
 # Prove that the listener knows the private token before releasing it in a URL.
@@ -79,6 +96,7 @@ except Exception:
     sys.exit(1)
 PYPROOF
 )" || exit 1
+exec 9>&-
 
 if [ -n "$GC_NO_OPEN" ]; then
   echo "$URL"

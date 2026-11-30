@@ -195,7 +195,7 @@ suggestion is not offered again.
 
 Android can stop Termux, and the chat server stops with it. Both of these bring it back by themselves.
 
-**Launcher, `launch.sh`.** If nothing answers on port 8765, it starts the server and waits until it's up. Then it
+**Launcher, `launch.sh`.** Install `util-linux` in Termux for the `flock` startup lock. If nothing answers on port 8765, it starts the server and waits until it's up. Then it
 opens the chat with its token. It also takes Termux's wake lock: Termux's service only shuts itself down when no
 wake lock, session or task is held ([TermuxService.java](https://github.com/termux/termux-app/blob/master/app/src/main/java/com/termux/app/TermuxService.java)),
 so Android stops clearing Termux as an idle app. Run `launch.sh --print` to get the URL instead of opening it.

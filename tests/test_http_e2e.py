@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -279,21 +280,30 @@ class TestLauncherCompat(unittest.TestCase):
             env["PATH"] = str(fake_clis.bin_dir) + os.pathsep + env.get("PATH", "")
 
             try:
-                proc = subprocess.run(
-                    ["bash", str(REPO_ROOT / "launch.sh"), "--print"],
-                    cwd=str(REPO_ROOT),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nlog={log_file.read_text() if log_file.exists() else ''}")
-                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-                self.assertTrue(lines, f"No stdout from launch.sh: stderr={proc.stderr}")
-                url = lines[-1]
-                self.assertRegex(url, rf"^http://127\.0\.0\.1:{port}/\?t=[A-Za-z0-9_-]+$")
-                tok = urlparse(url).query.split("=", 1)[1]
+                def launch():
+                    return subprocess.run(
+                        ["bash", str(REPO_ROOT / "launch.sh"), "--print"],
+                        cwd=str(REPO_ROOT),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=40,
+                    )
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(launch)
+                    second = pool.submit(launch)
+                    launches = (first.result(), second.result())
+
+                for proc in launches:
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self.assertRegex(proc.stdout.strip(), rf"^http://127\.0\.0\.1:{port}/\?t=[A-Za-z0-9_-]+$")
+                self.assertEqual(launches[0].stdout, launches[1].stdout)
+                startup_messages = sum(proc.stderr.count("server down, starting it") for proc in launches)
+                self.assertEqual(startup_messages, 1)
+                tok = urlparse(launches[0].stdout.strip()).query.split("=", 1)[1]
                 self.assertNotIn(tok, log_file.read_text())
+                self.assertEqual(log_file.stat().st_mode & 0o777, 0o600)
 
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
