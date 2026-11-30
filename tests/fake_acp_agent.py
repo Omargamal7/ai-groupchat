@@ -54,6 +54,8 @@ def wait_response(rid):
 def chunks(sid):
     for text in SCN.get("reply", ["fake ", "reply"]):
         update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
+        if SCN.get("chunk_delay"):
+            time.sleep(float(SCN["chunk_delay"]))
 
 
 log(hello=True, pid=os.getpid(), cwd=os.getcwd())
@@ -127,6 +129,14 @@ for line in sys.stdin:
         elif BEHAVIOR == "unknown_request":
             send({"jsonrpc": "2.0", "id": 9002, "method": "fs/read_text_file", "params": {"sessionId": sid, "path": "/etc/hostname"}})
             wait_response(9002)
+            chunks(sid)
+            reply(mid, {"stopReason": "end_turn"})
+        elif BEHAVIOR == "mode_drift":
+            update(sid, sessionUpdate="current_mode_update", currentModeId="auto")
+            chunks(sid)
+            reply(mid, {"stopReason": "end_turn"})
+        elif BEHAVIOR == "model_drift":
+            update(sid, sessionUpdate="config_option_update", configOptions=[{"id": "model", "currentValue": "paid-model"}])
             chunks(sid)
             reply(mid, {"stopReason": "end_turn"})
         elif BEHAVIOR == "review_approve":
