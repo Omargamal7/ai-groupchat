@@ -17,6 +17,7 @@ from aigc import config
 from aigc.adapters import catalog
 from aigc.adapters.registry import AgentRegistry
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
+from aigc.chat.team import clean_team, validate_team, run_team
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
 from aigc.execution.workspaces import diff_snapshots, files_note, snapshot_dir
 from aigc.storage.blindtests import setting_label
@@ -90,7 +91,42 @@ class App:
             p["agents"][a] = {"enabled": p["agents"][a].get("enabled") is True and not p["full"],
                               "model": self.agent_registry.approved[a], "effort": "", "mode": "normal",
                               "web": False, "full_web": False}
+        if p.get("conversation_mode"):
+            p["team"] = clean_team(p.get("team"), ids)
         return p
+
+    def _team_family(self, aid):
+        if aid in config.AGENT_IDS:
+            return aid
+        return self.agent_registry.reviewer_family(aid)
+
+    def _configure_conversation(self, panel, body):
+        p = self._normalize_panel(panel)
+        mode = body.get("conversation_mode")
+        if mode not in ("direct", "team"):
+            raise RuntimeError("Choose direct or orchestrated conversation.")
+        ids = list(p["agents"])
+        chosen = body.get("participants")
+        if not isinstance(chosen, list) or not chosen or any(not isinstance(a,str) or a not in ids for a in chosen):
+            raise RuntimeError("Choose at least one available participant.")
+        p["conversation_mode"] = mode
+        p["team"] = clean_team(body.get("team", p.get("team")), ids)
+        for a in ids:
+            p["agents"][a]["enabled"] = a in chosen
+        if mode == "team":
+            try:
+                validate_team(p["team"], chosen, self._team_family)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            p["full"] = False
+            for a in ids:
+                p["agents"][a].update(mode="normal", web=False, full_web=False)
+        else:
+            # Explicit mode selection never inherits write permission implicitly.
+            p["full"] = False
+            for a in ids:
+                p["agents"][a]["full_web"] = False
+        return self._normalize_panel(p)
 
     def _family(self, aid):
         return self.agent_registry.reviewer_family(aid) or aid
@@ -181,7 +217,11 @@ class App:
         return msg
 
     def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1, remote=False):
+        if self.chat.panel.get("conversation_mode") == "team":
+            return self._start_team(text, kind, attachment_ids, remote)
         with self.state_lock:
+            if self.chat.panel.get("conversation_mode") == "team":
+                return False, "Conversation mode changed; retry."
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             panel = self.chat.panel
@@ -226,6 +266,74 @@ class App:
             chat = self.chat
         self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1)
         return True, ""
+
+    def _start_team(self, text, kind, attachment_ids, remote):
+        with self.state_lock:
+            if self.busy or self.chat.panel.get("conversation_mode") != "team":
+                return False, "Conversation is busy or changed; retry."
+            if kind != "reply" or remote or attachment_ids or not text.strip():
+                return False, "Orchestrated preview supports local text-only requests."
+            panel = self.chat.panel
+            try:
+                validate_team(panel["team"], [a for a,v in panel["agents"].items() if v["enabled"]], self._team_family)
+            except ValueError as exc:
+                return False, str(exc)
+            try:
+                self._add_user(text, [], meta={"kids_mode":"off"})
+            except OSError:
+                return False, "Could not save the message."
+            self._claim()
+            chat = self.chat
+        self._spawn(chat, self._team_turn, text)
+        return True, ""
+
+    def _team_turn(self, chat, task):
+        from aigc.core.contracts import ProviderCallRequest
+        panel = copy.deepcopy(chat.panel)
+        team = panel["team"]
+        activity = []
+        deadline = time.monotonic() + 600
+        history = [{"role": m["role"], "text":m["text"][:4000]} for m in chat.messages[:-1]
+                   if m["kind"] in ("msg","summary")][-8:]
+        context = {"history":history,"goal":chat.goal,"steering":chat.steering}
+        def call(aid, role, rules, prompt):
+            if self.runner.cancel.is_set():
+                raise InterruptedError("Team stopped.")
+            self._set_job(role.capitalize()+" · "+self._agent_meta()[aid]["name"])
+            remaining = int(deadline - time.monotonic())
+            if remaining <= 0:
+                raise RuntimeError("Team time budget exhausted.")
+            timeout = min(180, remaining, int(self.cfg.get("timeout_sec") or 300))
+            if aid.startswith("acp-"):
+                backend = self.agent_registry.backend(aid, self.runner.cancel)
+                r = backend.invoke(ProviderCallRequest(aid=aid,role="worker",prompt=prompt,
+                    system_prompt=rules,model=self.agent_registry.approved[aid],timeout_sec=timeout,require_read_only=True))
+                if not r.ok:
+                    raise RuntimeError("Selected ACP agent failed; no fallback.")
+                return r.text
+            binp=resolve_bin(aid,self.cfg)
+            if not binp:
+                raise RuntimeError("Selected native agent is unavailable; no fallback.")
+            sel=dict(panel["agents"][aid],mode="normal",full=False,web=False,full_web=False)
+            r=catalog.RUNNERS[aid](self.runner,binp,sel,config.WORK_DIR,rules,prompt,timeout,QuietDraft(),{"images":[],"dirs":[]})
+            if not r.get("ok"):
+                raise RuntimeError("Selected native agent failed; no fallback.")
+            return r.get("text","")
+        def record(role,aid,status,text):
+            activity.append({"role":role,"agent":aid,"status":status,"text":text[:12000]})
+        author=team["orchestrator"]
+        try:
+            answer,calls,verified=run_team(team,task,context,call,self.runner.cancel.is_set,record)
+            with self.state_lock:
+                if not self.runner.cancel.is_set():
+                    chat.add(author,answer,meta={"team_run":True,"team_activity":activity,
+                                                "team_calls":calls,"team_verified":verified})
+        except Exception as exc:
+            with self.state_lock:
+                stopped = self.runner.cancel.is_set()
+                chat.add(author,"Team stopped." if stopped else str(exc)[:2000],kind="error",
+                         meta={"team_run":True,"team_activity":activity,"team_calls":len(activity),
+                               "team_verified":False,"stopped":stopped})
 
     def _run_agent(self, chat, aid, history, kind, over=None):
         """Run one AI on `history`, streaming into its draft. `over` overrides its thread settings
@@ -428,6 +536,8 @@ class App:
         if aid not in config.AGENT_IDS:
             return False, "Pick GPT, Gemini or Claude."
         with self.state_lock:
+            if self.chat.panel.get("conversation_mode") == "team":
+                return False, "Use the orchestrator or switch to direct chat for this action."
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             if not any(m["role"] in config.AGENT_IDS and m["kind"] in ("msg", "compare") for m in self.chat.messages):
@@ -460,6 +570,8 @@ class App:
     # Retry one AI's message, optionally with another model / effort
     def start_retry(self, seq, model=None, effort=None):
         with self.state_lock:
+            if self.chat.panel.get("conversation_mode") == "team":
+                return False, "Use the orchestrator or switch to direct chat for this action."
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             m = self.chat.find(seq)
@@ -468,6 +580,8 @@ class App:
             if m["role"].startswith("acp-"):
                 if self.chat.panel.get("full") or effort or (model and model != self.agent_registry.approved[m["role"]]):
                     return False, "ACP retries require restricted mode and the pinned model."
+            if (m.get("meta") or {}).get("team_run"):
+                return False, "Send a new request to rerun the team workflow."
             previous_meta = copy.deepcopy(m.get("meta", {}))
             m.setdefault("meta", {})["retrying"] = True
             self.chat.rev += 1
@@ -539,6 +653,8 @@ class App:
         if variants[0] == variants[1]:
             return False, "Pick two different settings to compare."
         with self.state_lock:
+            if self.chat.panel.get("conversation_mode") == "team":
+                return False, "Use the orchestrator or switch to direct chat for this action."
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             atts = self._take_attachments(attachment_ids)
@@ -609,7 +725,11 @@ class App:
 
     # Long threads: fold messages that no longer fit the history window into a running summary
     def update_memo_later(self, chat):
+        if chat.panel.get("conversation_mode") == "team":
+            return
         aid = self.cfg.get("memo_agent") or "off"
+        if chat.panel.get("conversation_mode") == "direct" and not chat.panel["agents"].get(aid,{}).get("enabled"):
+            return
         if aid not in config.AGENT_IDS or self.memo_busy:
             return
         # No unexpected subscription calls from ACP threads.
@@ -674,6 +794,16 @@ class App:
             if self.busy:
                 raise RuntimeError("Stop the current turn before changing agent permissions.")
             p = self._normalize_panel(self.chat.panel)
+            if "conversation_mode" in body:
+                candidate = self._configure_conversation(p, body)
+                old_panel = self.chat.panel
+                self.chat.panel = candidate
+                try:
+                    self.chat.save()
+                except OSError:
+                    self.chat.panel = old_panel
+                    raise
+                return candidate
             ids = config.AGENT_IDS + self.agent_registry.chat_ids()
             if isinstance(body.get("order"), list) and all(isinstance(a, str) for a in body["order"]) and sorted(body["order"]) == sorted(ids):
                 p["order"] = body["order"]
@@ -696,6 +826,13 @@ class App:
                     for a in config.AGENT_IDS:
                         p["agents"][a]["full_web"] = False
                 p["full"] = new_full
+            if p.get("conversation_mode") == "team":
+                if p["full"] or any(v.get("mode") != "normal" or v.get("web") for v in p["agents"].values() if v.get("enabled")):
+                    raise RuntimeError("Orchestrated preview is text-only; switch to direct chat to change access.")
+                try:
+                    validate_team(p["team"],[a for a,v in p["agents"].items() if v["enabled"]],self._team_family)
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from exc
             if p["full"] and any(p["agents"][a].get("enabled") for a in self.agent_registry.chat_ids()):
                 raise RuntimeError("Turn off ACP agents before enabling Full access.")
             old_panel = self.chat.panel
@@ -1161,15 +1298,23 @@ class App:
             return None
         return TraceStore(config.TRACES_DIR).get(tid)
 
-    def new_chat(self):
+    def new_chat(self, setup=None):
         with self.state_lock:
             if self.busy:
                 return False
-            if self.chat.messages:
-                self.chat.save()
-            elif self.chat.path.exists():
-                self.chat.path.unlink()     # don't keep empty threads around
-            self.set_current(Chat(panel=self.chat.panel))   # new thread starts with the current lineup
+            panel = self.chat.panel
+            if setup:
+                panel = self._configure_conversation(panel, setup)
+            previous = self.chat
+            if previous.messages:
+                previous.save()
+            new = Chat(panel=panel)
+            if setup:
+                new.panel = self._normalize_panel(new.panel)
+                new.save()
+            self.set_current(new)
+            if not previous.messages and previous.path.exists():
+                previous.path.unlink()
             return True
 
     def open_chat(self, chat_id):

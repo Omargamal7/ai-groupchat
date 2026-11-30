@@ -312,7 +312,11 @@ class Handler(BaseHTTPRequestHandler):
             app.refresh_models()
             return self._send(200, {"ok": True})
         if u.path == "/api/new":
-            return self._send(200 if app.new_chat() else 409, {"ok": True})
+            try:
+                ok = app.new_chat(body if "conversation_mode" in body else None)
+                return self._send(200 if ok else 409, {"ok": ok})
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
         if u.path == "/api/open":
             ok = app.open_chat(str(body.get("id") or ""))
             return self._send(200 if ok else 409, {"ok": ok})

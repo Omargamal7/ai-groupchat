@@ -283,6 +283,10 @@ def clean_panel(p) -> dict:
                 out["agents"][a].update(enabled=src.get("enabled") is True, effort="", mode="normal", web=False, full_web=False)
     out["workdir"] = str(p.get("workdir") or "").strip()[:500]
     out["full"] = bool(p.get("full", False))
+    if p.get("conversation_mode") in ("direct", "team"):
+        from aigc.chat.team import clean_team
+        out["conversation_mode"] = p["conversation_mode"]
+        out["team"] = clean_team(p.get("team"), ids)
     return out
 
 
