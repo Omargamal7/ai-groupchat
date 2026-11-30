@@ -18,6 +18,10 @@ catalog discovers models but does not let users safely register arbitrary new
 agents/routes, approve discovered models or manage providers from the UI.
 Do not mistake inventory entries for execution adapters.
 
+The HTTP handler rejects incomplete JSON bodies and uploads, invalid attachment
+containers, and numeric overflow in round and message fields with HTTP 400.
+Client disconnects during request handling exit quietly.
+
 ## What is implemented
 
 | Area | Current state |

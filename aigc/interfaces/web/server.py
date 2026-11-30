@@ -46,6 +46,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "AIGroupChat/" + config.VERSION
     timeout = 30
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     def log_message(self, fmt, *args):
         pass
 
@@ -113,7 +119,11 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 <= n <= 2_000_000:
                 self.close_connection = True
                 return None
-            value = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            data = self.rfile.read(n)
+            if len(data) != n:
+                self.close_connection = True
+                return None
+            value = json.loads(data.decode("utf-8") or "{}")
             return value if isinstance(value, dict) else None
         except ValueError:
             self.close_connection = True
@@ -220,13 +230,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(413, {"error": f"Files must be 1 byte to {config.MAX_UPLOAD // (1024 * 1024)} MB."})
             name = unquote(self.headers.get("X-Filename") or "file")
             data = self.rfile.read(n)
+            if len(data) != n:
+                self.close_connection = True
+                return self._send(400, {"error": "incomplete upload"})
             return self._send(200, app.save_upload(name, data))
         body = self._body()
         if body is None:
             return self._send(400, {"error": "bad request body"})
+        if u.path in ("/api/send", "/api/compare"):
+            attachments = body.get("attachments")
+            if attachments is None:
+                attachments = []
+            if not isinstance(attachments, list):
+                return self._send(400, {"error": "attachments must be a list"})
+            ids = [str(x) for x in attachments if isinstance(x, (str, int))]
         if u.path == "/api/send":
             text = str(body.get("text") or "").strip()
-            ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
             if not text and not ids:
                 return self._send(400, {"error": "Empty message."})
             ok, err = app.start_turn(text, "reply", ids, "off" if remote else str(body.get("kids") or "auto"), remote=remote)
@@ -234,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/discuss":
             try:
                 rounds = max(0, min(100, int(body.get("rounds", app.cfg.get("discuss_rounds", 1)))))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return self._send(400, {"error": "rounds must be a number (0 = until Stop)"})
             app.update_cfg({"discuss_rounds": rounds})      # the button repeats your last choice
             ok, err = app.start_turn("", "discuss", rounds=rounds)
@@ -245,19 +264,18 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/retry":
             try:
                 seq = int(body.get("seq"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return self._send(400, {"error": "seq must be a message number"})
             ok, err = app.start_retry(seq, body.get("model"), body.get("effort"))
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/compare":
-            ids = [str(x) for x in (body.get("attachments") or []) if isinstance(x, (str, int))]
             ok, err = app.start_compare(str(body.get("text") or ""), ids, str(body.get("kids") or "auto"),
                                         str(body.get("aid") or ""), body.get("a"), body.get("b"))
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
         if u.path == "/api/vote":
             try:
                 seq = int(body.get("seq"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return self._send(400, {"error": "seq must be a message number"})
             ok, err = app.vote(seq, str(body.get("pick") or ""))
             return self._send(200 if ok else 409, {"ok": ok, "error": err})
@@ -337,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "seq must be a message number"})
             try:
                 seq = int(raw_seq)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return self._send(400, {"error": "seq must be a message number"})
             reviewer = body.get("reviewer")
             if reviewer is not None:
