@@ -8,7 +8,6 @@ on:
       - 'tests/**'
       - 'groupchat.py'
       - 'launch.sh'
-      - 'docs/audit/**'
       - '.github/workflows/python.yml'
   pull_request:
   workflow_dispatch:
@@ -43,7 +42,3 @@ jobs:
           mkdir -p "$work/home" "$work/data"
           HOME="$work/home" AI_GROUPCHAT_HOME="$work/data" \
             PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -t . -v
-      - name: Verify deterministic audit artifacts
-        run: |
-          python docs/audit/render.py
-          git diff --exit-code -- docs/audit

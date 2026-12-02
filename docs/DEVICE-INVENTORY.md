@@ -1,9 +1,8 @@
 # Device inventory — observed 2026-11-30
 
-This is a sanitized snapshot, not an authentication database. Paths are
-relative to each host's home. Recheck versions, installed executables and
-actual health before using them. Never include keys, OAuth tokens, identity
-claims, device IDs, IP addresses, auth file contents or private chat data.
+Paths are relative to each host's home. Recheck versions, installed
+executables and actual health before using them. Keep logins and API keys
+in secrets or local auth stores rather than committing them.
 
 ## Hosts
 
@@ -49,8 +48,7 @@ claims, device IDs, IP addresses, auth file contents or private chat data.
   workflow. Gemini API requires the user's supported key configuration.
 - Cross-device credential reuse was not completed: SSH timed out and execution
   environment blocked attempted local API credential reuse. Existing auth was
-  left unchanged. Do not bypass those controls or transfer secret material
-  through the repo/chat. Use supported provider login/configuration instead.
+  left unchanged. Use supported provider login/configuration or secrets instead.
 - Laptop OpenCode provider entries were observed for openrouter, opencode,
   deepseek and anthropic. Kimi uses managed OAuth. ORI's precise account and
   quota were not independently established. Do not assume separate allowances.

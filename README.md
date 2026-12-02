@@ -249,21 +249,11 @@ See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-o
 Start with [AGENTS.md](AGENTS.md) and the [current handoff](docs/HANDOFF.md).
 The [current roadmap](docs/ROADMAP.md) defines the next implementation gates;
 the [device inventory](docs/DEVICE-INVENTORY.md) separates installed tools from
-validated execution routes. The original audit below is retained for evidence,
-not as the current implementation order.
+validated execution routes. Security and privacy tasks are tracked separately;
+use secrets/env for any logins or API keys.
 
-## Development audit and roadmap
+### Running tests
 
-- [Audit job tracker and visual overview](docs/audit/README.md)
-- [Architectural decisions and implementation phases](docs/audit/ARCHITECTURE-DECISIONS.md)
-- [Audit continuation workflow](docs/audit/WORKFLOW.md)
-
-### Network and test safety
-
-The server binds to loopback by default. Binding to a LAN address (for example --host 0.0.0.0) allows authenticated read-only viewing using the numeric IP in the printed URL. To permit normal read-only text chat and Stop remotely, explicitly add --lan-chat. Full-access or CLI-mode turns, settings, uploads, memory writes and other mutations remain local-only. LAN HTTP is plaintext; use a trusted network or an authenticated encrypted tunnel. Header tokens are required for API calls except GET file/export links.
-
-The Android client saves local authenticated downloads through the system document picker; it does not send bearer URLs to DownloadManager or external browsers. This requires rebuilding the native app.
-
-Run the isolated regression suite with python -m unittest discover -s tests -t . -v (Node.js is needed for renderer regression tests). CI tests Python 3.9 and 3.14 with fake providers, not subscription logins.
+Run the isolated regression suite with `python -m unittest discover -s tests -t . -v` (Node.js is needed for renderer regression tests). CI tests Python 3.9 and 3.14 with fake providers, not subscription logins.
 
 - [Conversation modes and bounded team orchestration](docs/CONVERSATION-MODES.md)
