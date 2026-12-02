@@ -180,7 +180,8 @@ class AgentManagerHttpTests(_ServerTestBase):
         acquired = self.app.agent_registry.scan_lock.acquire(blocking=False)
         self.assertTrue(acquired)
         try:
-            status, _, res = self._api_post("/api/agents/models", {"agent": "rpc-pi"}, token=self.token)
+            with patch.object(self.app.agent_registry, "executable", return_value=sys.executable):
+                status, _, res = self._api_post("/api/agents/models", {"agent": "rpc-pi"}, token=self.token)
             self.assertEqual(status, 400)
             self.assertIn("progress", res["error"].lower())
         finally:
