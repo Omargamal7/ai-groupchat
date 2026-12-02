@@ -259,12 +259,19 @@ def load_config() -> dict:
     return cfg
 
 
+OPTIONAL_AGENT_RE = re.compile(r"^(?:acp|rpc)-[a-z0-9._-]{1,60}$")
+
+
+def is_optional_agent(aid) -> bool:
+    return isinstance(aid, str) and bool(OPTIONAL_AGENT_RE.fullmatch(aid))
+
+
 def clean_panel(p) -> dict:
     out = copy.deepcopy(DEFAULT_PANEL)
     if not isinstance(p, dict):
         return out
     agents = p.get("agents") if isinstance(p.get("agents"), dict) else {}
-    extra = [a for a in agents if isinstance(a, str) and re.fullmatch(r"acp-[a-z0-9-]{1,40}", a)][:32]
+    extra = [a for a in agents if is_optional_agent(a)][:32]
     ids = AGENT_IDS + extra
     for a in extra:
         out["agents"][a] = {"enabled": False, "model": "", "effort": "", "mode": "normal", "web": False, "full_web": False}

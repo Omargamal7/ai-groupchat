@@ -241,7 +241,7 @@ footer{flex:none;padding-top:8px}
 .composer textarea{min-width:0}
 .composer .stop{height:44px;border-radius:12px;flex:none;font-weight:650}
 .row.ai .bubble{max-width:calc(100% - 40px)}
-.av[class*="acp-"]{background:#64748b}
+.av[class*="acp-"],.av[class*="rpc-"]{background:#64748b}
 .workspace{left:0;right:auto;width:min(var(--workspace-width),90vw);transform:translateX(-105%);border-left:0;border-right:1px solid var(--line);z-index:21}
 #workspaceRoot:not(.open) .workspace{visibility:hidden}
 .workspace .content{padding:12px 14px 30px}
@@ -495,7 +495,7 @@ const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
 const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
 function syncAgentNames(){
   for (const [a,m] of Object.entries((CFG && CFG.meta) || {})){
-    if (!/^acp-[a-z0-9-]+$/.test(a)) continue;
+    if (!/^(?:acp|rpc)-[a-z0-9._-]+$/.test(a)) continue;
     NAMES[a] = m.name;
     INIT[a] = m.name.slice(0,2);
   }
@@ -608,7 +608,7 @@ function addMsg(m){
     b.appendChild(box);
   }
   const tools = document.createElement("div"); tools.className = "tools";
-  const multiProvider = m.role.startsWith("acp-") && ((CFG && CFG.agent_inventory) || []).some(a=>a.id===m.role && !a.family);
+  const multiProvider = /^(?:acp|rpc)-/.test(m.role) && ((CFG && CFG.agent_inventory) || []).some(a=>a.id===m.role && !a.family);
   if (!isUser && !meta.retrying && !multiProvider && ["msg","summary"].includes(m.kind)){
     VERIFIABLE_SEQS.push(m.seq);
     const vbtn = document.createElement("button"); vbtn.textContent = "verify"; vbtn.title = "Independently verify this reply";
@@ -885,20 +885,20 @@ function renderLineup(){
   const activeCount = PANEL.order.filter(a=>PANEL.agents[a].enabled).length;
   $("conversationModeBtn").textContent = teamMode ? "Orchestrated workspace" : activeCount === 1 ? "Individual chat" : "AI Group Chat";
   $("conversationModeInfo").textContent = teamMode ? "Orchestrator: "+(NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator)+" · Coordinator: "+(NAMES[PANEL.team.coordinator]||PANEL.team.coordinator) : "Add or remove participants at any time.";
-  const modes = PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>PANEL.agents[a].mode);
+  const modes = PANEL.order.filter(a=>!/^(?:acp|rpc)-/.test(a)).map(a=>PANEL.agents[a].mode);
   const allMode = modes.every(m=>m===modes[0]) ? modes[0] : "mixed";
   const seg = document.createElement("div"); seg.className = "seg"; seg.title = "Normal = chat assistants like the web/desktop apps · CLI = coding agents";
   for (const [val, lbl] of [["normal","Normal"],["cli","CLI"]]){
     const b = document.createElement("button"); b.textContent = lbl; if (allMode === val) b.className = "on";
     b.disabled = teamMode || busy;
-    b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.filter(a=>!a.startsWith("acp-")).map(a=>[a,{mode:val}]))});
+    b.onclick = ()=>setPanel({agents:Object.fromEntries(PANEL.order.filter(a=>!/^(?:acp|rpc)-/.test(a)).map(a=>[a,{mode:val}]))});
     seg.appendChild(b);
   }
   box.appendChild(seg);
   const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
   fa.textContent = PANEL.full ? "Full access" : "Read-only";
   fa.title = "Full access lets native AIs run commands and edit files. ACP agents must be switched off first.";
-  fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
+  fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
   fa.disabled = teamMode || busy;
   box.appendChild(fa);
   const groups = new Map();
@@ -921,7 +921,7 @@ function renderLineup(){
     const btn = document.createElement("button");
     btn.className = "chip " + a + (s.enabled ? " on" : " off");
     btn.title = "Change " + NAMES[a] + " for this thread";
-    const sub = s.enabled ? (a.startsWith("acp-") ? "ACP · " : s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
+    const sub = s.enabled ? (/^(?:acp|rpc)-/.test(a) ? (a.startsWith("rpc-") ? "RPC · " : "ACP · ") : s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
     btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(taggedName(a))+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
     btn.onclick = ()=>openPicker(a);
     destination(a).appendChild(btn);
@@ -929,7 +929,7 @@ function renderLineup(){
   for(const g of groups.values())box.appendChild(g.section);
   $("subtitle").textContent = teamMode ? "Orchestrated · " + (NAMES[PANEL.team.orchestrator]||PANEL.team.orchestrator) : PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a] || a).join(" · ") || "No active agents";
   $("input").placeholder = teamMode ? "Ask the orchestrator…" : "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
-  $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>a.startsWith("acp-") && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
+  $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
 }
 /* ---------- Goal / Steering (per thread) ---------- */
 let BRIEF = {goal:"", steering:""}, BRIEF_CHAT = null;
@@ -989,7 +989,7 @@ function effortsFor(aid, modelId){
 }
 function renderPicker(){
   const a = pickAid; if (!a || !PANEL) return;
-  const s = PANEL.agents[a], acp = a.startsWith("acp-"), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[a] || {models:[], efforts:[]};
+  const s = PANEL.agents[a], acp = /^(?:acp|rpc)-/.test(a), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[a] || {models:[], efforts:[]};
   $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
   $("pkTitle").textContent = NAMES[a] + " in this thread";
   $("pkOn").checked = !!s.enabled;
@@ -1177,7 +1177,7 @@ function fillEfforts(sel, aid, modelId, want){
 function openRetry(m){
   if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
   const a = m.role, s = (PANEL && PANEL.agents[a]) || {model:"", effort:""};
-  if (a.startsWith("acp-")){
+  if (/^(?:acp|rpc)-/.test(a)){
     openDlg("Retry " + (NAMES[a]||a), '<p class="hint">Retry with the locally pinned ACP model. No native fallback.</p><button class="send" id="rtGo">Retry</button>');
     $("rtGo").onclick = async ()=>{ try{ await api("POST","/api/retry",{seq:m.seq}); closeDlg(); kick(); }catch(e){ if(e.message!=="auth") toast(e.message); } };
     return;
@@ -1199,7 +1199,7 @@ function openCompare(){
   if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
   if (!$("input").value.trim() && !PENDING.length){ toast("Write the question to test in the message box first."); $("input").focus(); return; }
   if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
-  const first = (PANEL && PANEL.order.find(a=>!a.startsWith("acp-") && PANEL.agents[a].enabled)) || "gpt";
+  const first = (PANEL && PANEL.order.find(a=>!/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled)) || "gpt";
   const side = k=>'<div><div class="sec" style="margin-top:6px">Setting '+k.toUpperCase()+'</div><div class="field"><label for="cmpM'+k+'">Model</label><select id="cmpM'+k+'"></select></div><div class="field"><label for="cmpE'+k+'">Effort</label><select id="cmpE'+k+'"></select></div></div>';
   openDlg("Blind test",
     '<p class="hint" style="margin:10px 0 4px">Your message goes to one AI twice, with two settings. You see Answer 1 and Answer 2 without labels, pick the better one, and then the settings are revealed. Blind tests run read-only.</p>' +

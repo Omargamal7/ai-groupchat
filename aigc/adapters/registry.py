@@ -19,6 +19,7 @@ from typing import Tuple
 from aigc import config
 from aigc.adapters import free_pool
 from aigc.adapters.acp import ANY_PROVIDER, AcpExecutionBackend, CompositeExecutionBackend, resolve_binary
+from aigc.adapters.pi_rpc import PiRpcExecutionBackend
 
 
 @dataclass(frozen=True)
@@ -39,8 +40,10 @@ VALID_POOLS = frozenset({"free", "deepseek", "openrouter", "subscription"})
 ORI_HARNESSES = frozenset({"acp-ori-free", "acp-ori-openrouter"})
 APPROVABLE_HARNESSES = frozenset({
     "acp-codex", "acp-claude", "acp-agy", "acp-gemini",
+    "acp-goose", "acp-kilo",
     "acp-opencode", "acp-opencode-free", "acp-opencode-deepseek", "acp-opencode-openrouter",
     "acp-ori-free", "acp-ori-openrouter",
+    "rpc-pi",
 })
 
 
@@ -149,7 +152,7 @@ class AgentRegistry:
         base = {p.id: p for p in self._base_profiles}
         return {
             pid: p for pid, p in base.items()
-            if p.transport == "acp" and (p.family or pid in APPROVABLE_HARNESSES)
+            if p.transport in ("acp", "rpc") and (p.family or pid in APPROVABLE_HARNESSES)
         }
 
     def reload(self) -> None:
@@ -481,6 +484,13 @@ class AgentRegistry:
             harness = self.harness_of.get(aid, aid)
         executable = self.executable(p) or p.command[0]
         command = [executable, *p.command[1:]]
+        if p.transport == "rpc" and harness == "rpc-pi":
+            return PiRpcExecutionBackend(
+                aid, executable,
+                expected_model=model, cancel=cancel, on_chunk=on_chunk,
+                pre_prompt=free_pool.check_free_model if p.pool == "free" else None,
+                on_failure=free_pool.record_failure if p.pool == "free" else None,
+            )
         if harness in ORI_HARNESSES:
             command += ["--model", model.removeprefix("openrouter/"), "--", "acp"]
         return AcpExecutionBackend(

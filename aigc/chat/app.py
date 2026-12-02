@@ -78,8 +78,9 @@ class App:
     def _agent_meta(self):
         meta = dict(config.AGENT_META)
         for p in self.agent_registry.profiles.values():
-            if p.transport == "acp":
-                meta[p.id] = {"name": p.name, "company": p.family or "Local agent", "cli": p.command[0], "via": "Local ACP"}
+            if p.transport in ("acp", "rpc"):
+                via = "Local RPC" if p.transport == "rpc" else "Local ACP"
+                meta[p.id] = {"name": p.name, "company": p.family or "Local agent", "cli": p.command[0], "via": via}
         return meta
 
     def _normalize_panel(self, panel):
@@ -234,7 +235,7 @@ class App:
                 return False, "Turn on at least one AI in this thread's lineup."
             mentioned = parse_targets(text) if kind == "reply" else []
             if kind == "reply":
-                explicit_acp = re.findall(r"(?<!\w)@(acp-[a-z0-9-]+)(?![\w-])", text, re.I)
+                explicit_acp = re.findall(r"(?<!\w)@((?:acp|rpc)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text, re.I)
                 if any(a.lower() not in enabled for a in explicit_acp):
                     return False, "The mentioned ACP agent is unavailable or switched off."
                 mentioned += [a.lower() for a in explicit_acp]
@@ -246,7 +247,7 @@ class App:
                     return False, "The AI you mentioned is switched off in this thread."
             else:
                 responders = enabled
-            acp_turn = any(a.startswith("acp-") for a in responders)
+            acp_turn = any(config.is_optional_agent(a) for a in responders)
             if acp_turn and (remote or panel.get("full") or attachment_ids):
                 return False, "ACP chat preview requires local text-only, restricted-mode turns (no new attachments)."
             if kind == "discuss" and not any(m["role"] in self._agent_meta() and m["kind"] in config.HISTORY_KINDS
@@ -304,7 +305,7 @@ class App:
             if remaining <= 0:
                 raise RuntimeError("Team time budget exhausted.")
             timeout = min(180, remaining, int(self.cfg.get("timeout_sec") or 300))
-            if aid.startswith("acp-"):
+            if config.is_optional_agent(aid):
                 backend = self.agent_registry.backend(aid, self.runner.cancel)
                 r = backend.invoke(ProviderCallRequest(aid=aid,role="worker",prompt=prompt,
                     system_prompt=rules,model=self.agent_registry.approved[aid],timeout_sec=timeout,require_read_only=True))
@@ -350,7 +351,7 @@ class App:
             panel["full"] = bool(over.pop("full"))
         panel["agents"][aid].update({k: v for k, v in over.items() if k in panel["agents"][aid]})
         cfg = self.cfg
-        if aid.startswith("acp-"):
+        if config.is_optional_agent(aid):
             return self._run_acp(chat, aid, history, kind, panel, memo, goal, steering)
         binp = resolve_bin(aid, cfg)
         t0 = time.time()
@@ -489,7 +490,7 @@ class App:
         return outcome
 
     def _round_once(self, chat, responders, kind):
-        if self.cfg.get("mode") == "parallel" and not any(a.startswith("acp-") for a in responders):
+        if self.cfg.get("mode") == "parallel" and not any(config.is_optional_agent(a) for a in responders):
             snapshot = list(chat.messages)
             out = {}
 
@@ -577,7 +578,7 @@ class App:
             m = self.chat.find(seq)
             if not m or m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "error", "pass", "summary"):
                 return False, "That message can't be retried."
-            if m["role"].startswith("acp-"):
+            if config.is_optional_agent(m["role"]):
                 if self.chat.panel.get("full") or effort or (model and model != self.agent_registry.approved[m["role"]]):
                     return False, "ACP retries require restricted mode and the pinned model."
             if (m.get("meta") or {}).get("team_run"):
@@ -733,8 +734,8 @@ class App:
         if aid not in config.AGENT_IDS or self.memo_busy:
             return
         # No unexpected subscription calls from ACP threads.
-        if any(a.startswith("acp-") and v.get("enabled") for a, v in chat.panel["agents"].items()) or any(
-                m.get("role", "").startswith("acp-") for m in chat.messages):
+        if any(config.is_optional_agent(a) and v.get("enabled") for a, v in chat.panel["agents"].items()) or any(
+                config.is_optional_agent(m.get("role", "")) for m in chat.messages):
             return
         user = self.cfg.get("user_name") or "the user"
         with self.state_lock:
@@ -1196,7 +1197,7 @@ class App:
             if m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "summary"):
                 return False, {"code": 400, "error": "Only AI replies can be verified."}
             worker = m["role"]
-            if worker.startswith("acp-") and not self.agent_registry.reviewer_family(worker):
+            if config.is_optional_agent(worker) and not self.agent_registry.reviewer_family(worker):
                 return False, {"code": 400, "error": "Independent verification is not enabled for this multi-provider route."}
             if reviewer and self._family(reviewer) == self._family(worker):
                 return False, {"code": 400, "error": "Independent reviewer must differ from the message author and provider family."}
