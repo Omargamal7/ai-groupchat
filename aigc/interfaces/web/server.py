@@ -158,6 +158,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, app.state(since))
         if u.path == "/api/config":
             return self._send(200, app.public_cfg())
+        if u.path == "/api/agents":
+            return self._send(200, {"agents": app.agent_registry.inventory(), "error": app.agent_registry.error})
         if u.path == "/api/memory":
             return self._send(200, {"text": read_memory(), "max": config.MEMORY_MAX})
         if u.path == "/api/memory/proposals":
@@ -291,6 +293,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(e)})
             except Exception:
                 return self._send(503, {"error": "Agent handshake failed; no model prompt was sent."})
+        if u.path == "/api/agents/approve":
+            try:
+                return self._send(200, app.approve_agent(body))
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
+            except OSError:
+                return self._send(503, {"error": "Could not save agent route. Check storage and retry."})
+        if u.path == "/api/agents/revoke":
+            try:
+                return self._send(200, app.revoke_agent(body.get("id") or body.get("route_id") or ""))
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
+            except OSError:
+                return self._send(503, {"error": "Could not update agent registry. Check storage and retry."})
         if u.path == "/api/panel":
             try:
                 return self._send(200, {"panel": app.update_panel(body)})

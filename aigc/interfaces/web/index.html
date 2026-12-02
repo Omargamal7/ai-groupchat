@@ -1426,10 +1426,23 @@ function renderSettings(){
   for (const a of (CFG.agent_inventory || [])){
     const row = document.createElement("div");
     row.className = "stat";
-    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + (a.found ? "found" : "not found") + (a.reviewer_enabled ? " · manual reviewer enabled" : "") + (a.chat_enabled ? " · chat approved" : "") + (["free","deepseek","openrouter"].includes(a.pool) ? " · " + a.pool : "");
+    const st = a.status || (a.found ? "found" : "missing");
+    row.textContent = a.name + " · " + a.transport.toUpperCase() + " · " + st + (a.price_class ? " · " + a.price_class : "") + " · auth " + (a.auth_status || "unverified") + (a.reviewer_enabled ? " · reviewer" : "") + (a.chat_enabled ? " · chat" : "");
     if (a.found && a.can_scan){
       const button=document.createElement("button");button.className="mini";button.textContent="Models";
       button.onclick=()=>openModelCatalog(a.id);row.append(" ",button);
+    }
+    if (a.chat_enabled || a.reviewer_enabled){
+      const rev=document.createElement("button");rev.className="mini";rev.textContent="Revoke";
+      rev.onclick=async()=>{
+        try{
+          const res=await api("POST","/api/agents/revoke",{id:a.id});
+          if(res.panel)PANEL=res.panel;
+          CFG=await api("GET","/api/config"); renderSettings(); renderLineup(); kick();
+          toast("Revoked "+a.name);
+        }catch(e){toast(e.message);}
+      };
+      row.append(" ",rev);
     }
     inventory.appendChild(row);
   }
@@ -1487,6 +1500,7 @@ function openModelCatalog(initial){
     const opt=document.createElement("option");opt.value=a.id;opt.textContent=a.name+(a.found?(a.can_scan?"":" · discovery pending"):" · not installed");opt.disabled=!a.found||!a.can_scan;select.appendChild(opt);
   }
   if(available.some(a=>a.id===initial))select.value=initial;else if(available.length)select.value=available[0].id;
+  let activeHarness="";
   let rows=((CFG&&CFG.agent_inventory)||[]).filter(a=>a.chat_enabled&&a.pool==="free").map(a=>({id:a.model,name:a.name,provider:a.provider,routes:[a.id],free:true}));
   function draw(){
     if(!$("catalogRows"))return;
@@ -1506,7 +1520,30 @@ function openModelCatalog(initial){
       el.append(title,meta);
       if(r.routes&&r.routes.length){
         const route=document.createElement("button");route.className="mini";route.textContent="Chat via registered route";
-        route.onclick=()=>{closeDlg();conversationDialog(false);};el.appendChild(route);
+        route.onclick=()=>{closeDlg();conversationDialog(false);};
+        const rev=document.createElement("button");rev.className="mini";rev.textContent="Revoke";
+        rev.onclick=async()=>{
+          try{
+            const res=await api("POST","/api/agents/revoke",{id:r.routes[0]});
+            if(res.panel)PANEL=res.panel;
+            CFG=await api("GET","/api/config"); r.routes=r.routes.slice(1); renderLineup(); draw(); kick();
+            toast("Revoked route.");
+          }catch(e){toast(e.message);}
+        };
+        el.append(route," ",rev);
+      }else if(r.can_approve&&activeHarness){
+        const appBtn=document.createElement("button");appBtn.className="mini";appBtn.textContent="Approve route";
+        appBtn.onclick=async()=>{
+          appBtn.disabled=true;
+          let h=2166136261;const rawKey=activeHarness+":"+r.id;for(let i=0;i<rawKey.length;i++){h^=rawKey.charCodeAt(i);h=Math.imul(h,16777619);}const hx=(h>>>0).toString(16).padStart(8,"0");const slug=(activeHarness+"-"+r.id.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")).slice(0,52)+"-"+hx;
+          try{
+            const res=await api("POST","/api/agents/approve",{id:slug,harness:activeHarness,name:r.name||r.id,model:r.id,pool:r.pool_hint,chat_enabled:true});
+            CFG=await api("GET","/api/config");
+            if(res.panel){PANEL=res.panel;renderLineup();}
+            r.routes=[res.agent.id]; draw(); toast("Approved "+res.agent.name);
+          }catch(e){toast(e.message);appBtn.disabled=false;}
+        };
+        el.appendChild(appBtn);
       }else{const tag=document.createElement("div");tag.className="hint";tag.textContent="Discovery only";el.appendChild(tag);}
       root.appendChild(el);
     }
@@ -1520,7 +1557,7 @@ function openModelCatalog(initial){
     try{
       const data=await api("POST","/api/agents/models",{agent:id});
       if(!$("catalogRows"))return;
-      rows=data.models||[];$("catalogStatus").textContent=rows.length+" discovered · "+(data.current?"Current: "+data.current:"No active model confirmed");draw();
+      activeHarness=id;rows=data.models||[];$("catalogStatus").textContent=rows.length+" discovered · "+(data.current?"Current: "+data.current:"No active model confirmed");draw();
     }catch(e){if($("catalogStatus"))$("catalogStatus").textContent=e.message;}
     finally{if($("catalogScan"))$("catalogScan").disabled=false;}
   };

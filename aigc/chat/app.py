@@ -844,6 +844,45 @@ class App:
                 raise
             return self.chat.panel
 
+    def approve_agent(self, body):
+        """Approve or register a local agent route and refresh the active panel."""
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before modifying agent routes.")
+            entry = self.agent_registry.approve_route(
+                body.get("id") or body.get("route_id") or "",
+                harness=body.get("harness") or "",
+                name=body.get("name") or "",
+                model=body.get("model") or "",
+                pool=body.get("pool") or "",
+                chat_enabled=body.get("chat_enabled", True),
+                reviewer_enabled=body.get("reviewer_enabled", False),
+            )
+            self.chat.panel = self._normalize_panel(self.chat.panel)
+            return {
+                "ok": True,
+                "agent": entry,
+                "agent_inventory": self.agent_registry.inventory(),
+                "panel": self.chat.panel,
+            }
+
+    def revoke_agent(self, route_id):
+        """Revoke an approved agent route while preserving chat history."""
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before modifying agent routes.")
+            self.agent_registry.revoke_route(route_id)
+            old_panel = self.chat.panel
+            new_panel = self._normalize_panel(old_panel)
+            self.chat.panel = new_panel
+            if new_panel != old_panel:
+                self.chat.save()
+            return {
+                "ok": True,
+                "agent_inventory": self.agent_registry.inventory(),
+                "panel": self.chat.panel,
+            }
+
     def update_brief(self, body):
         """Set this thread's Goal and/or Steering (empty string clears)."""
         with self.state_lock:
