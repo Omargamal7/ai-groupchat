@@ -159,3 +159,14 @@ workspace provides an exact free-model dropdown. These are selection presets,
 not an account-level spending cap. Free ACP routes retain their fail-closed
 pricing, mode and model checks. An independent verifier cannot be selected
 inside the free-only team preset until independent provider identity is known.
+
+## Global Agent Manager (adding and revoking routes without editing source)
+
+Routes can be managed at runtime without editing application code:
+
+- **WebUI:** Open **Workspace → Models** (or **Settings → Local agents**), scan an installed ACP harness, and click **Approve route** on any discovered model from a scannable approvable harness (`acp-opencode`, `acp-codex`, `acp-claude`, `acp-agy`, `acp-gemini`). Non-scannable harnesses (`acp-ori-free`, `acp-ori-openrouter`) can be approved via `POST /api/agents/approve` or `agents.json`. Click **Revoke** to remove a route while preserving historical messages.
+- **HTTP API:**
+  - `GET /api/agents` returns the normalized catalog (`route_id`, `harness`, `transport`, `provider`, `model`, `host`, `price_class`, `status`, `auth_status`, `inference_tested`, `health`, `last_probe_at`, `capabilities`, `custom`).
+  - `POST /api/agents/approve` persists a route atomically into `~/.ai-groupchat/agents.json` (validating route ID, known harness, and pool/model constraints).
+  - `POST /api/agents/revoke` removes a registered route atomically and updates the active panel without deleting chat history.
+- **Manual `agents.json`:** Add an entry under `"reviewers"` with `"enabled": true`, `"trust_local_mode": true`, `"billing_confirmed": true`, `"harness"`, `"name"`, `"pool"`, `"model"`, and `"chat_enabled": true`. Discovery-only harnesses (such as `rpc-pi`, `acp-goose`, `acp-kimi`, `acp-kilo`) remain discovery-only until P2 adapters land.

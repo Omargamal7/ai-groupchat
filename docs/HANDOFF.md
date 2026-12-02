@@ -10,10 +10,10 @@ on takeover; documentation commits may be newer.
 **Scope note:** Security and privacy tasks are handled separately — focus on
 feature roadmap work and use secrets/env for any logins or API keys.
 
-**First next feature: global Agent Manager (P1).** See ROADMAP.md. The existing
-catalog discovers models but does not let users register arbitrary new
-agents/routes, approve discovered models or manage providers from the UI.
-Do not mistake inventory entries for execution adapters.
+**Completed P1: Global Agent Manager.** Normalized catalog entries, runtime
+route approval/revocation (`GET /api/agents`, `POST /api/agents/approve`,
+`POST /api/agents/revoke`), atomic `agents.json` persistence, and UI controls
+are implemented. **Next feature: P2 (Local execution adapters)** — see ROADMAP.md.
 
 The HTTP handler rejects incomplete JSON bodies and uploads, invalid attachment
 containers, and numeric overflow in round and message fields with HTTP 400.
@@ -69,7 +69,6 @@ dependency to merge wholesale.
   Exact prices are rechecked before free calls; no guarantee about arbitrary
   local provider overrides. Do not assume ORI and OpenCode have independent
   quotas or that ORI's credential takes precedence.
-- No general-purpose provider manager or custom agent creation UI exists yet.
 - Pi's RPC execution, Kilo/Goose/Kimi execution profiles, Kiro, direct
   OpenRouter CLI and Gemini API execution are not integrated into chat.
   Installed binaries and model lists do not establish successful inference.
