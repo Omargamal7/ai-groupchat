@@ -69,10 +69,10 @@ dependency to merge wholesale.
   Exact prices are rechecked before free calls; no guarantee about arbitrary
   local provider overrides. Do not assume ORI and OpenCode have independent
   quotas or that ORI's credential takes precedence.
-- Pi RPC (`aigc/adapters/pi_rpc.py`, `--no-tools --no-session`) plus Goose and
-  Kilo ACP harnesses are integrated and approvable via Global Agent Manager.
-  Codex RPC (`rpc-codex`), Kimi ACP, Kiro, direct OpenRouter CLI, `dsh` and
-  Gemini API execution remain pending in P2.
+- Pi RPC (`aigc/adapters/pi_rpc.py`), Codex app-server RPC (`aigc/adapters/codex_rpc.py`),
+  and Goose/Kilo ACP harnesses are integrated and approvable via Global Agent Manager.
+  Kimi ACP (pending `kimi login --region global` on pong), Kiro, direct OpenRouter CLI,
+  `dsh`, and Gemini API execution remain optional/pending in P2.
   Installed binaries and model lists do not establish successful inference.
 - The laptop checkout was older with dirty imported submodules; inspect it
   before updating. Pong is the latest previously validated deployment host.

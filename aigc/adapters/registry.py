@@ -19,6 +19,7 @@ from typing import Tuple
 from aigc import config
 from aigc.adapters import free_pool
 from aigc.adapters.acp import ANY_PROVIDER, AcpExecutionBackend, CompositeExecutionBackend, resolve_binary
+from aigc.adapters.codex_rpc import CodexRpcExecutionBackend
 from aigc.adapters.pi_rpc import PiRpcExecutionBackend
 
 
@@ -43,7 +44,7 @@ APPROVABLE_HARNESSES = frozenset({
     "acp-goose", "acp-kilo",
     "acp-opencode", "acp-opencode-free", "acp-opencode-deepseek", "acp-opencode-openrouter",
     "acp-ori-free", "acp-ori-openrouter",
-    "rpc-pi",
+    "rpc-codex", "rpc-pi",
 })
 
 
@@ -199,7 +200,8 @@ class AgentRegistry:
                                            base.family, base.restricted_mode, pool)
                     is_custom = True
                 else:
-                    if (profile.transport != "acp"
+                    if (profile.transport not in ("acp", "rpc")
+                            or (profile.transport == "rpc" and profile.id not in APPROVABLE_HARNESSES)
                             or (not profile.family and profile.pool not in ("free", "deepseek", "openrouter"))):
                         continue
                     if profile.pool != "subscription" and value.get("pool") != profile.pool:
@@ -234,7 +236,7 @@ class AgentRegistry:
         return resolve_binary(profile.command[0], extra_dirs=("~/.local/bin",))
 
     def _can_scan(self, p: AgentProfile) -> bool:
-        return p.id == "rpc-pi" or (
+        return p.id in ("rpc-pi", "rpc-codex") or (
             p.transport == "acp"
             and not p.id.startswith("acp-ori-")
             and p.pool == "subscription"
@@ -320,7 +322,8 @@ class AgentRegistry:
             approvable = self._approvable_base_harnesses()
             if route_id in base_map:
                 profile = base_map[route_id]
-                if (profile.transport != "acp"
+                if (profile.transport not in ("acp", "rpc")
+                        or (profile.transport == "rpc" and profile.id not in APPROVABLE_HARNESSES)
                         or (not profile.family and profile.pool not in ("free", "deepseek", "openrouter"))):
                     raise ValueError("This built-in profile is discovery-only and cannot be approved for execution yet.")
                 eff_pool = profile.pool
@@ -421,6 +424,8 @@ class AgentRegistry:
                     if len(cols) >= 2 and all(re.fullmatch(r"[A-Za-z0-9_.:/@~+-]{1,200}", v) for v in cols[:2]):
                         rows.append({"id": cols[0] + "/" + cols[1], "name": cols[1], "provider": cols[0]})
                 data = {"models": rows[:600], "current": "", "modes": []}
+            elif aid == "rpc-codex":
+                data = CodexRpcExecutionBackend(aid, exe, probe_timeout_sec=12).discover_models()
             elif p.transport == "acp" and not aid.startswith("acp-ori-"):
                 b = AcpExecutionBackend(aid, [exe, *p.command[1:]], read_only_mode=p.restricted_mode, probe_timeout_sec=12)
                 data = b.discover_models()
@@ -484,6 +489,11 @@ class AgentRegistry:
             harness = self.harness_of.get(aid, aid)
         executable = self.executable(p) or p.command[0]
         command = [executable, *p.command[1:]]
+        if p.transport == "rpc" and harness == "rpc-codex":
+            return CodexRpcExecutionBackend(
+                aid, executable,
+                expected_model=model, cancel=cancel, on_chunk=on_chunk,
+            )
         if p.transport == "rpc" and harness == "rpc-pi":
             return PiRpcExecutionBackend(
                 aid, executable,
