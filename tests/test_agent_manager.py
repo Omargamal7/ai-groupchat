@@ -156,7 +156,7 @@ class AgentManagerHttpTests(_ServerTestBase):
 
     def test_http_rejects_unknown_harness_busy_state_and_save_error(self):
         status, _, _ = self._api_post("/api/agents/approve", {
-            "id": "acp-evil", "harness": "rpc-pi", "model": "openrouter/a/b:free", "pool": "free",
+            "id": "acp-evil", "harness": "cli-kiro", "model": "openrouter/a/b:free", "pool": "free",
         }, token=self.token)
         self.assertEqual(status, 400)
 

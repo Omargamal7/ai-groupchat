@@ -137,7 +137,7 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
         for a in panel["order"]
         if panel["agents"][a]["enabled"]
     ]
-    if aid.startswith("acp-"):
+    if config.is_optional_agent(aid):
         tool_rule = "- Text-only ACP session: do not use tools, web, file access or shell commands."
     elif panel.get("full"):
         tool_rule = (f"- FULL ACCESS is on for every assistant in this thread: you run directly on {user}'s device and may run "
