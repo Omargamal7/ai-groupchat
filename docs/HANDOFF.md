@@ -1,11 +1,13 @@
-# Development handoff — 2026-12-02
+# Development handoff — 2026-12-03
 
 ## Baseline and quick takeover
 
-Last functional release: 7af9dbd0 (includes d6a7421b model catalog + ten approved
-free routes, HTTP 400 validation, Python 3.9 CI fix on Ubuntu 22.04, and
-`flock`-serialized launcher startup). Verify HEAD, CI and the running process
-on takeover; documentation commits may be newer.
+Last functional commit: 1bcd7064 (Team Presets). Since the previous baseline
+7af9dbd0 this adds P2 slices 2.0–2.3 (d2964eb5 Pi RPC + Goose/Kilo ACP routes,
+5cbc2bef Codex app-server RPC), custom CLI seats with Team Leader selection
+(cc6af7da, 88318faa), single/batch thread delete with Antigravity session
+cleanup (0df17792) and reusable Team Presets (1bcd7064). Verify HEAD, CI and
+the running process on takeover; documentation commits may be newer.
 
 **Scope note:** Security and privacy tasks are handled separately — focus on
 feature roadmap work and use secrets/env for any logins or API keys.
@@ -13,7 +15,11 @@ feature roadmap work and use secrets/env for any logins or API keys.
 **Completed P1: Global Agent Manager.** Normalized catalog entries, runtime
 route approval/revocation (`GET /api/agents`, `POST /api/agents/approve`,
 `POST /api/agents/revoke`), atomic `agents.json` persistence, and UI controls
-are implemented. **Next feature: P2 (Local execution adapters)** — see ROADMAP.md.
+are implemented. **P2 slices 2.0–2.3 are done** (Pi RPC, Goose/Kilo ACP, Codex
+app-server RPC); the remaining P2 adapters are optional/pending.
+
+**Next feature: Builder → cross-vendor reviewer loop** (top of ROADMAP.md).
+Do not restart P1 or P2 slices 2.0–2.3.
 
 The HTTP handler rejects incomplete JSON bodies and uploads, invalid attachment
 containers, and numeric overflow in round and message fields with HTTP 400.
@@ -32,6 +38,9 @@ Client disconnects during request handling exit quietly.
 | Discovery | Workspace → Models, ACP handshake catalog or Pi list-models, provider groups, search, Free tags and free-only selection preset; discovery is not activation |
 | Conversation modes | Individual/group direct engine or optional orchestrated team; per-thread mode/roles/instructions, mode switching preserves history |
 | Team workflow | Adaptive direct answer or planner → coordinator → sequential executors → synthesis → optional independent verifier; up to three tasks/seven calls; bounded dispatch deadline, no fallback; collapsed activity |
+| Seats and Leader | Unlimited custom native CLI seats (`seat-{gpt,gemini,claude}-<name>`, own model/effort/mode/role) via `/api/seats/add` and `/api/seats/remove`; per-thread Team Leader picked in the New dialog; Leader auto-team (`/api/team/auto-compose`) creates specialist seats and a new chat |
+| Team Presets | Built-in Free Only, Pro Planner + Free Executors, Pro Planner + Fast CLI Executors and Heavy Multi-Vendor, plus custom save/delete; deploy (`/api/presets/deploy`) creates seats/models, skips members missing on this device and is rejected while busy |
+| Thread management | Single and batch delete (`/api/chats/delete`) removes uploads and traces; optional Antigravity (`agy`) conversation cleanup; deleting every thread creates a fresh current chat |
 | UI | Responsive left Workspace drawer, quiet chat canvas, compact composer, Stop always available, provider groups, New dialog with mode/participant/role selection |
 
 ## Where to work
@@ -44,13 +53,14 @@ Client disconnects during request handling exit quietly.
 | aigc/chat/prompts.py | Prompt construction and context handling |
 | aigc/adapters/registry.py | Profiles, model pins, local opt-in, passive discovery and explicit model scans |
 | aigc/adapters/acp.py | ACP transport, session negotiation, guard, subprocess lifetime |
+| aigc/adapters/{pi_rpc,codex_rpc}.py | Pi RPC and Codex app-server JSON-RPC backends with model discovery |
 | aigc/adapters/free_pool.py | Exact zero-price OpenRouter catalog gate, quota cooldown |
 | aigc/adapters/{runner,catalog,capabilities,codex,claude,gemini}.py | Native process execution, provider capabilities and model discovery |
 | aigc/core/ | Existing kernel, routing, contracts, budgeting, experience, traces |
 | aigc/verification/ | Reviewers, manifests, verdict validation |
 | aigc/storage/, aigc/config.py | Chat, uploads, config and persistence |
 | aigc/interfaces/web/{server.py,index.html} | HTTP API and WebUI |
-| tests/test_{agent_registry,acp_backend,acp_chat,free_pool,model_catalog,team_workflow,workspace_layout,http_e2e}.py | Primary integration/regression coverage |
+| tests/test_{agent_registry,agent_manager,acp_backend,acp_chat,pi_rpc,codex_rpc,free_pool,model_catalog,team_workflow,multi_seat,presets,batch_delete,workspace_layout,http_e2e}.py | Primary integration/regression coverage |
 | .github/workflows/ | Python regression and Android build |
 
 Consult ARCHITECTURE.md, AGENT-REGISTRY.md and CONVERSATION-MODES.md for
