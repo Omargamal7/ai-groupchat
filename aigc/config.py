@@ -121,6 +121,7 @@ DEFAULT_CONFIG = {
     "user_name": "Omar",
     "bins": {a: "" for a in AGENT_IDS},   # custom CLI paths (blank = find on PATH)
     "seats": {},                         # custom native CLI seats: seat_id -> {base,name,model,effort,mode,role}
+    "presets": {},                       # custom reusable team presets: preset_id -> {...}
     "mode": "sequential",                 # sequential: each AI sees the replies before it; parallel: independent
     "style": "concise",
     "timeout_sec": 300,
@@ -255,6 +256,7 @@ def load_config() -> dict:
     cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))
     cfg["domain_checks"] = normalize_domain_checks(cfg.get("domain_checks"))
     cfg["seats"] = clean_seats(cfg.get("seats"))
+    cfg["presets"] = clean_presets(cfg.get("presets"))
     if not cfg.get("token"):
         cfg["token"] = secrets.token_urlsafe(18)
     atomic_write_json(CONFIG_PATH, cfg)
@@ -305,6 +307,177 @@ def clean_seats(raw) -> dict:
             "effort": str(val.get("effort") or "").strip()[:32],
             "mode": "cli" if val.get("mode") == "cli" else "normal",
             "role": str(val.get("role") or "").strip()[:1000],
+        }
+    return out
+
+PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+BUILTIN_PRESETS = {
+    "free-only": {
+        "id": "free-only",
+        "name": "Free Only",
+        "description": "Zero subscription quota using verified OpenRouter :free models",
+        "conversation_mode": "team",
+        "leader": "acp-or-nemotron-ultra",
+        "participants": ["acp-or-nemotron-ultra", "acp-opencode-free", "acp-or-nemotron-nano"],
+        "team": {
+            "orchestrator": "acp-or-nemotron-ultra",
+            "coordinator": "acp-or-nemotron-ultra",
+            "executors": ["acp-opencode-free", "acp-or-nemotron-nano"],
+            "verifier": "",
+            "policy": "adaptive",
+        },
+        "agents": {},
+        "seats": {},
+    },
+    "planner-free": {
+        "id": "planner-free",
+        "name": "Pro Planner + Free Executors",
+        "description": "Gemini Neon plans and coordinates; Nemotron Ultra & Lightning execute at $0",
+        "conversation_mode": "team",
+        "leader": "gemini",
+        "participants": ["gemini", "acp-or-nemotron-ultra", "acp-opencode-free"],
+        "team": {
+            "orchestrator": "gemini",
+            "coordinator": "gemini",
+            "executors": ["acp-or-nemotron-ultra", "acp-opencode-free"],
+            "verifier": "",
+            "policy": "adaptive",
+        },
+        "agents": {
+            "gemini": {"model": "gemini-4-neon-medium", "effort": "", "mode": "cli", "web": False},
+        },
+        "seats": {},
+    },
+    "planner-fast-cli": {
+        "id": "planner-fast-cli",
+        "name": "Pro Planner + Fast CLI Executors",
+        "description": "GPT 6.2 Sol plans; fast lower-tier CLI seats (Claude Haiku, GPT Luna, Gemini Carbon Low) execute",
+        "conversation_mode": "team",
+        "leader": "gpt",
+        "participants": ["gpt", "seat-claude-fast", "seat-gpt-fast", "seat-gemini-fast"],
+        "team": {
+            "orchestrator": "gpt",
+            "coordinator": "gpt",
+            "executors": ["seat-claude-fast", "seat-gpt-fast", "seat-gemini-fast"],
+            "verifier": "",
+            "policy": "adaptive",
+        },
+        "agents": {
+            "gpt": {"model": "gpt-6.2-sol", "effort": "medium", "mode": "cli", "web": False},
+            "seat-claude-fast": {"model": "haiku", "effort": "", "mode": "cli", "web": False},
+            "seat-gpt-fast": {"model": "gpt-6-luna", "effort": "low", "mode": "cli", "web": False},
+            "seat-gemini-fast": {"model": "gemini-4-carbon-low", "effort": "", "mode": "cli", "web": False},
+        },
+        "seats": {
+            "seat-claude-fast": {
+                "base": "claude",
+                "name": "Claude Fast",
+                "model": "haiku",
+                "effort": "",
+                "mode": "cli",
+                "role": "Fast CLI executor for focused edits and verification",
+            },
+            "seat-gpt-fast": {
+                "base": "gpt",
+                "name": "GPT Fast",
+                "model": "gpt-6-luna",
+                "effort": "low",
+                "mode": "cli",
+                "role": "Fast CLI executor for coding and shell work",
+            },
+            "seat-gemini-fast": {
+                "base": "gemini",
+                "name": "Gemini Fast",
+                "model": "gemini-4-carbon-low",
+                "effort": "",
+                "mode": "cli",
+                "role": "Fast CLI executor for inspection and drafts",
+            },
+        },
+    },
+    "heavy-trio": {
+        "id": "heavy-trio",
+        "name": "Heavy Multi-Vendor",
+        "description": "Flagship GPT Astra + Gemini Neon High + Claude Sonnet for hard architecture & debugging",
+        "conversation_mode": "direct",
+        "leader": "gemini",
+        "participants": ["gemini", "gpt", "claude"],
+        "team": {},
+        "agents": {
+            "gemini": {"model": "gemini-4-neon-high", "effort": "", "mode": "cli", "web": False},
+            "gpt": {"model": "gpt-6.2-astra", "effort": "medium", "mode": "cli", "web": False},
+            "claude": {"model": "sonnet", "effort": "", "mode": "cli", "web": False},
+        },
+        "seats": {},
+    },
+}
+
+
+def is_valid_preset_id(pid) -> bool:
+    return isinstance(pid, str) and bool(PRESET_ID_RE.fullmatch(pid))
+
+
+def clean_presets(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for pid, val in list(raw.items())[:40]:
+        if not is_valid_preset_id(pid) or pid in BUILTIN_PRESETS or not isinstance(val, dict):
+            continue
+        name = str(val.get("name") or "").strip()[:60]
+        if not name:
+            continue
+        mode = "team" if val.get("conversation_mode") == "team" else "direct"
+        raw_parts = val.get("participants")
+        if not isinstance(raw_parts, list):
+            continue
+        participants = []
+        for a in raw_parts[:20]:
+            if isinstance(a, str) and (a in AGENT_IDS or is_seat_agent(a) or is_optional_agent(a)) and a not in participants:
+                participants.append(a)
+        if not participants:
+            continue
+        leader = str(val.get("leader") or "").strip()
+        if leader not in participants:
+            leader = ""
+        agents_in = val.get("agents") if isinstance(val.get("agents"), dict) else {}
+        agents_out = {}
+        for aid in participants:
+            ov = agents_in.get(aid)
+            if isinstance(ov, dict):
+                agents_out[aid] = {
+                    "model": str(ov.get("model") or "").strip()[:120],
+                    "effort": str(ov.get("effort") or "").strip()[:32],
+                    "mode": "cli" if ov.get("mode") == "cli" else "normal",
+                    "web": bool(ov.get("web", False)),
+                }
+        seats_out = clean_seats(val.get("seats"))
+        team_in = val.get("team") if isinstance(val.get("team"), dict) else {}
+        team_out = {}
+        if mode == "team":
+            ex_raw = team_in.get("executors")
+            executors = [a for a in (ex_raw if isinstance(ex_raw, list) else []) if a in participants]
+            orch = team_in.get("orchestrator") if team_in.get("orchestrator") in participants else (leader or participants[0])
+            coord = team_in.get("coordinator") if team_in.get("coordinator") in participants else orch
+            vfy = team_in.get("verifier") if team_in.get("verifier") in participants else ""
+            team_out = {
+                "orchestrator": orch,
+                "coordinator": coord,
+                "executors": executors or [a for a in participants if a != orch] or [orch],
+                "verifier": vfy,
+                "policy": str(team_in.get("policy") or "adaptive")[:32],
+            }
+        out[pid] = {
+            "id": pid,
+            "name": name,
+            "description": str(val.get("description") or "").strip()[:240],
+            "conversation_mode": mode,
+            "leader": leader,
+            "participants": participants,
+            "team": team_out,
+            "agents": agents_out,
+            "seats": seats_out,
         }
     return out
 

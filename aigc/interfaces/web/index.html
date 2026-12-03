@@ -294,6 +294,9 @@ footer{flex:none;padding-top:8px}
 .conv-choice{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:transparent;text-align:left;display:flex;flex-direction:column;gap:3px}
 .conv-choice.chosen{border-color:var(--accent);background:var(--soft)}
 .conv-choice small{color:var(--muted)}
+.preset-card{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:8px 0;display:grid;gap:6px}
+.preset-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.preset-tags{display:flex;flex-wrap:wrap;gap:5px;font-size:11.5px;color:var(--muted)}
 #convFields .switch{padding:6px 0} #convSave{margin:14px 0;width:100%}
 .team-activity{margin-top:10px;border-top:1px solid var(--line);padding-top:7px;color:var(--muted);font-size:12px}
 .team-activity summary{cursor:pointer;font-weight:650}
@@ -339,7 +342,7 @@ footer{flex:none;padding-top:8px}
     <div class="content">
       <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="workspaceModelsBtn">Models</button><button class="mini" id="setBtn" title="Settings">Settings</button></div>
       <div class="sec">Conversation mode</div>
-      <button class="mini" id="conversationModeBtn">Change mode</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="mini" id="conversationModeBtn">Change mode</button><button class="mini" id="savePresetBtn" title="Save this thread's active agents, models, and leader as a reusable preset">Save as preset</button></div>
       <div class="hint" id="conversationModeInfo"></div>
       <div class="sec">Active agents</div>
       <div id="freeOnlyHint" hidden><select id="freeModelSelect" aria-label="Choose OpenRouter free model"></select><button class="mini" id="freeOnly" hidden>Use this free model only</button></div>
@@ -1779,7 +1782,8 @@ function conversationDialog(isNew){
     const box=$("convSetup"), fIds=freeIds(), nIds=nativeIds();
     const modes=[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants & leader"],["team","Orchestrated workspace","Plan, delegate, synthesize"]];
     if(isNew)modes.push(["auto","Leader auto-team","Leader creates its team for the job"]);
-    box.innerHTML='<div class="conv-modes">'+modes.map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div>'+(chosen!=="auto"&&fIds.length?'<label class="switch"><input id="convFreeOnly" type="checkbox" '+(freeOnly?'checked':'')+'> Free-only preset</label>':'')+'<div id="convFields"></div><button class="send" id="convSave">'+(chosen==="auto"?"Let Leader build team":(isNew?"Start conversation":"Apply mode"))+'</button>';
+    modes.push(["presets","Team presets","One-tap deploy verified or saved teams"]);
+    box.innerHTML='<div class="conv-modes">'+modes.map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div>'+(chosen!=="auto"&&chosen!=="presets"&&fIds.length?'<label class="switch"><input id="convFreeOnly" type="checkbox" '+(freeOnly?'checked':'')+'> Free-only preset</label>':'')+'<div id="convFields"></div>'+(chosen==="presets"?'':'<button class="send" id="convSave">'+(chosen==="auto"?"Let Leader build team":(isNew?"Start conversation":"Apply mode"))+'</button>');
     box.querySelectorAll("[data-mode]").forEach(b=>{b.disabled=submitting;b.onclick=()=>{if(submitting)return;chosen=b.dataset.mode;if(chosen==="single"){selected=[selected[0]||ids[0]];leader="";}else if(leader&&!selected.includes(leader))leader="";render();};});
     if($("convFreeOnly"))$("convFreeOnly").onchange=e=>{
       freeOnly=e.target.checked;
@@ -1796,6 +1800,64 @@ function conversationDialog(isNew){
       }render();
     };
     const fields=$("convFields");
+    if(chosen==="presets"){
+      const list = (CFG && CFG.presets) || [];
+      fields.innerHTML = (isNew ? '<div class="field"><label for="presetGoal">Goal / task (optional)</label><input id="presetGoal" maxlength="1000" placeholder="Optional goal for the new thread"></div>' : '') +
+        (list.length ? list.map(pr => {
+          const av = (pr.available || []).map(a => '<span class="mini">' + esc(NAMES[a] || (pr.seats && pr.seats[a] && pr.seats[a].name) || a) + '</span>').join("");
+          const un = (pr.unavailable || []).map(a => '<span class="mini" style="opacity:.5;text-decoration:line-through">' + esc(a) + '</span>').join("");
+          return '<div class="preset-card">' +
+            '<div class="preset-head"><strong>' + esc(pr.name) + '</strong><span style="display:flex;gap:6px">' +
+              (!pr.builtin ? '<button type="button" class="mini bad" data-del-preset="' + esc(pr.id) + '">Delete</button>' : '') +
+              '<button type="button" class="mini" data-deploy-preset="' + esc(pr.id) + '"' + (pr.ready ? '' : ' disabled') + '>' + (isNew ? 'Deploy' : 'Apply') + '</button>' +
+            '</span></div>' +
+            (pr.description ? '<div class="hint">' + esc(pr.description) + '</div>' : '') +
+            '<div class="preset-tags">' + av + un + '</div>' +
+          '</div>';
+        }).join("") : '<div class="hint">No presets configured yet.</div>');
+      const setPresetBusy = (flag) => {
+        submitting = flag;
+        box.querySelectorAll("[data-mode],[data-deploy-preset],[data-del-preset]").forEach(el => {
+          if (flag) el.disabled = true;
+        });
+        if (!flag && chosen === "presets") render();
+      };
+      fields.querySelectorAll("[data-deploy-preset]").forEach(b => {
+        b.onclick = async () => {
+          if (submitting) return;
+          setPresetBusy(true);
+          const goal = ($("presetGoal") && $("presetGoal").value.trim()) || "";
+          try {
+            const r = await api("POST", "/api/presets/deploy", {id: b.dataset.deployPreset, new_chat: isNew, goal});
+            submitting = false;
+            closeDlg(); closeWorkspace();
+            CFG = await api("GET", "/api/config");
+            kick();
+            const skipMsg = (r.skipped && r.skipped.length) ? (" (skipped unavailable: " + r.skipped.join(", ") + ")") : "";
+            toast("Deployed " + (r.name || r.preset) + skipMsg);
+          } catch (e) {
+            toast(e.message || "Could not deploy preset.");
+            setPresetBusy(false);
+          }
+        };
+      });
+      fields.querySelectorAll("[data-del-preset]").forEach(b => {
+        b.onclick = async () => {
+          if (submitting) return;
+          setPresetBusy(true);
+          try {
+            await api("POST", "/api/presets/delete", {id: b.dataset.delPreset});
+            CFG = await api("GET", "/api/config");
+            toast("Preset deleted.");
+            setPresetBusy(false);
+          } catch (e) {
+            toast(e.message || "Could not delete preset.");
+            setPresetBusy(false);
+          }
+        };
+      });
+      return;
+    }
     if(chosen==="auto"){
       fields.innerHTML='<div class="field"><label>Team Leader (chooses &amp; creates seats)</label><select id="autoLeader">'+nIds.map(a=>'<option value="'+esc(a)+'"'+(a===autoLeader?' selected':'')+'>'+esc(NAMES[a]||a)+'</option>').join("")+'</select></div><div class="field"><label>Job / task description</label><textarea id="autoTask" rows="4" maxlength="4000" placeholder="Describe the job — the leader will choose and create specialist CLI seats for it…">'+esc(autoTask)+'</textarea></div><div class="field"><label>Workspace mode</label><select id="autoMode"><option value="direct"'+(autoMode==="direct"?" selected":"")+'>AI Group Chat (Leader speaks first)</option><option value="team"'+(autoMode==="team"?" selected":"")+'>Orchestrated workspace (Leader delegates)</option></select></div><p class="hint">Calls the selected Leader once to propose 1–4 specialist seats from GPT, Gemini, and Claude, creates them automatically, and opens the new thread.</p>';
       $("autoLeader").onchange=e=>autoLeader=e.target.value;
@@ -1872,6 +1934,30 @@ async function init(){
   $("setBtn").onclick = openSheet; $("closeSet").onclick = closeSheet; $("scrim").onclick = closeSheet;
   $("workspaceModelsBtn").onclick=()=>openModelCatalog(); $("scanModelsBtn").onclick=()=>openModelCatalog();
   $("newBtn").onclick = newChat; $("newBtn2").onclick = newChat; $("conversationModeBtn").onclick=()=>conversationDialog(false);
+if($("savePresetBtn"))$("savePresetBtn").onclick=()=>{
+  if(busy){toast("Stop the current turn before saving a preset.");return;}
+  openDlg("Save current team as preset",
+    '<div class="field"><label for="spName">Preset name</label><input id="spName" maxlength="60" placeholder="e.g. Research Squad, Fast Bugfix"></div>' +
+    '<div class="field"><label for="spDesc">Description (optional)</label><input id="spDesc" maxlength="240" placeholder="When to use this team"></div>' +
+    '<div class="hint">Captures your active agents, models, efforts, CLI modes, leader, and custom CLI seats.</div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button type="button" class="mini" id="spCancel">Cancel</button><button type="button" class="mini" id="spSave">Save preset</button></div>'
+  );
+  $("spCancel").onclick=closeDlg;
+  $("spSave").onclick=async()=>{
+    const name=($("spName").value||"").trim(), description=($("spDesc").value||"").trim();
+    if(!name){toast("Enter a preset name.");return;}
+    $("spSave").disabled=true;
+    try{
+      await api("POST","/api/presets",{name,description,from_current:true});
+      CFG=await api("GET","/api/config");
+      closeDlg();
+      toast("Saved preset: "+name);
+    }catch(e){
+      toast(e.message||"Could not save preset.");
+      if($("spSave"))$("spSave").disabled=false;
+    }
+  };
+};
   $("healthBtn").onclick = ()=>{ CFG.health_busy = true; renderSettings(); checkHealth(); };
   $("userName").onchange = e=>saveCfg({user_name:e.target.value});
   $("memOn").onchange = e=>saveCfg({memory_on:e.target.checked});

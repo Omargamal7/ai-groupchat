@@ -160,6 +160,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, app.public_cfg())
         if u.path == "/api/agents":
             return self._send(200, {"agents": app.agent_registry.inventory(), "error": app.agent_registry.error})
+        if u.path == "/api/presets":
+            return self._send(200, {"presets": app.list_presets()})
         if u.path == "/api/memory":
             return self._send(200, {"text": read_memory(), "max": config.MEMORY_MAX})
         if u.path == "/api/memory/proposals":
@@ -401,6 +403,28 @@ class Handler(BaseHTTPRequestHandler):
             del_cli = bool(body.get("delete_cli_sessions", False))
             try:
                 res = app.delete_chats(raw_ids, delete_cli_sessions=del_cli)
+                return self._send(200, res)
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
+        if u.path == "/api/presets":
+            try:
+                return self._send(200, {"ok": True, "preset": app.save_preset(body)})
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+        if u.path == "/api/presets/delete":
+            try:
+                return self._send(200, app.delete_preset(body.get("id")))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+        if u.path == "/api/presets/deploy":
+            try:
+                res = app.deploy_preset(
+                    body.get("id"),
+                    new_chat=bool(body.get("new_chat", True)),
+                    goal=str(body.get("goal") or ""),
+                )
                 return self._send(200, res)
             except ValueError as e:
                 return self._send(400, {"error": str(e)})

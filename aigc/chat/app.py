@@ -1281,6 +1281,7 @@ class App:
             version=config.VERSION,
             orchestration_enabled=config.is_orchestration_enabled(self.cfg),
             verify_policy=self.cfg.get("verify_policy", "auto"),
+            presets=self.list_presets(),
         )
         return c
 
@@ -1754,6 +1755,227 @@ class App:
                 "ephemeral_clis": ["codex", "claude", "pi"],
             },
         }
+
+    # -- reusable team presets
+    def _preset_availability(self, preset):
+        inv_found = {
+            entry.get("id"): bool(entry.get("found"))
+            for entry in self.agent_registry.inventory()
+            if isinstance(entry, dict) and entry.get("id")
+        }
+        chat_ids = set(self.agent_registry.chat_ids())
+        avail, unavail = [], []
+        p_seats = preset.get("seats") if isinstance(preset.get("seats"), dict) else {}
+        c_seats = self.cfg.get("seats") if isinstance(self.cfg.get("seats"), dict) else {}
+        for aid in preset.get("participants") or []:
+            base = config.base_cli(aid) or (p_seats.get(aid) or {}).get("base") or (c_seats.get(aid) or {}).get("base")
+            if base:
+                ok = bool(resolve_bin(base, self.cfg))
+            else:
+                ok = aid in chat_ids and inv_found.get(aid, False)
+            if ok:
+                avail.append(aid)
+            else:
+                unavail.append(aid)
+        return avail, unavail
+
+    def _decorate_preset(self, preset, builtin=False):
+        avail, unavail = self._preset_availability(preset)
+        item = copy.deepcopy(preset)
+        item["builtin"] = bool(builtin)
+        item["available"] = avail
+        item["unavailable"] = unavail
+        item["ready"] = len(avail) > 0
+        return item
+
+    def list_presets(self):
+        out = []
+        for pid, preset in config.BUILTIN_PRESETS.items():
+            out.append(self._decorate_preset(preset, builtin=True))
+        custom = config.clean_presets(self.cfg.get("presets"))
+        for pid, preset in custom.items():
+            out.append(self._decorate_preset(preset, builtin=False))
+        return out
+
+    def save_preset(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("Preset payload must be an object.")
+        name = str(body.get("name") or "").strip()[:60]
+        if not name:
+            raise ValueError("Preset name is required.")
+        explicit_id = str(body.get("id") or "").strip().lower()
+        if explicit_id:
+            if explicit_id in config.BUILTIN_PRESETS:
+                raise ValueError(f"Cannot overwrite built-in preset {explicit_id!r}.")
+            if not config.is_valid_preset_id(explicit_id):
+                raise ValueError("Invalid preset id (use lowercase letters, numbers, '-' or '_').")
+
+        with self.state_lock:
+            presets = config.clean_presets(self.cfg.get("presets"))
+            if explicit_id:
+                raw_id = explicit_id
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:54]
+                base_id = slug if len(slug) >= 2 else f"preset-{uuid.uuid4().hex[:6]}"
+                raw_id = base_id
+                n = 2
+                while raw_id in config.BUILTIN_PRESETS or raw_id in presets:
+                    raw_id = f"{base_id[:50]}-{n}"
+                    n += 1
+            if raw_id not in presets and len(presets) >= 40:
+                raise ValueError("Maximum of 40 custom presets reached.")
+            if body.get("from_current"):
+                p = self._normalize_panel(self.chat.panel)
+                participants = [a for a in p["order"] if p["agents"].get(a, {}).get("enabled")]
+                if not participants:
+                    raise ValueError("No active agents in the current thread to save.")
+                mode = "team" if p.get("conversation_mode") == "team" else "direct"
+                leader = p.get("leader") if p.get("leader") in participants else ""
+                team = copy.deepcopy(p.get("team") or {}) if mode == "team" else {}
+                agents = {}
+                seats = {}
+                cur_seats = config.clean_seats(self.cfg.get("seats"))
+                for aid in participants:
+                    st = p["agents"].get(aid) or {}
+                    agents[aid] = {
+                        "model": str(st.get("model") or "").strip()[:120],
+                        "effort": str(st.get("effort") or "").strip()[:32],
+                        "mode": "cli" if st.get("mode") == "cli" else "normal",
+                        "web": bool(st.get("web", False)),
+                    }
+                    if aid in cur_seats:
+                        seats[aid] = copy.deepcopy(cur_seats[aid])
+                raw_entry = {
+                    "id": raw_id,
+                    "name": name,
+                    "description": str(body.get("description") or "").strip()[:240],
+                    "conversation_mode": mode,
+                    "leader": leader,
+                    "participants": participants,
+                    "team": team,
+                    "agents": agents,
+                    "seats": seats,
+                }
+            else:
+                raw_entry = dict(body, id=raw_id, name=name)
+
+            cleaned = config.clean_presets({raw_id: raw_entry})
+            if raw_id not in cleaned:
+                raise ValueError("Preset must include at least one valid participant.")
+            presets[raw_id] = cleaned[raw_id]
+            self.cfg["presets"] = presets
+            self.save_cfg()
+            saved = presets[raw_id]
+        return self._decorate_preset(saved, builtin=False)
+
+    def delete_preset(self, preset_id):
+        pid = str(preset_id or "").strip()
+        if not pid:
+            raise ValueError("Preset id is required.")
+        if pid in config.BUILTIN_PRESETS:
+            raise ValueError("Built-in presets cannot be deleted.")
+        with self.state_lock:
+            presets = config.clean_presets(self.cfg.get("presets"))
+            if pid not in presets:
+                raise ValueError(f"Unknown preset {pid!r}.")
+            del presets[pid]
+            self.cfg["presets"] = presets
+            self.save_cfg()
+        return {"ok": True, "deleted": pid}
+
+    def deploy_preset(self, preset_id, new_chat=True, goal=""):
+        pid = str(preset_id or "").strip()
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before deploying a preset.")
+            preset = config.BUILTIN_PRESETS.get(pid) or config.clean_presets(self.cfg.get("presets")).get(pid)
+            if not preset:
+                raise ValueError(f"Unknown preset {pid!r}.")
+            avail, unavail = self._preset_availability(preset)
+            if not avail:
+                raise RuntimeError("None of this preset's agents are available on this device.")
+
+            preset_seats = config.clean_seats(preset.get("seats"))
+            seats = config.clean_seats(self.cfg.get("seats"))
+            seats_changed = False
+            for sid, sval in preset_seats.items():
+                if sid in avail and sid not in seats:
+                    seats[sid] = sval
+                    seats_changed = True
+            if seats_changed:
+                self.cfg["seats"] = seats
+                self.save_cfg()
+
+            mode = "team" if preset.get("conversation_mode") == "team" else "direct"
+            leader = preset.get("leader") if preset.get("leader") in avail else (avail[0] if mode == "team" else "")
+            team_cfg = {}
+            if mode == "team":
+                t_in = preset.get("team") or {}
+                orch = t_in.get("orchestrator") if t_in.get("orchestrator") in avail else (leader or avail[0])
+                coord = t_in.get("coordinator") if t_in.get("coordinator") in avail else orch
+                ex = [a for a in (t_in.get("executors") or []) if a in avail]
+                if not ex:
+                    ex = [a for a in avail if a != orch] or [orch]
+                vfy = t_in.get("verifier") if t_in.get("verifier") in avail else ""
+                team_cfg = {
+                    "orchestrator": orch,
+                    "coordinator": coord,
+                    "executors": ex,
+                    "verifier": vfy,
+                    "policy": t_in.get("policy") or "adaptive",
+                }
+                leader = leader or orch
+
+            base_panel = config.DEFAULT_PANEL if new_chat else self.chat.panel
+            candidate = self._configure_conversation(base_panel, {
+                "conversation_mode": mode,
+                "participants": avail,
+                "leader": leader,
+                "team": team_cfg,
+            })
+            ov_map = preset.get("agents") or {}
+            for aid in avail:
+                ov = ov_map.get(aid)
+                if isinstance(ov, dict) and aid in candidate["agents"]:
+                    if "model" in ov:
+                        candidate["agents"][aid]["model"] = str(ov["model"] or "")[:120]
+                    if "effort" in ov:
+                        candidate["agents"][aid]["effort"] = str(ov["effort"] or "")[:32]
+                    if ov.get("mode") in ("normal", "cli"):
+                        candidate["agents"][aid]["mode"] = ov["mode"]
+                    if "web" in ov:
+                        candidate["agents"][aid]["web"] = bool(ov["web"])
+            candidate = self._normalize_panel(candidate)
+
+            if new_chat:
+                previous = self.chat
+                if previous.messages:
+                    previous.save()
+                c = Chat(panel=candidate)
+                if goal:
+                    c.goal = config.clean_brief(goal)
+                c.panel = self._normalize_panel(c.panel)
+                c.save()
+                self.set_current(c)
+                if not previous.messages and previous.path.exists() and previous.id != c.id:
+                    previous.path.unlink()
+            else:
+                self.chat.panel = candidate
+                if goal:
+                    self.chat.goal = config.clean_brief(goal)
+                self.chat.save()
+
+            return {
+                "ok": True,
+                "preset": pid,
+                "name": preset["name"],
+                "chat_id": self.chat.id,
+                "new_chat": bool(new_chat),
+                "participants": avail,
+                "skipped": unavail,
+                "leader": candidate.get("leader", ""),
+                "conversation_mode": candidate.get("conversation_mode", "direct"),
+            }
 
     def export_md(self, chat_id):
         c = Chat.load(chat_id) if chat_id and chat_id != self.chat.id else self.chat
