@@ -51,10 +51,25 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         t = ev.get("type")
         if t == "stream_event":
             e = ev.get("event") or {}
-            if e.get("type") == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
-                draft.append(e["delta"].get("text", ""))
-            elif e.get("type") == "content_block_start" and (e.get("content_block") or {}).get("type") in ("tool_use", "server_tool_use"):
-                draft.status("using " + str(e["content_block"].get("name", "a tool")))
+            et = e.get("type")
+            if et == "content_block_delta":
+                d = e.get("delta") or {}
+                dt = d.get("type")
+                if dt == "text_delta":
+                    draft.append(d.get("text", ""))
+                elif dt == "thinking_delta" and hasattr(draft, "think"):
+                    draft.think(d.get("thinking", ""))
+            elif et == "content_block_start":
+                cb = e.get("content_block") or {}
+                cbt = cb.get("type")
+                if cbt in ("tool_use", "server_tool_use"):
+                    tname = str(cb.get("name", "a tool"))
+                    if hasattr(draft, "step"):
+                        draft.step("using " + tname, "", "running")
+                    else:
+                        draft.status("using " + tname)
+                elif cbt == "thinking" and hasattr(draft, "step"):
+                    draft.step("thinking", "", "running")
         elif t == "result":
             result.update(ev)
         return None

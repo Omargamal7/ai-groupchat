@@ -252,8 +252,11 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("text") or "").strip()
             if not text and not ids:
                 return self._send(400, {"error": "Empty message."})
-            ok, err = app.start_turn(text, "reply", ids, "off" if remote else str(body.get("kids") or "auto"), remote=remote)
-            return self._send(200 if ok else 409, {"ok": ok, "error": err})
+            ok, err, queued = app.send_or_queue(text, ids, "off" if remote else str(body.get("kids") or "auto"), remote=remote, allow_queue=bool(body.get("queue")))
+            return self._send(200 if ok else 409, {"ok": ok, "error": err, "queued": queued})
+        if u.path == "/api/queue/clear":
+            remaining = app.clear_queued(body.get("id"))
+            return self._send(200, {"ok": True, "remaining": remaining})
         if u.path == "/api/discuss":
             try:
                 rounds = max(0, min(100, int(body.get("rounds", app.cfg.get("discuss_rounds", 1)))))

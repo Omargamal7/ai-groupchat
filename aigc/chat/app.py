@@ -26,10 +26,12 @@ from aigc.storage.uploads import chat_upload_dir, extract_pdf_text, sniff
 
 
 class Draft:
-    """Live text/status of one AI's reply while it streams (read by the UI through /api/state)."""
+    """Live text/status/thinking/steps of one AI's reply while it streams."""
 
     def __init__(self, app, aid):
         self.app, self.aid, self.text = app, aid, ""
+        self.thinking = ""
+        self.steps = []
 
     def _set(self, **kw):
         with self.app.state_lock:
@@ -47,6 +49,26 @@ class Draft:
 
     def status(self, s):
         self._set(status=s)
+
+    def think(self, t):
+        if not t:
+            return
+        self.thinking = (self.thinking + str(t))[-16000:]
+        self._set(thinking=self.thinking)
+
+    def step(self, label, detail="", state="running"):
+        lbl = str(label or "").strip()[:120]
+        if not lbl:
+            return
+        det = str(detail or "").strip()[:400]
+        st = state if state in ("running", "done", "failed") else "running"
+        if st in ("done", "failed") and self.steps and self.steps[-1]["label"] == lbl and self.steps[-1]["state"] == "running":
+            self.steps[-1] = {"label": lbl, "detail": det or self.steps[-1]["detail"], "state": st, "ts": time.time()}
+        else:
+            self.steps.append({"label": lbl, "detail": det, "state": st, "ts": time.time()})
+            if len(self.steps) > 40:
+                self.steps = self.steps[-40:]
+        self._set(status=lbl if st == "running" else "", steps=list(self.steps))
 
 
 class App:
@@ -67,6 +89,7 @@ class App:
         self.typing = []
         self.drafts = {}            # aid -> {"text", "status", "since"} while a reply streams
         self.pending_uploads = {}   # upload id -> attachment meta, until it is sent with a message
+        self.queued_messages = []   # mid-turn user messages queued to inject between AI turns
         self.health = {}
         self.health_busy = False
         self.models = {}
@@ -157,15 +180,24 @@ class App:
                 validate_team(p["team"], chosen, self._team_family)
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
-            p["full"] = False
-            for a in ids:
-                p["agents"][a].update(mode="normal", web=False, full_web=False)
-        else:
-            # Explicit mode selection never inherits write permission implicitly.
-            p["full"] = False
-            for a in ids:
-                p["agents"][a]["full_web"] = False
+        self._apply_global_full_defaults(p, explicit=True)
         return self._normalize_panel(p)
+
+    def _apply_global_full_defaults(self, panel, explicit=False):
+        has_acp = any(config.is_optional_agent(a) and (panel["agents"].get(a) or {}).get("enabled") for a in panel.get("agents", {}))
+        def_full = bool(self.cfg.get("default_full", False)) and not has_acp
+        def_web = bool(self.cfg.get("default_full_web", False))
+        if def_full:
+            panel["full"] = True
+        elif explicit:
+            panel["full"] = False
+        for a, st in (panel.get("agents") or {}).items():
+            if not config.is_optional_agent(a):
+                if def_web:
+                    st["web"] = True
+                    st["full_web"] = True
+                elif explicit and not def_full:
+                    st["full_web"] = False
 
     def _family(self, aid):
         return config.base_cli(aid) or self.agent_registry.reviewer_family(aid) or aid
@@ -221,6 +253,7 @@ class App:
                         pass
                     finally:
                         self._release_job()
+                self._kick_next_queued(chat)
                 self.update_memo_later(chat)
 
         try:
@@ -254,6 +287,69 @@ class App:
         for a in atts:
             self.pending_uploads.pop(a["id"], None)
         return msg
+
+    def _kick_next_queued(self, chat):
+        next_q = None
+        with self.state_lock:
+            if self.busy or self.runner.cancel.is_set() or self.chat.id != chat.id:
+                return
+            for idx, q in enumerate(self.queued_messages):
+                if q["chat_id"] == chat.id:
+                    next_q = self.queued_messages.pop(idx)
+                    break
+            if next_q:
+                for a in next_q["atts"]:
+                    self.pending_uploads[a["id"]] = a
+        if next_q:
+            att_ids = [a["id"] for a in next_q["atts"]]
+            self.start_turn(next_q["text"], "reply", att_ids, next_q["kids"], remote=False)
+
+    def _drain_queued(self, chat):
+        drained = 0
+        with self.state_lock:
+            remaining = []
+            for q in self.queued_messages:
+                if q["chat_id"] == chat.id:
+                    try:
+                        self._add_user(q["text"], q["atts"], meta={"kids_mode": q["kids"], "queued": True})
+                        drained += 1
+                    except OSError:
+                        pass
+                else:
+                    remaining.append(q)
+            self.queued_messages = remaining
+        return drained
+
+    def clear_queued(self, item_id=None):
+        with self.state_lock:
+            cid = self.chat.id
+            if item_id:
+                self.queued_messages = [q for q in self.queued_messages if not (q["chat_id"] == cid and q["id"] == item_id)]
+            else:
+                self.queued_messages = [q for q in self.queued_messages if q["chat_id"] != cid]
+            return len([q for q in self.queued_messages if q["chat_id"] == cid])
+
+    def send_or_queue(self, text, attachment_ids=None, kids="auto", remote=False, allow_queue=False):
+        with self.state_lock:
+            if self.busy and allow_queue and not remote:
+                if self.chat.panel.get("conversation_mode") == "team" and attachment_ids:
+                    return False, "Orchestrated preview supports local text-only requests.", False
+                atts = self._take_attachments(attachment_ids)
+                if atts is None:
+                    return False, "An attachment is missing or belongs to another thread. Attach it again.", False
+                if not text.strip() and not atts:
+                    return False, "Empty message.", False
+                self.queued_messages.append({
+                    "id": uuid.uuid4().hex[:10],
+                    "chat_id": self.chat.id,
+                    "text": text,
+                    "atts": atts,
+                    "kids": kids if kids in ("auto", "on", "off") else "auto",
+                    "ts": time.time(),
+                })
+                return True, "", True
+        ok, err = self.start_turn(text, "reply", attachment_ids, kids, remote=remote)
+        return ok, err, False
 
     def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1, remote=False):
         if self.chat.panel.get("conversation_mode") == "team":
@@ -360,16 +456,42 @@ class App:
             binp = resolve_bin(base, self.cfg)
             if not binp:
                 raise RuntimeError("Selected native agent is unavailable; no fallback.")
-            sel = dict(panel["agents"][aid], mode="normal", full=False, web=False, full_web=False)
-            r = catalog.RUNNERS[base](self.runner, binp, sel, config.WORK_DIR, rules, prompt, timeout, QuietDraft(), {"images": [], "dirs": []})
+            is_exec = (role == "executor")
+            ag_cfg = panel["agents"][aid]
+            use_full = bool(panel.get("full")) and is_exec
+            use_mode = ag_cfg.get("mode", "normal") if is_exec else "normal"
+            use_web = bool(ag_cfg.get("full_web") if use_full else ag_cfg.get("web")) if is_exec else False
+            sel = dict(ag_cfg, mode=use_mode, full=use_full, web=use_web)
+            cwd = config.WORK_DIR
+            if is_exec and (use_mode == "cli" or use_full) and panel.get("workdir"):
+                cand = Path(os.path.expanduser(panel["workdir"]))
+                if cand.is_dir():
+                    cwd = cand
+            draft = Draft(self, aid) if is_exec else QuietDraft()
+            if is_exec:
+                with self.state_lock:
+                    if aid not in self.typing:
+                        self.typing.append(aid)
+                    self.drafts[aid] = {"text": "", "status": "working", "thinking": "", "steps": [], "since": time.time()}
+            try:
+                r = catalog.RUNNERS[base](self.runner, binp, sel, cwd, rules, prompt, timeout, draft, {"images": [], "dirs": []})
+            finally:
+                if is_exec:
+                    with self.state_lock:
+                        if aid in self.typing:
+                            self.typing.remove(aid)
+                        self.drafts.pop(aid, None)
             if not r.get("ok"):
                 raise RuntimeError("Selected native agent failed; no fallback.")
             return r.get("text","")
         def record(role,aid,status,text):
             activity.append({"role":role,"agent":aid,"status":status,"text":text[:12000]})
         author=team["orchestrator"]
+        allow_exec_tools = bool(panel.get("full")) or any(
+            (panel["agents"].get(a) or {}).get("mode") == "cli" for a in (team.get("executors") or [])
+        )
         try:
-            answer,calls,verified=run_team(team,task,context,call,self.runner.cancel.is_set,record)
+            answer,calls,verified=run_team(team,task,context,call,self.runner.cancel.is_set,record,allow_tools=allow_exec_tools)
             with self.state_lock:
                 if not self.runner.cancel.is_set():
                     chat.add(author,answer,meta={"team_run":True,"team_activity":activity,
@@ -443,8 +565,15 @@ class App:
         with self.state_lock:
             if aid in self.typing:
                 self.typing.remove(aid)
-            partial = (self.drafts.pop(aid, None) or {}).get("text", "").strip()
+            dpop = self.drafts.pop(aid, None) or {}
+            partial = dpop.get("text", "").strip()
+            d_think = (dpop.get("thinking") or "").strip()[:16000]
+            d_steps = list(dpop.get("steps") or [])[-40:]
         meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"], agent_name=self._agent_meta().get(aid, {}).get("name", aid))
+        if d_think:
+            meta["thinking"] = d_think
+        if d_steps:
+            meta["steps"] = d_steps
         if not res.get("ok") and res.get("timed_out"):
             res = dict(res, error=f"Timed out after {cfg.get('timeout_sec')} s.\n{res.get('error') or ''}".strip())
         return res, meta, partial
@@ -550,10 +679,12 @@ class App:
                 t.join()
             return [out.get(a) for a in responders]
         outs = []
-        for a in responders:
+        for idx, a in enumerate(responders):
             if self.runner.cancel.is_set():
                 break
             outs.append(self._one(chat, a, list(chat.messages), kind))
+            if idx < len(responders) - 1 and not self.runner.cancel.is_set():
+                self._drain_queued(chat)
         return outs
 
     def _turn(self, chat, responders, kind, rounds):
@@ -832,6 +963,7 @@ class App:
 
     def stop(self):
         with self.state_lock:
+            self.queued_messages = [q for q in self.queued_messages if q["chat_id"] != self.chat.id]
             if self.busy:
                 self.runner.stop_all()
 
@@ -881,12 +1013,14 @@ class App:
             if "full" in body:
                 new_full = body["full"] is True
                 if new_full != p["full"]:
+                    req_agents = body.get("agents") if isinstance(body.get("agents"), dict) else {}
+                    def_web = bool(self.cfg.get("default_full_web", False))
                     for a in native_ids:
-                        p["agents"][a]["full_web"] = False
+                        explicit_fw = isinstance(req_agents.get(a), dict) and "full_web" in req_agents[a]
+                        if not explicit_fw:
+                            p["agents"][a]["full_web"] = def_web if new_full else False
                 p["full"] = new_full
             if p.get("conversation_mode") == "team":
-                if p["full"] or any(v.get("mode") != "normal" or v.get("web") for v in p["agents"].values() if v.get("enabled")):
-                    raise RuntimeError("Orchestrated preview is text-only; switch to direct chat to change access.")
                 try:
                     validate_team(p["team"],[a for a,v in p["agents"].items() if v["enabled"]],self._team_family)
                 except ValueError as exc:
@@ -1236,10 +1370,15 @@ class App:
         with self.state_lock:
             c = self.chat
             msgs = [m for m in c.messages if m["seq"] > since]
+            queued = [{"id": q["id"], "text": q["text"][:140], "count": len(q["atts"])}
+                      for q in self.queued_messages if q["chat_id"] == c.id]
             return {"chat_id": c.id, "title": c.title, "seq": c.seq, "rev": c.rev, "messages": msgs,
                     "busy": self.busy, "job": self.job, "typing": list(self.typing), "panel": c.panel,
                     "memo": bool((c.memo or {}).get("text")), "goal": c.goal, "steering": c.steering,
-                    "drafts": {a: {"text": d["text"], "status": d["status"], "secs": round(time.time() - d["since"])}
+                    "queued": queued,
+                    "drafts": {a: {"text": d["text"], "status": d["status"],
+                                   "thinking": d.get("thinking", ""), "steps": list(d.get("steps") or []),
+                                   "secs": round(time.time() - d["since"])}
                                for a, d in self.drafts.items()}}
 
     # -- uploads
@@ -1312,6 +1451,10 @@ class App:
                 candidate["memo_agent"] = body["memo_agent"]
             if body.get("verify_policy") in config.VERIFY_POLICIES:
                 candidate["verify_policy"] = body["verify_policy"]
+            if "default_full" in body:
+                candidate["default_full"] = bool(body["default_full"])
+            if "default_full_web" in body:
+                candidate["default_full_web"] = bool(body["default_full_web"])
             if "orchestration_enabled" in body:
                 candidate["orchestration_enabled"] = bool(body["orchestration_enabled"])
             if "domain_checks" in body:
@@ -1322,6 +1465,11 @@ class App:
                         candidate["bins"][a] = str(body["bins"][a]).strip()[:300]
             config.atomic_write_json(config.CONFIG_PATH, candidate)
             self.cfg = candidate
+            if ("default_full" in body or "default_full_web" in body) and not self.busy:
+                self._apply_global_full_defaults(self.chat.panel, explicit=False)
+                self.chat.panel = self._normalize_panel(self.chat.panel)
+                if self.chat.messages:
+                    self.chat.save()
 
     # -- v1.8 orchestration / independent verification
     def _build_orchestrator(self, panel: Dict[str, Any], cwd: Path, acp_reviewer=None):
@@ -1632,7 +1780,9 @@ class App:
             if previous.messages:
                 previous.save()
             new = Chat(panel=panel)
-            if setup:
+            if not setup:
+                self._apply_global_full_defaults(new.panel, explicit=False)
+            if setup or self.cfg.get("default_full") or self.cfg.get("default_full_web"):
                 new.panel = self._normalize_panel(new.panel)
                 new.save()
             self.set_current(new)
@@ -1949,6 +2099,7 @@ class App:
                         candidate["agents"][aid]["mode"] = ov["mode"]
                     if "web" in ov:
                         candidate["agents"][aid]["web"] = bool(ov["web"])
+            self._apply_global_full_defaults(candidate, explicit=False)
             candidate = self._normalize_panel(candidate)
 
             if new_chat:
