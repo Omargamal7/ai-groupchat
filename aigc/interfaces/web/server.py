@@ -394,6 +394,18 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/open":
             ok = app.open_chat(str(body.get("id") or ""))
             return self._send(200 if ok else 409, {"ok": ok})
+        if u.path == "/api/chats/delete":
+            raw_ids = body.get("ids")
+            if raw_ids is None and body.get("id"):
+                raw_ids = [body.get("id")]
+            del_cli = bool(body.get("delete_cli_sessions", False))
+            try:
+                res = app.delete_chats(raw_ids, delete_cli_sessions=del_cli)
+                return self._send(200, res)
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
         if u.path == "/api/verify":
             if not config.is_orchestration_enabled(app.cfg):
                 return self._send(503, {"error": "orchestration disabled"})

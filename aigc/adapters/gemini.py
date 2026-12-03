@@ -1,7 +1,48 @@
 """Google Antigravity (agy) CLI adapter."""
 
+import re
+import subprocess
+
 from aigc import config
 from aigc.adapters.runner import _json_line, tail
+
+_SAFE_AGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
+
+
+def delete_agy_conversations(session_ids, binp=None, timeout=30):
+    """Delete specific saved Antigravity (agy) CLI conversations by ID."""
+    valid = []
+    seen = set()
+    for raw in session_ids or ():
+        sid = str(raw or "").strip()
+        if sid and sid not in seen and _SAFE_AGY_ID_RE.fullmatch(sid):
+            seen.add(sid)
+            valid.append(sid)
+    if not valid:
+        return {"attempted": 0, "deleted": 0, "ok": True, "error": "", "ids": []}
+    if not binp:
+        return {"attempted": len(valid), "deleted": 0, "ok": False, "error": "agy CLI not found", "ids": valid}
+    try:
+        proc = subprocess.run(
+            [str(binp), "conversations", "clean", "--yes", *valid],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"attempted": len(valid), "deleted": 0, "ok": False, "error": str(exc), "ids": valid}
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    m = re.search(r"Deleted\s+(\d+)\s+conversation", out, re.I)
+    deleted = int(m.group(1)) if m else (len(valid) if proc.returncode == 0 else 0)
+    ok = proc.returncode == 0
+    return {
+        "attempted": len(valid),
+        "deleted": deleted,
+        "ok": ok,
+        "error": "" if ok else (tail(out) or f"agy exited with code {proc.returncode}"),
+        "ids": valid,
+    }
 
 
 def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
@@ -27,6 +68,8 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         if kind == "init":
             init_data = ev.get("init") or {}
             init_meta.update(init_data)
+            if ev.get("conversation_id") and not init_meta.get("conversation_id"):
+                init_meta["conversation_id"] = ev.get("conversation_id")
             got = init_data.get("agent")
             if not full and got != agent:   # never run Antigravity's unrestricted default agent
                 return f"Antigravity started agent {got!r} instead of the read-only {agent!r}; stopped for safety."
@@ -53,6 +96,9 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     model_ver = init_meta.get("model") or result.get("model") or sel.get("model") or ""
     if model_ver:
         meta["model_version"] = str(model_ver)
+    conv_id = str(result.get("conversation_id") or init_meta.get("conversation_id") or "").strip()
+    if conv_id and _SAFE_AGY_ID_RE.fullmatch(conv_id):
+        meta["cli_session"] = {"cli": "agy", "id": conv_id}
     if r["aborted"]:
         return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
     text = (result.get("response") or "").strip()
