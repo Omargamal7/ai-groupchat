@@ -135,6 +135,7 @@ class Runner:
 
     def __init__(self):
         self.procs = {}
+        self.proc_meta = {}
         self.lock = threading.Lock()
         self.cancel = threading.Event()
 
@@ -154,7 +155,9 @@ class Runner:
                 proc = subprocess.Popen(cmd, **kw)
             except OSError as e:
                 return {"rc": None, "out": "", "err": f"Could not start {cmd[0]}: {e}", "timed_out": False, "aborted": ""}
+            skipped = threading.Event()
             self.procs[proc.pid] = proc
+            self.proc_meta[proc.pid] = {"aid": aid, "skipped": skipped}
         err_buf, out_lines, aborted = [], [], [""]
         timed_out = threading.Event()
 
@@ -212,8 +215,24 @@ class Runner:
                         pass
             with self.lock:
                 self.procs.pop(proc.pid, None)
+                self.proc_meta.pop(proc.pid, None)
         return {"rc": proc.returncode, "out": "".join(out_lines), "err": "".join(err_buf),
-                "timed_out": timed_out.is_set(), "aborted": "cancelled" if self.cancel.is_set() else aborted[0]}
+                "timed_out": timed_out.is_set(), "aborted": "cancelled" if self.cancel.is_set() else ("skipped" if skipped.is_set() and not aborted[0] else aborted[0])}
+
+    def skip_current(self, aid=None):
+        with self.lock:
+            targets = []
+            for pid, proc in list(self.procs.items()):
+                meta = self.proc_meta.get(pid) or {}
+                if aid and meta.get("aid") != aid:
+                    continue
+                ev = meta.get("skipped")
+                if ev:
+                    ev.set()
+                targets.append(proc)
+        for proc in targets:
+            kill_tree(proc)
+        return len(targets)
 
     def stop_all(self):
         self.cancel.set()

@@ -171,5 +171,41 @@ class QueueAndActivityTests(_ServerTestBase):
         self.assertEqual(msg["meta"]["steps"][0]["label"], "running a command")
 
 
+
+    def test_skip_advances_to_next_agent_without_stopping_round(self):
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+        app_mod = importlib.import_module("aigc.chat.app")
+        self._post("/api/panel", {
+            "agents": {"gpt": {"enabled": True}, "gemini": {"enabled": True}, "claude": {"enabled": False}}
+        })
+        gpt_started = threading.Event()
+        release_gpt = threading.Event()
+
+        def fake_gpt(_runner, _binp, _sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            gpt_started.set()
+            release_gpt.wait(5)
+            return {"ok": False, "error": "skipped", "aborted": "skipped", "timed_out": False, "meta": {}}
+
+        def fake_gemini(_runner, _binp, _sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            return {"ok": True, "text": "Gemini stepped in after skip."}
+
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"),              patch.dict(cat_mod.RUNNERS, {"gpt": fake_gpt, "gemini": fake_gemini}):
+            st, _h, _ = self._post("/api/send", {"text": "Answer this"})
+            self.assertEqual(st, 200)
+            self.assertTrue(gpt_started.wait(3))
+            st_sk, _hs, body_sk = self._post("/api/skip", {})
+            self.assertEqual(st_sk, 200)
+            self.assertTrue(body_sk["ok"])
+            release_gpt.set()
+            self._wait_idle(timeout=10.0)
+
+        msgs = self.app.chat.messages
+        self.assertEqual(msgs[1]["role"], "gpt")
+        self.assertEqual(msgs[1]["kind"], "pass")
+        self.assertTrue(msgs[1]["meta"].get("skipped"))
+        self.assertEqual(msgs[2]["role"], "gemini")
+        self.assertEqual(msgs[2]["text"], "Gemini stepped in after skip.")
+
+
 if __name__ == "__main__":
     unittest.main()

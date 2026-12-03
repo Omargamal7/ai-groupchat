@@ -90,6 +90,7 @@ class App:
         self.drafts = {}            # aid -> {"text", "status", "since"} while a reply streams
         self.pending_uploads = {}   # upload id -> attachment meta, until it is sent with a message
         self.queued_messages = []   # mid-turn user messages queued to inject between AI turns
+        self.skipped_aids = set()   # agent IDs skipped during the active turn
         self.health = {}
         self.health_busy = False
         self.models = {}
@@ -225,6 +226,7 @@ class App:
         self.busy = True
         self.job = ""
         self.runner.cancel.clear()
+        self.skipped_aids.clear()
 
     def _release_job(self):
         """Called under state_lock; never depend on disk I/O."""
@@ -232,6 +234,7 @@ class App:
         self.drafts = {}
         self.busy = False
         self.job = ""
+        self.skipped_aids.clear()
 
     def _spawn(self, chat, fn, *args):
         """Always release the busy flag, even if saving an error note fails."""
@@ -486,6 +489,10 @@ class App:
                             self.typing.remove(aid)
                         self.drafts.pop(aid, None)
             if not r.get("ok"):
+                was_skipped = (r.get("aborted") == "skipped" or aid in self.skipped_aids) and not self.runner.cancel.is_set()
+                self.skipped_aids.discard(aid)
+                if was_skipped and is_exec:
+                    return "(Skipped by user)"
                 if r.get("timed_out"):
                     raise RuntimeError(f"Selected native agent failed ({meta_name}): timed out after {timeout}s")
                 detail = str(r.get("error") or "").strip()[:300]
@@ -643,7 +650,12 @@ class App:
         meta["turn"] = kind
         added_msg = None
         with self.state_lock:
-            if self.runner.cancel.is_set() and not res.get("ok"):
+            was_skipped = (res.get("aborted") == "skipped" or aid in self.skipped_aids) and not self.runner.cancel.is_set()
+            self.skipped_aids.discard(aid)
+            if was_skipped and not res.get("ok"):
+                chat.add(aid, "", kind="pass", meta=dict(meta, skipped=True))
+                outcome = "skipped"
+            elif self.runner.cancel.is_set() and not res.get("ok"):
                 if partial:      # Stop pressed mid-reply: keep what had streamed so far
                     chat.add(aid, partial, meta=dict(meta, stopped=True))
                 outcome = "stopped"
@@ -973,6 +985,18 @@ class App:
             self.queued_messages = [q for q in self.queued_messages if q["chat_id"] != self.chat.id]
             if self.busy:
                 self.runner.stop_all()
+
+    def skip(self, aid=None):
+        """Skip only the currently running agent turn and advance to the next agent."""
+        with self.state_lock:
+            if not self.busy:
+                return False
+            target = str(aid or "").strip() or (self.typing[0] if self.typing else "")
+            if target:
+                self.skipped_aids.add(target)
+            runner_aid = (config.base_cli(target) or target) if target else None
+        self.runner.skip_current(runner_aid)
+        return True
 
     # -- per-thread lineup
     def update_panel(self, body):

@@ -289,6 +289,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/stop":
             app.stop()
             return self._send(200, {"ok": True})
+        if u.path == "/api/skip":
+            ok = app.skip(body.get("aid"))
+            return self._send(200, {"ok": ok})
         if u.path == "/api/agents/models":
             if app.busy:
                 return self._send(409, {"error": "Stop the current turn before scanning local models."})
