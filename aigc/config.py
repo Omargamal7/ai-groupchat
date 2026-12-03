@@ -120,6 +120,7 @@ DEFAULT_PANEL = {
 DEFAULT_CONFIG = {
     "user_name": "Omar",
     "bins": {a: "" for a in AGENT_IDS},   # custom CLI paths (blank = find on PATH)
+    "seats": {},                         # custom native CLI seats: seat_id -> {base,name,model,effort,mode,role}
     "mode": "sequential",                 # sequential: each AI sees the replies before it; parallel: independent
     "style": "concise",
     "timeout_sec": 300,
@@ -253,6 +254,7 @@ def load_config() -> dict:
         cfg["verify_policy"] = "auto"
     cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))
     cfg["domain_checks"] = normalize_domain_checks(cfg.get("domain_checks"))
+    cfg["seats"] = clean_seats(cfg.get("seats"))
     if not cfg.get("token"):
         cfg["token"] = secrets.token_urlsafe(18)
     atomic_write_json(CONFIG_PATH, cfg)
@@ -260,10 +262,51 @@ def load_config() -> dict:
 
 
 OPTIONAL_AGENT_RE = re.compile(r"^(?:acp|rpc)-[a-z0-9._-]{1,60}$")
+SEAT_ID_RE = re.compile(r"^seat-(gpt|gemini|claude)-[a-z0-9_-]{1,32}$")
 
 
 def is_optional_agent(aid) -> bool:
     return isinstance(aid, str) and bool(OPTIONAL_AGENT_RE.fullmatch(aid))
+
+
+def is_seat_agent(aid) -> bool:
+    return isinstance(aid, str) and bool(SEAT_ID_RE.fullmatch(aid))
+
+
+def base_cli(aid) -> str:
+    if aid in AGENT_IDS:
+        return aid
+    if isinstance(aid, str):
+        m = SEAT_ID_RE.fullmatch(aid)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def is_native_agent(aid) -> bool:
+    return bool(base_cli(aid))
+
+
+def clean_seats(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for sid, val in list(raw.items())[:64]:
+        if not is_seat_agent(sid) or not isinstance(val, dict):
+            continue
+        base = base_cli(sid)
+        if val.get("base") and val.get("base") != base:
+            continue
+        name = str(val.get("name") or "").strip()[:80] or f"{AGENT_META[base]['name']} Seat"
+        out[sid] = {
+            "base": base,
+            "name": name,
+            "model": str(val.get("model") or "").strip()[:120],
+            "effort": str(val.get("effort") or "").strip()[:32],
+            "mode": "cli" if val.get("mode") == "cli" else "normal",
+            "role": str(val.get("role") or "").strip()[:1000],
+        }
+    return out
 
 
 def clean_panel(p) -> dict:
@@ -271,7 +314,7 @@ def clean_panel(p) -> dict:
     if not isinstance(p, dict):
         return out
     agents = p.get("agents") if isinstance(p.get("agents"), dict) else {}
-    extra = [a for a in agents if is_optional_agent(a)][:32]
+    extra = [a for a in agents if is_optional_agent(a) or is_seat_agent(a)][:64]
     ids = AGENT_IDS + extra
     for a in extra:
         out["agents"][a] = {"enabled": False, "model": "", "effort": "", "mode": "normal", "web": False, "full_web": False}
@@ -286,10 +329,13 @@ def clean_panel(p) -> dict:
             out["agents"][a]["mode"] = src.get("mode") if src.get("mode") in MODES else "normal"
             out["agents"][a]["web"] = bool(src.get("web", True))
             out["agents"][a]["full_web"] = src.get("full_web") is True
-            if a in extra:
+            if is_optional_agent(a):
                 out["agents"][a].update(enabled=src.get("enabled") is True, effort="", mode="normal", web=False, full_web=False)
     out["workdir"] = str(p.get("workdir") or "").strip()[:500]
     out["full"] = bool(p.get("full", False))
+    leader = p.get("leader")
+    if isinstance(leader, str) and leader in ids:
+        out["leader"] = leader
     if p.get("conversation_mode") in ("direct", "team"):
         from aigc.chat.team import clean_team
         out["conversation_mode"] = p["conversation_mode"]

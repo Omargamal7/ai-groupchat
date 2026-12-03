@@ -104,19 +104,20 @@ def provider_capabilities(
     panel: Optional[Mapping[str, Any]] = None,
     stream_guard_active: Optional[bool] = None,
 ) -> ProviderCapabilities:
-    if aid not in config.AGENT_IDS:
+    base = config.base_cli(aid)
+    if not base:
         return ProviderCapabilities(aid=aid, installed=False, read_only_enforced=False,
                                     enforcement_method="none", reason="not a native provider")
     cfg_dict = dict(cfg or {})
-    binp = resolve_bin(aid, cfg_dict)
+    binp = resolve_bin(base, cfg_dict)
     if not binp:
         return ProviderCapabilities(
             aid=aid,
             installed=False,
             read_only_enforced=False,
             enforcement_method="none",
-            supports_schema=(aid == "gpt"),
-            supports_tools_disable=(aid == "claude"),
+            supports_schema=(base == "gpt"),
+            supports_tools_disable=(base == "claude"),
             reason=f"{aid} binary not found",
         )
 
@@ -127,14 +128,14 @@ def provider_capabilities(
             installed=True,
             read_only_enforced=False,
             enforcement_method="none",
-            supports_schema=(aid == "gpt"),
-            supports_tools_disable=(aid == "claude"),
+            supports_schema=(base == "gpt"),
+            supports_tools_disable=(base == "claude"),
             reason="full access enabled",
         )
 
-    if aid == "gpt":
+    if base == "gpt":
         return ProviderCapabilities(
-            aid="gpt",
+            aid=aid,
             installed=True,
             read_only_enforced=True,
             enforcement_method="codex-sandbox-read-only",
@@ -143,9 +144,9 @@ def provider_capabilities(
             reason="",
         )
 
-    if aid == "claude":
+    if base == "claude":
         return ProviderCapabilities(
-            aid="claude",
+            aid=aid,
             installed=True,
             read_only_enforced=True,
             enforcement_method="claude-dontask-tools-whitelist",
@@ -154,7 +155,7 @@ def provider_capabilities(
             reason="",
         )
 
-    if aid == "gemini":
+    if base == "gemini":
         guard_ok = (
             bool(stream_guard_active)
             if stream_guard_active is not None
@@ -162,7 +163,7 @@ def provider_capabilities(
         )
         if not guard_ok:
             return ProviderCapabilities(
-                aid="gemini",
+                aid=aid,
                 installed=True,
                 read_only_enforced=False,
                 enforcement_method="none",
@@ -177,7 +178,7 @@ def provider_capabilities(
         tools = parse_agent_frontmatter_tools(agent_md)
         if tools is None:
             return ProviderCapabilities(
-                aid="gemini",
+                aid=aid,
                 installed=True,
                 read_only_enforced=False,
                 enforcement_method="none",
@@ -185,14 +186,14 @@ def provider_capabilities(
             )
         if not _is_read_only_gemini_tools(tools):
             return ProviderCapabilities(
-                aid="gemini",
+                aid=aid,
                 installed=True,
                 read_only_enforced=False,
                 enforcement_method="none",
                 reason=f"non-read-only tools in {agent_name}/agent.md",
             )
         return ProviderCapabilities(
-            aid="gemini",
+            aid=aid,
             installed=True,
             read_only_enforced=True,
             enforcement_method="agy-agent-frontmatter-stream-guard",

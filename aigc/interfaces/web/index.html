@@ -241,7 +241,7 @@ footer{flex:none;padding-top:8px}
 .composer textarea{min-width:0}
 .composer .stop{height:44px;border-radius:12px;flex:none;font-weight:650}
 .row.ai .bubble{max-width:calc(100% - 40px)}
-.av[class*="acp-"],.av[class*="rpc-"]{background:#64748b}
+.av[class*="acp-"],.av[class*="rpc-"]{background:#64748b}.av[class*="seat-gpt"]{background:var(--gpt)}.av[class*="seat-gemini"]{background:var(--gem)}.av[class*="seat-claude"]{background:var(--cla)}
 .workspace{left:0;right:auto;width:min(var(--workspace-width),90vw);transform:translateX(-105%);border-left:0;border-right:1px solid var(--line);z-index:21}
 #workspaceRoot:not(.open) .workspace{visibility:hidden}
 .workspace .content{padding:12px 14px 30px}
@@ -493,9 +493,10 @@ let REV = null, JUMP = null;   // thread revision (redraw when a message changes
 let VERIFIABLE_SEQS = [];
 const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
 const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
+function baseCli(a){ if (["gpt","gemini","claude"].includes(a)) return a; const m=/^seat-(gpt|gemini|claude)-/.exec(a||""); return m?m[1]:""; }
 function syncAgentNames(){
   for (const [a,m] of Object.entries((CFG && CFG.meta) || {})){
-    if (!/^(?:acp|rpc)-[a-z0-9._-]+$/.test(a)) continue;
+    if (!/^(?:acp|rpc|seat)-[a-z0-9._-]+$/.test(a)) continue;
     NAMES[a] = m.name;
     INIT[a] = m.name.slice(0,2);
   }
@@ -857,12 +858,12 @@ function kick(){ clearTimeout(pollTimer); polling = false; poll(); }
 /* ---------- lineup (per thread) ---------- */
 function modelLabel(aid, id){
   if (!id) return "default";
-  const list = (MODELS[aid] && MODELS[aid].models) || [];
+  const list = (MODELS[baseCli(aid) || aid] && MODELS[baseCli(aid) || aid].models) || [];
   const hit = list.find(m => m.id === id);
   return hit ? hit.label : id;
 }
 function statusClass(aid){
-  const x = (CFG && CFG.health || {})[aid];
+  const x = (CFG && CFG.health || {})[baseCli(aid) || aid];
   if (!x) return "";
   if (!x.bin || x.auth_ok === false) return "bad";
   return "ok";
@@ -901,6 +902,22 @@ function renderLineup(){
   fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
   fa.disabled = teamMode || busy;
   box.appendChild(fa);
+  const addSeatBtn = document.createElement("button"); addSeatBtn.className = "mini"; addSeatBtn.id = "addSeatBtn";
+  addSeatBtn.textContent = "+ Add CLI seat"; addSeatBtn.disabled = busy;
+  addSeatBtn.onclick = ()=>openAddSeatDialog();
+  box.appendChild(addSeatBtn);
+  const leadRow = document.createElement("div"); leadRow.className = "field"; leadRow.style.margin = "6px 0";
+  leadRow.innerHTML = '<label>Leader (AionUI-style)</label><select id="leaderSelect"></select>';
+  const leadSel = leadRow.querySelector("#leaderSelect");
+  const optNone = document.createElement("option"); optNone.value = ""; optNone.textContent = "None (equal group)"; leadSel.appendChild(optNone);
+  for (const a of PANEL.order.filter(id=>PANEL.agents[id].enabled)){
+    const o = document.createElement("option"); o.value = a; o.textContent = NAMES[a] || a; leadSel.appendChild(o);
+  }
+  const enabledIds = PANEL.order.filter(id=>PANEL.agents[id].enabled);
+  leadSel.value = enabledIds.includes(PANEL.leader) ? PANEL.leader : "";
+  leadSel.disabled = busy;
+  leadSel.onchange = ()=>setPanel({leader: leadSel.value});
+  box.appendChild(leadRow);
   const groups = new Map();
   function destination(a){
     const profile=((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a);
@@ -922,7 +939,7 @@ function renderLineup(){
     btn.className = "chip " + a + (s.enabled ? " on" : " off");
     btn.title = "Change " + NAMES[a] + " for this thread";
     const sub = s.enabled ? (/^(?:acp|rpc)-/.test(a) ? (a.startsWith("rpc-") ? "RPC · " : "ACP · ") : s.mode === "cli" ? "CLI · " : "") + modelLabel(a, s.model) + (s.effort ? " · " + s.effort : "") : "off";
-    btn.innerHTML = '<span class="av '+a+'">'+INIT[a]+'</span><span class="t"><b>'+esc(taggedName(a))+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
+    btn.innerHTML = '<span class="av '+a+'">'+esc(INIT[a]||a.slice(0,2))+'</span><span class="t"><b>'+esc(taggedName(a))+(PANEL.leader===a?" ★":"")+'</b><span>'+esc(sub)+'</span></span><span class="st '+statusClass(a)+'"></span>';
     btn.onclick = ()=>openPicker(a);
     destination(a).appendChild(btn);
   });
@@ -982,14 +999,14 @@ async function loadModels(force){
 function openPicker(aid){ pickAid = aid; renderPicker(); $("pickRoot").classList.add("open"); }
 function closePicker(){ pickAid = null; $("pickRoot").classList.remove("open"); }
 function effortsFor(aid, modelId){
-  const cat = MODELS[aid] || {};
+  const cat = MODELS[baseCli(aid) || aid] || {};
   const hit = (cat.models||[]).find(m => m.id === modelId);
   if (hit && hit.efforts && hit.efforts.length) return {list: hit.efforts, def: hit.default_effort || ""};
   return {list: cat.efforts || [], def: ""};
 }
 function renderPicker(){
   const a = pickAid; if (!a || !PANEL) return;
-  const s = PANEL.agents[a], acp = /^(?:acp|rpc)-/.test(a), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[a] || {models:[], efforts:[]};
+  const s = PANEL.agents[a], base = baseCli(a), acp = /^(?:acp|rpc)-/.test(a), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[base || a] || {models:[], efforts:[]};
   $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
   $("pkTitle").textContent = NAMES[a] + " in this thread";
   $("pkOn").checked = !!s.enabled;
@@ -998,10 +1015,10 @@ function renderPicker(){
     gpt:   {normal:"Codex's coding-agent instructions are replaced with a plain chat-assistant prompt.", cli:"Codex as shipped: coding-agent prompt, read-only sandbox in the folder below."},
     gemini:{normal:"Runs as a custom Antigravity agent whose system prompt is a plain chat assistant.", cli:"Antigravity's default agent in the folder below; it can't change anything without approval."},
     claude:{normal:"Claude Code's system prompt is fully replaced with a chat-assistant prompt; no file or shell tools.", cli:"Claude Code as shipped, in the folder below; anything that would ask for permission is refused."}};
-  $("pkModeDesc").textContent = acp ? "ACP preview: text-only, restricted mode, no tools or attachments. Local configuration controls the model." : MODE_DESC[a][s.mode || "normal"];
+  $("pkModeDesc").textContent = acp ? "ACP/RPC preview: text-only, restricted mode, no tools or attachments. Local configuration controls the model." : MODE_DESC[base || a][s.mode || "normal"];
   for (const id of ["pkMode","pkModel","pkCustom","pkEffort","pkRefresh"]) $(id).disabled = acp;
   $("pkOn").disabled = acp && PANEL.full;
-  $("pkWebWrap").style.display = acp || (a === "gemini" && !PANEL.full) ? "none" : "";
+  $("pkWebWrap").style.display = acp || ((base || a) === "gemini" && !PANEL.full) ? "none" : "";
   $("pkWeb").checked = PANEL.full ? s.full_web === true : s.web !== false;
   $("pkDirWrap").style.display = s.mode === "cli" ? "" : "none";
   if (document.activeElement !== $("pkDir")) $("pkDir").value = PANEL.workdir || "";
@@ -1026,6 +1043,48 @@ function renderPicker(){
   $("pkVia").textContent = (CFG && CFG.meta && CFG.meta[a] ? CFG.meta[a].via + " · runs " + CFG.meta[a].cli : "");
   $("pkSrc").textContent = cat.error ? cat.error : (cat.source ? "list from " + cat.source : "loading…");
   $("pkSrc").className = "hint" + (cat.error ? " bad" : "");
+  let rem = $("pkRemoveSeat");
+  if (/^seat-/.test(a)){
+    if (!rem){ rem = document.createElement("button"); rem.id = "pkRemoveSeat"; rem.className = "mini"; rem.style.marginTop = "10px"; $("pkSrc").after(rem); }
+    rem.textContent = "Remove seat"; rem.hidden = false;
+    rem.onclick = async ()=>{
+      try{
+        const d = await api("POST", "/api/seats/remove", {id: a});
+        CFG = await api("GET", "/api/config"); syncAgentNames();
+        if (d.panel){ PANEL = d.panel; renderLineup(); }
+        closePicker(); toast("Seat removed.");
+      }catch(e){ toast(e.message); }
+    };
+  } else if (rem){ rem.hidden = true; }
+}
+function openAddSeatDialog(){
+  if (busy){ toast("Stop the active turn before adding a seat."); return; }
+  openDlg("Add CLI seat", '<div class="field"><label>Base CLI</label><select id="seatBase"><option value="gpt">GPT (Codex)</option><option value="gemini">Gemini (Antigravity)</option><option value="claude">Claude (Claude Code)</option></select></div><div class="field"><label>Seat name</label><input id="seatName" type="text" placeholder="e.g. GPT Architect, Gemini Lead"></div><div class="field"><label>Model (optional)</label><select id="seatModel"></select></div><div class="field"><label>Effort (optional)</label><select id="seatEffort"></select></div><div class="field"><label>Role instructions (optional)</label><textarea id="seatRole" rows="3" placeholder="e.g. Review architecture and catch edge cases"></textarea></div><label class="switch"><input id="seatLeader" type="checkbox"> Set as Team Leader</label><button class="send" id="seatCreate">Add seat</button>');
+  function fillModels(){
+    const base = $("seatBase").value, cat = MODELS[base] || {models:[], efforts:[]};
+    $("seatModel").innerHTML = '<option value="">CLI default</option>' + (cat.models||[]).map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join("");
+    fillEfforts();
+  }
+  function fillEfforts(){
+    const base = $("seatBase").value, ef = effortsFor(base, $("seatModel").value);
+    $("seatEffort").innerHTML = '<option value="">Default</option>' + (ef.list||[]).map(e=>'<option value="'+esc(e)+'">'+esc(e)+'</option>').join("");
+  }
+  $("seatBase").onchange = fillModels;
+  $("seatModel").onchange = fillEfforts;
+  fillModels();
+  $("seatCreate").onclick = async ()=>{
+    $("seatCreate").disabled = true;
+    try{
+      const d = await api("POST", "/api/seats/add", {
+        base: $("seatBase").value, name: $("seatName").value.trim(),
+        model: $("seatModel").value, effort: $("seatEffort").value,
+        role: $("seatRole").value.trim(), make_leader: $("seatLeader").checked,
+      });
+      CFG = await api("GET", "/api/config"); syncAgentNames();
+      if (d.panel){ PANEL = d.panel; renderLineup(); }
+      closeDlg(); toast("Added " + d.seat.name);
+    }catch(e){ toast(e.message); if ($("seatCreate")) $("seatCreate").disabled = false; }
+  };
 }
 
 /* ---------- composer ---------- */

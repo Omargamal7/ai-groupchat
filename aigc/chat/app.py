@@ -75,8 +75,22 @@ class App:
         self.chat.recover_interrupted_retry()
         self.set_current(self.chat)
 
+    def _seat_ids(self):
+        return list((self.cfg.get("seats") or {}).keys())
+
     def _agent_meta(self):
         meta = dict(config.AGENT_META)
+        for sid, s in (self.cfg.get("seats") or {}).items():
+            base = s["base"]
+            bm = config.AGENT_META[base]
+            meta[sid] = {
+                "name": s["name"],
+                "company": bm["company"],
+                "cli": bm["cli"],
+                "via": bm["via"] + " · Seat",
+                "base": base,
+                "role": s.get("role") or "",
+            }
         for p in self.agent_registry.profiles.values():
             if p.transport in ("acp", "rpc"):
                 via = "Local RPC" if p.transport == "rpc" else "Local ACP"
@@ -85,20 +99,34 @@ class App:
 
     def _normalize_panel(self, panel):
         p = config.clean_panel(panel)
-        ids = config.AGENT_IDS + self.agent_registry.chat_ids()
+        seats = self.cfg.get("seats") or {}
+        ids = config.AGENT_IDS + list(seats.keys()) + self.agent_registry.chat_ids()
         p["order"] = [a for a in p["order"] if a in ids] + [a for a in ids if a not in p["order"]]
-        p["agents"] = {a: p["agents"].get(a, {"enabled": False}) for a in ids}
+        agents = {}
+        for a in ids:
+            if a in p["agents"]:
+                agents[a] = p["agents"][a]
+            elif a in seats:
+                s = seats[a]
+                agents[a] = {"enabled": True, "model": s.get("model", ""), "effort": s.get("effort", ""),
+                             "mode": s.get("mode", "normal"), "web": True, "full_web": False}
+            else:
+                agents[a] = {"enabled": False}
+        p["agents"] = agents
         for a in self.agent_registry.chat_ids():
             p["agents"][a] = {"enabled": p["agents"][a].get("enabled") is True and not p["full"],
                               "model": self.agent_registry.approved[a], "effort": "", "mode": "normal",
                               "web": False, "full_web": False}
+        if p.get("leader") and p["leader"] not in ids:
+            p.pop("leader", None)
         if p.get("conversation_mode"):
             p["team"] = clean_team(p.get("team"), ids)
         return p
 
     def _team_family(self, aid):
-        if aid in config.AGENT_IDS:
-            return aid
+        base = config.base_cli(aid)
+        if base:
+            return base
         return self.agent_registry.reviewer_family(aid)
 
     def _configure_conversation(self, panel, body):
@@ -130,7 +158,7 @@ class App:
         return self._normalize_panel(p)
 
     def _family(self, aid):
-        return self.agent_registry.reviewer_family(aid) or aid
+        return config.base_cli(aid) or self.agent_registry.reviewer_family(aid) or aid
 
     def set_current(self, chat):
         chat.panel = self._normalize_panel(chat.panel)
@@ -235,10 +263,10 @@ class App:
                 return False, "Turn on at least one AI in this thread's lineup."
             mentioned = parse_targets(text) if kind == "reply" else []
             if kind == "reply":
-                explicit_acp = re.findall(r"(?<!\w)@((?:acp|rpc)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text, re.I)
-                if any(a.lower() not in enabled for a in explicit_acp):
-                    return False, "The mentioned ACP agent is unavailable or switched off."
-                mentioned += [a.lower() for a in explicit_acp]
+                explicit_opt = re.findall(r"(?<!\w)@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text, re.I)
+                if any(a.lower() not in enabled for a in explicit_opt):
+                    return False, "The mentioned agent is unavailable or switched off."
+                mentioned += [a.lower() for a in explicit_opt]
                 if re.search(r"@(all|everyone)\b", text, re.I):
                     mentioned = list(enabled)
             if mentioned:
@@ -246,7 +274,10 @@ class App:
                 if not responders:
                     return False, "The AI you mentioned is switched off in this thread."
             else:
-                responders = enabled
+                responders = list(enabled)
+                leader = panel.get("leader")
+                if leader and leader in responders:
+                    responders = [leader] + [a for a in responders if a != leader]
             acp_turn = any(config.is_optional_agent(a) for a in responders)
             if acp_turn and (remote or panel.get("full") or attachment_ids):
                 return False, "ACP chat preview requires local text-only, restricted-mode turns (no new attachments)."
@@ -353,7 +384,8 @@ class App:
         cfg = self.cfg
         if config.is_optional_agent(aid):
             return self._run_acp(chat, aid, history, kind, panel, memo, goal, steering)
-        binp = resolve_bin(aid, cfg)
+        base = config.base_cli(aid)
+        binp = resolve_bin(base, cfg)
         t0 = time.time()
         sel = dict(panel["agents"][aid], full=bool(panel.get("full")))
         if sel["full"]:
@@ -367,7 +399,7 @@ class App:
         if not binp:
             res = {
                 "ok": False,
-                "error": f"`{config.AGENT_META[aid]['cli']}` not found on PATH. Install it or set its path in Settings.",
+                "error": f"`{config.AGENT_META[base]['cli']}` not found on PATH. Install it or set its path in Settings.",
                 "meta": {},
             }
         elif folder_err:
@@ -382,7 +414,7 @@ class App:
             if self.runner.cancel.is_set():
                 res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
             else:
-                res = catalog.RUNNERS[aid](
+                res = catalog.RUNNERS[base](
                     self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
                     Draft(self, aid), att,
                 )
@@ -398,7 +430,7 @@ class App:
             if aid in self.typing:
                 self.typing.remove(aid)
             partial = (self.drafts.pop(aid, None) or {}).get("text", "").strip()
-        meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"])
+        meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"], agent_name=self._agent_meta().get(aid, {}).get("name", aid))
         if not res.get("ok") and res.get("timed_out"):
             res = dict(res, error=f"Timed out after {cfg.get('timeout_sec')} s.\n{res.get('error') or ''}".strip())
         return res, meta, partial
@@ -451,7 +483,7 @@ class App:
         if not res.get("changed"):
             return
         diff, root = res["changed"]
-        text = files_note(diff, root, config.AGENT_META[aid]["name"], outcome)
+        text = files_note(diff, root, self._agent_meta().get(aid, {}).get("name", aid), outcome)
         if text:
             chat.add("system", text, kind="files", meta={"after": aid})
 
@@ -576,7 +608,7 @@ class App:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             m = self.chat.find(seq)
-            if not m or m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "error", "pass", "summary"):
+            if not m or m.get("role") not in config.AGENT_IDS + self._seat_ids() + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "error", "pass", "summary"):
                 return False, "That message can't be retried."
             if config.is_optional_agent(m["role"]):
                 if self.chat.panel.get("full") or effort or (model and model != self.agent_registry.approved[m["role"]]):
@@ -805,10 +837,11 @@ class App:
                     self.chat.panel = old_panel
                     raise
                 return candidate
-            ids = config.AGENT_IDS + self.agent_registry.chat_ids()
+            native_ids = config.AGENT_IDS + self._seat_ids()
+            ids = native_ids + self.agent_registry.chat_ids()
             if isinstance(body.get("order"), list) and all(isinstance(a, str) for a in body["order"]) and sorted(body["order"]) == sorted(ids):
                 p["order"] = body["order"]
-            for a in config.AGENT_IDS:
+            for a in native_ids:
                 src = (body.get("agents") or {}).get(a)
                 if isinstance(src, dict):
                     for k in ("enabled", "model", "effort", "mode", "web", "full_web"):
@@ -819,12 +852,22 @@ class App:
                 src = optional.get(a)
                 if isinstance(src, dict) and "enabled" in src:
                     p["agents"][a]["enabled"] = src["enabled"] is True
+            if "leader" in body:
+                leader = str(body.get("leader") or "").strip()
+                if not leader:
+                    p.pop("leader", None)
+                elif leader in ids:
+                    p["leader"] = leader
+                    if p.get("conversation_mode") == "team" and isinstance(p.get("team"), dict) and p["agents"][leader].get("enabled"):
+                        p["team"]["orchestrator"] = leader
+                else:
+                    raise RuntimeError("Selected leader is not in this thread's lineup.")
             if "workdir" in body:
                 p["workdir"] = body["workdir"]
             if "full" in body:
                 new_full = body["full"] is True
                 if new_full != p["full"]:
-                    for a in config.AGENT_IDS:
+                    for a in native_ids:
                         p["agents"][a]["full_web"] = False
                 p["full"] = new_full
             if p.get("conversation_mode") == "team":
@@ -844,6 +887,78 @@ class App:
                 self.chat.panel = old_panel
                 raise
             return self.chat.panel
+
+    def add_seat(self, body):
+        """Add a custom CLI seat backed by gpt, gemini, or claude."""
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before adding a seat.")
+            base = str(body.get("base") or "").strip().lower()
+            if base not in config.AGENT_IDS:
+                raise ValueError("Choose base CLI: gpt, gemini, or claude.")
+            seats = dict(self.cfg.get("seats") or {})
+            if len(seats) >= 64:
+                raise ValueError("Maximum of 64 custom seats reached.")
+            raw_id = str(body.get("id") or "").strip().lower()
+            if raw_id:
+                if not config.is_seat_agent(raw_id) or config.base_cli(raw_id) != base:
+                    raise ValueError(f"Seat id must match seat-{base}-<slug>.")
+                if raw_id in seats:
+                    raise ValueError(f"Seat {raw_id} already exists.")
+                sid = raw_id
+            else:
+                n = 1
+                while f"seat-{base}-{n}" in seats:
+                    n += 1
+                sid = f"seat-{base}-{n}"
+            name = str(body.get("name") or "").strip()[:80] or f"{config.AGENT_META[base]['name']} #{sid.rsplit('-', 1)[-1]}"
+            seat = {
+                "base": base,
+                "name": name,
+                "model": str(body.get("model") or "").strip()[:120],
+                "effort": str(body.get("effort") or "").strip()[:32],
+                "mode": "cli" if body.get("mode") == "cli" else "normal",
+                "role": str(body.get("role") or "").strip()[:1000],
+            }
+            old_seats = dict(self.cfg.get("seats") or {})
+            seats[sid] = seat
+            self.cfg["seats"] = seats
+            try:
+                self.save_cfg()
+            except OSError:
+                self.cfg["seats"] = old_seats
+                raise
+            p = self._normalize_panel(self.chat.panel)
+            p["agents"][sid] = {"enabled": True, "model": seat["model"], "effort": seat["effort"],
+                                "mode": seat["mode"], "web": True, "full_web": False}
+            if body.get("make_leader") is True:
+                p["leader"] = sid
+                if p.get("conversation_mode") == "team" and isinstance(p.get("team"), dict):
+                    p["team"]["orchestrator"] = sid
+            self.chat.panel = p
+            self.chat.save()
+            return {"ok": True, "seat": dict(seat, id=sid), "panel": self.chat.panel, "meta": self._agent_meta()}
+
+    def remove_seat(self, seat_id):
+        """Remove a custom CLI seat while preserving historical chat messages."""
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before removing a seat.")
+            sid = str(seat_id or "").strip()
+            seats = dict(self.cfg.get("seats") or {})
+            if sid not in seats:
+                raise ValueError("Seat not found.")
+            old_seats = dict(seats)
+            seats.pop(sid)
+            self.cfg["seats"] = seats
+            try:
+                self.save_cfg()
+            except OSError:
+                self.cfg["seats"] = old_seats
+                raise
+            self.chat.panel = self._normalize_panel(self.chat.panel)
+            self.chat.save()
+            return {"ok": True, "panel": self.chat.panel, "meta": self._agent_meta()}
 
     def approve_agent(self, body):
         """Approve or register a local agent route and refresh the active panel."""
@@ -1194,7 +1309,7 @@ class App:
             m = self.chat.find(seq)
             if not m:
                 return False, {"code": 404, "error": "Message not found."}
-            if m.get("role") not in config.AGENT_IDS + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "summary"):
+            if m.get("role") not in config.AGENT_IDS + self._seat_ids() + self.agent_registry.chat_ids() or m.get("kind") not in ("msg", "summary"):
                 return False, {"code": 400, "error": "Only AI replies can be verified."}
             worker = m["role"]
             if config.is_optional_agent(worker) and not self.agent_registry.reviewer_family(worker):
