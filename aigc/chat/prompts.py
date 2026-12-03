@@ -153,7 +153,7 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
     att_rule = ""
     if has_att:
         att_rule = ("- Files the user attached appear in the chat with their saved paths; their text is included where possible. "
-                    + ("The attached images are included with this message." if aid == "gpt" else
+                    + ("The attached images are included with this message." if config.base_cli(aid) == "gpt" else
                        "Open attached images or PDFs with your file-reading tool when you need them.") + "\n")
     brief = brief_lines(goal, steering)
     system = (
@@ -167,6 +167,16 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
         f"- {config.STYLES.get(cfg['style'], config.STYLES['concise'])}\n"
         f"{tool_rule}\n"
         f"{att_rule}"
+        + (f"- Your role in this chat: {agent_meta[aid]['role']}\n" if agent_meta.get(aid, {}).get("role") else "")
+        + (
+            "- You are the TEAM LEADER for this chat: coordinate the other participants, divide angles cleanly without duplicating work, and synthesize a clear final direction.\n"
+            if panel.get("leader") == aid and panel["agents"].get(aid, {}).get("enabled")
+            else (
+                f"- Team Leader is {agent_meta.get(panel['leader'], {}).get('name', panel['leader'])}: follow their direction and contribute your distinct angle without echoing.\n"
+                if panel.get("leader") and panel.get("leader") in panel["agents"] and panel["agents"][panel["leader"]].get("enabled")
+                else ""
+            )
+        )
         + ("" if kind == "summary" else "- If you genuinely have nothing to add, reply with exactly: PASS")
     ).rstrip() + "\n\n" + config.TEAM_RULES
     if kind == "summary":
