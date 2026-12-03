@@ -200,6 +200,15 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 .chats li.cur{background:var(--soft);font-weight:600}
 .chats li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chats li small{color:var(--muted)}
+.chats-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.chats-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 8px;margin:6px 0;border:1px solid var(--line);border-radius:10px;background:var(--soft);font-size:12.5px}
+.chats-bar[hidden]{display:none}
+.chats-bar .switch{font-size:12.5px}
+.chats-bar .switch input{width:15px;height:15px}
+.chats-bar .mini{margin-left:auto}
+.chat-chk{width:16px;height:16px;flex:0 0 auto}
+.chat-del{border:0;background:transparent;color:var(--muted);font-size:16px;line-height:1;padding:2px 6px;border-radius:6px;flex:0 0 auto;cursor:pointer}
+.chat-del:hover{background:var(--line);color:var(--err)}
 .toast{position:fixed;left:50%;bottom:130px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:10px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:30;max-width:90vw}
 .toast.show{opacity:1}
 .lock{max-width:420px;margin:20vh auto;text-align:center;color:var(--muted);padding:0 20px}
@@ -364,7 +373,15 @@ footer{flex:none;padding-top:8px}
 
       <span class="hint" id="modeHint"></span>
     </div>
-      <div class="sec">Recent threads</div>
+      <div class="sec chats-head">
+        <span>Recent threads</span>
+        <button class="mini" id="chatsSelectBtn" type="button" title="Select threads for batch delete">Select</button>
+      </div>
+      <div class="chats-bar" id="chatsBar" hidden>
+        <label class="switch"><input type="checkbox" id="chatsSelectAll"> <span>All</span></label>
+        <label class="switch" title="Also delete saved Antigravity (agy) CLI sessions linked to selected threads; Codex/Claude/Pi already run ephemerally"><input type="checkbox" id="chatsDelCli" checked> <span>Also delete CLI chats</span></label>
+        <button class="mini bad" id="chatsDelBtn" type="button" disabled>Delete (0)</button>
+      </div>
       <ul class="chats" id="chats"></ul>
     </div>
   </aside>
@@ -1534,16 +1551,128 @@ async function checkHealth(){
   }
   renderLineup(); if ($("sheetRoot").classList.contains("open")) renderSettings();
 }
+let chatsSelectMode = false, chatsListCache = [], chatsCurrentId = "";
+const chatsSelected = new Set();
+function syncChatsBar(){
+  const bar = $("chatsBar"), btn = $("chatsSelectBtn"), del = $("chatsDelBtn"), all = $("chatsSelectAll");
+  if (!bar || !btn || !del || !all) return;
+  bar.hidden = !chatsSelectMode;
+  btn.textContent = chatsSelectMode ? "Done" : "Select";
+  const shown = chatsListCache.slice(0, 60);
+  const shownIds = new Set(shown.map(c => c.id));
+  for (const id of Array.from(chatsSelected)){ if (!shownIds.has(id)) chatsSelected.delete(id); }
+  const n = chatsSelected.size;
+  del.textContent = "Delete (" + n + ")";
+  del.disabled = n === 0;
+  all.checked = shown.length > 0 && shown.every(c => chatsSelected.has(c.id));
+  all.indeterminate = n > 0 && !all.checked;
+}
+function renderChatsList(){
+  const ul = $("chats");
+  if (!ul) return;
+  ul.innerHTML = "";
+  const shown = chatsListCache.slice(0, 60);
+  const shownIds = new Set(shown.map(c => c.id));
+  for (const id of Array.from(chatsSelected)){ if (!shownIds.has(id)) chatsSelected.delete(id); }
+  for (const c of shown){
+    const li = document.createElement("li"); if (c.id === chatsCurrentId) li.className = "cur";
+    const when = c.created ? new Date(c.created*1000).toLocaleDateString() : "";
+    if (chatsSelectMode){
+      const chk = document.createElement("input");
+      chk.type = "checkbox"; chk.className = "chat-chk";
+      chk.checked = chatsSelected.has(c.id);
+      chk.onclick = (e)=>{ e.stopPropagation(); if (chk.checked) chatsSelected.add(c.id); else chatsSelected.delete(c.id); syncChatsBar(); };
+      li.appendChild(chk);
+    }
+    const sp = document.createElement("span"); sp.textContent = c.title;
+    const sm = document.createElement("small"); sm.textContent = when + " · " + c.count;
+    li.append(sp, sm);
+    if (!chatsSelectMode){
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "chat-del"; del.textContent = "×";
+      del.title = "Delete thread"; del.setAttribute("aria-label", "Delete thread " + c.title);
+      del.onclick = (e)=>{ e.stopPropagation(); confirmDeleteChats([c.id], c.title, true); };
+      li.appendChild(del);
+    }
+    li.onclick = async ()=>{
+      if (chatsSelectMode){
+        if (chatsSelected.has(c.id)) chatsSelected.delete(c.id); else chatsSelected.add(c.id);
+        renderChatsList();
+        return;
+      }
+      try{ await api("POST","/api/open",{id:c.id}); closeSheet(); closeWorkspace(); kick(); }catch(e){ toast("Can't switch while the AIs are replying."); }
+    };
+    ul.appendChild(li);
+  }
+  syncChatsBar();
+}
+function confirmDeleteChats(ids, label, defaultDelCli){
+  if (busy){ toast("Can't delete threads while the AIs are replying."); return; }
+  if (!ids || !ids.length) return;
+  const count = ids.length;
+  const heading = count === 1 ? "Delete thread?" : "Delete " + count + " threads?";
+  const desc = count === 1
+    ? 'Remove <strong>' + esc(label || ids[0]) + '</strong>, its uploads, and linked traces from AI Group Chat.'
+    : 'Remove <strong>' + count + ' selected threads</strong>, their uploads, and linked traces from AI Group Chat.';
+  openDlg(heading,
+    '<div class="hint">' + desc + '</div>' +
+    '<label class="switch" style="margin-top:10px"><input type="checkbox" id="dlgDelCli"' + (defaultDelCli ? ' checked' : '') + '> <span>Also delete linked CLI chats (Antigravity / agy)</span></label>' +
+    '<div class="hint" style="margin-top:4px">Codex, Claude, and Pi already run ephemerally with no saved CLI chat history.</div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">' +
+      '<button class="mini" type="button" id="dlgDelCancel">Cancel</button>' +
+      '<button class="mini bad" type="button" id="dlgDelConfirm">Delete</button>' +
+    '</div>'
+  );
+  const confirmBtn = $("dlgDelConfirm"), cancelBtn = $("dlgDelCancel");
+  cancelBtn.onclick = closeDlg;
+  confirmBtn.onclick = async ()=>{
+    const delCli = !!($("dlgDelCli") && $("dlgDelCli").checked);
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    try{
+      const r = await api("POST", "/api/chats/delete", {ids, delete_cli_sessions: delCli});
+      if ($("dlgDelConfirm") === confirmBtn) closeDlg();
+      chatsSelectMode = false;
+      chatsSelected.clear();
+      syncChatsBar();
+      const nDel = (r.deleted || []).length;
+      const agy = r.cli_cleanup && r.cli_cleanup.agy;
+      let msg = "Deleted " + nDel + (nDel === 1 ? " thread" : " threads");
+      if (delCli && agy && agy.attempted > 0){
+        msg += agy.ok ? (" · " + agy.deleted + " CLI session" + (agy.deleted === 1 ? "" : "s") + " cleaned") : (" · CLI cleanup failed: " + (agy.error || "error"));
+      }
+      toast(msg);
+      await loadChats();
+      if (r.switched){ kick(); }
+    }catch(e){
+      toast(e.message || "Delete failed.");
+      if ($("dlgDelConfirm") === confirmBtn){ confirmBtn.disabled = false; cancelBtn.disabled = false; }
+    }
+  };
+}
+if ($("chatsSelectBtn")){
+  $("chatsSelectBtn").onclick = ()=>{
+    chatsSelectMode = !chatsSelectMode;
+    if (!chatsSelectMode) chatsSelected.clear();
+    renderChatsList();
+  };
+  $("chatsSelectAll").onchange = ()=>{
+    const shown = chatsListCache.slice(0, 60);
+    if ($("chatsSelectAll").checked){ shown.forEach(c => chatsSelected.add(c.id)); }
+    else { chatsSelected.clear(); }
+    renderChatsList();
+  };
+  $("chatsDelBtn").onclick = ()=>{
+    const ids = Array.from(chatsSelected);
+    confirmDeleteChats(ids, "", !!($("chatsDelCli") && $("chatsDelCli").checked));
+  };
+}
 async function loadChats(){
   try{
-    const d = await api("GET", "/api/chats"); $("chats").innerHTML = "";
-    for (const c of d.chats.slice(0, 60)){
-      const li = document.createElement("li"); if (c.id === d.current) li.className = "cur";
-      const when = c.created ? new Date(c.created*1000).toLocaleDateString() : "";
-      li.innerHTML = "<span>"+esc(c.title)+"</span><small>"+esc(when)+" · "+c.count+"</small>";
-      li.onclick = async ()=>{ try{ await api("POST","/api/open",{id:c.id}); closeSheet(); closeWorkspace(); kick(); }catch(e){ toast("Can't switch while the AIs are replying."); } };
-      $("chats").appendChild(li);
-    }
+    const d = await api("GET", "/api/chats");
+    chatsListCache = d.chats || [];
+    chatsCurrentId = d.current || "";
+    renderChatsList();
   }catch(e){}
 }
 function profileOf(a){return ((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a)||{};}

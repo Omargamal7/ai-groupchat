@@ -21,7 +21,7 @@ from aigc.chat.team import clean_team, validate_team, run_team
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
 from aigc.execution.workspaces import diff_snapshots, files_note, snapshot_dir
 from aigc.storage.blindtests import setting_label
-from aigc.storage.chats import Chat
+from aigc.storage.chats import Chat, delete_chat, extract_chat_artifacts, list_chats
 from aigc.storage.uploads import chat_upload_dir, extract_pdf_text, sniff
 
 
@@ -1647,6 +1647,113 @@ class App:
             c.recover_interrupted_retry()
             self.set_current(c)
             return True
+
+    def delete_chats(self, chat_ids, delete_cli_sessions=False):
+        """Delete one or more chat threads, uploads, linked traces, and optionally CLI sessions."""
+        if not isinstance(chat_ids, (list, tuple)):
+            raise ValueError("ids must be a list of chat IDs")
+        cleaned = []
+        seen = set()
+        for raw in chat_ids:
+            if not isinstance(raw, str):
+                raise ValueError("each chat id must be a string")
+            cid = raw.strip()
+            if not re.fullmatch(r"[\w-]+", cid):
+                raise ValueError(f"Invalid chat_id: {raw!r}")
+            if cid not in seen:
+                seen.add(cid)
+                cleaned.append(cid)
+        if not cleaned:
+            raise ValueError("ids must not be empty")
+
+        deleted = []
+        missing = []
+        uploads_removed = 0
+        traces_deleted = 0
+        agy_ids = []
+        seen_agy = set()
+        deleted_current = False
+
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Can't delete threads while AIs are replying.")
+            current_id = self.chat.id
+            current_panel = self.chat.panel
+            trace_ids = []
+            seen_traces = set()
+            for cid in cleaned:
+                if cid == current_id:
+                    deleted_current = True
+                    mem_art = extract_chat_artifacts({"messages": self.chat.messages})
+                    for ref in mem_art["cli_sessions"]:
+                        if ref.get("cli") == "agy" and ref.get("id") not in seen_agy:
+                            seen_agy.add(ref["id"])
+                            agy_ids.append(ref["id"])
+                    for tid in mem_art["trace_ids"]:
+                        if tid not in seen_traces:
+                            seen_traces.add(tid)
+                            trace_ids.append(tid)
+                res = delete_chat(cid)
+                if res["deleted"] or cid == current_id:
+                    deleted.append(cid)
+                else:
+                    missing.append(cid)
+                if res["uploads_removed"]:
+                    uploads_removed += 1
+                for ref in res["cli_sessions"]:
+                    if ref.get("cli") == "agy" and ref.get("id") not in seen_agy:
+                        seen_agy.add(ref["id"])
+                        agy_ids.append(ref["id"])
+                for tid in res["trace_ids"]:
+                    if tid not in seen_traces:
+                        seen_traces.add(tid)
+                        trace_ids.append(tid)
+
+            traces_dir = getattr(config, "TRACES_DIR", config.APP_DIR / "traces")
+            for tid in trace_ids:
+                if re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", tid) and ".." not in tid:
+                    tp = traces_dir / f"{tid}.json"
+                    try:
+                        if tp.exists():
+                            tp.unlink(missing_ok=True)
+                            traces_deleted += 1
+                    except OSError:
+                        pass
+
+            if deleted_current:
+                next_chat = None
+                for item in list_chats():
+                    candidate = Chat.load(item["id"])
+                    if candidate:
+                        next_chat = candidate
+                        break
+                if next_chat is None:
+                    next_chat = Chat(panel=current_panel)
+                else:
+                    next_chat.recover_interrupted_retry()
+                self.set_current(next_chat)
+            new_current = self.chat.id
+            agy_bin = resolve_bin("gemini", self.cfg) if delete_cli_sessions and agy_ids else None
+
+        agy_res = {"attempted": 0, "deleted": 0, "ok": True, "error": "", "ids": []}
+        if delete_cli_sessions and agy_ids:
+            from aigc.adapters.gemini import delete_agy_conversations
+            agy_res = delete_agy_conversations(agy_ids, binp=agy_bin)
+
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "missing": missing,
+            "uploads_removed": uploads_removed,
+            "traces_deleted": traces_deleted,
+            "current": new_current,
+            "switched": deleted_current,
+            "cli_cleanup": {
+                "requested": bool(delete_cli_sessions),
+                "agy": agy_res,
+                "ephemeral_clis": ["codex", "claude", "pi"],
+            },
+        }
 
     def export_md(self, chat_id):
         c = Chat.load(chat_id) if chat_id and chat_id != self.chat.id else self.chat
