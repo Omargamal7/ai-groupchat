@@ -1057,7 +1057,7 @@ function renderPicker(){
     };
   } else if (rem){ rem.hidden = true; }
 }
-function openAddSeatDialog(){
+function openAddSeatDialog(onDone){
   if (busy){ toast("Stop the active turn before adding a seat."); return; }
   openDlg("Add CLI seat", '<div class="field"><label>Base CLI</label><select id="seatBase"><option value="gpt">GPT (Codex)</option><option value="gemini">Gemini (Antigravity)</option><option value="claude">Claude (Claude Code)</option></select></div><div class="field"><label>Seat name</label><input id="seatName" type="text" placeholder="e.g. GPT Architect, Gemini Lead"></div><div class="field"><label>Model (optional)</label><select id="seatModel"></select></div><div class="field"><label>Effort (optional)</label><select id="seatEffort"></select></div><div class="field"><label>Role instructions (optional)</label><textarea id="seatRole" rows="3" placeholder="e.g. Review architecture and catch edge cases"></textarea></div><label class="switch"><input id="seatLeader" type="checkbox"> Set as Team Leader</label><button class="send" id="seatCreate">Add seat</button>');
   function fillModels(){
@@ -1082,7 +1082,7 @@ function openAddSeatDialog(){
       });
       CFG = await api("GET", "/api/config"); syncAgentNames();
       if (d.panel){ PANEL = d.panel; renderLineup(); }
-      closeDlg(); toast("Added " + d.seat.name);
+      closeDlg(); toast("Added " + d.seat.name); if (typeof onDone === "function") onDone();
     }catch(e){ toast(e.message); if ($("seatCreate")) $("seatCreate").disabled = false; }
   };
 }
@@ -1624,18 +1624,21 @@ function openModelCatalog(initial){
 }
 function conversationDialog(isNew){
   if (!PANEL || busy) return;
-  const ids=PANEL.order.slice(), current=PANEL.team||{};
-  const freeIds=ids.filter(a=>isFree(a)&&profileOf(a).found);
+  let ids=PANEL.order.slice(), current=PANEL.team||{};
+  const freeIds=()=>ids.filter(a=>isFree(a)&&profileOf(a).found);
+  const nativeIds=()=>ids.filter(a=>!!baseCli(a));
   let freeOnly=false;
   const active=ids.filter(a=>PANEL.agents[a].enabled);
   let selected=isNew?[active[0]||ids[0]]:active.slice();
+  let leader=isNew?"":(PANEL.leader||"");
+  let autoLeader=nativeIds()[0]||"gemini", autoTask="", autoMode="direct", submitting=false;
   let chosen=isNew?"single":PANEL.conversation_mode==="team"?"team":selected.length===1?"single":"group";
   let roles={orchestrator:current.orchestrator||ids[0],coordinator:current.coordinator||ids[1]||ids[0],
              executors:(current.executors||[]).length?current.executors.slice():[ids[2]||ids[0]],
              verifier:current.verifier||"",policy:current.policy||"adaptive",instructions:{...(current.instructions||{})}};
   const providerOf=a=>(((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a)||{}).provider||"";
   const groups=(render,select=false)=>{
-    const shown=freeOnly?freeIds:ids;
+    const shown=freeOnly?freeIds():ids;
     const names=[...new Set(shown.map(providerOf).filter(Boolean))];
     return shown.filter(a=>!providerOf(a)).map(render).join("")+names.map(name=>
       (select?'<optgroup label="'+esc(name)+'">':'<div class="sec">'+esc(name)+'</div>')+
@@ -1644,40 +1647,68 @@ function conversationDialog(isNew){
   const options=(value,empty=false)=>(empty?'<option value="">None</option>':"")+groups(a=>'<option value="'+esc(a)+'"'+(a===value?" selected":"")+'>'+esc(taggedName(a))+'</option>',true);
   openDlg(isNew?"New conversation":"Conversation mode",'<div id="convSetup"></div>');
   function render(){
-    const box=$("convSetup");
-    box.innerHTML='<div class="conv-modes">'+[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants"],["team","Orchestrated workspace","Plan, delegate, synthesize"]].map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div>'+(freeIds.length?'<label class="switch"><input id="convFreeOnly" type="checkbox" '+(freeOnly?'checked':'')+'> Free-only preset</label>':'')+'<div id="convFields"></div><button class="send" id="convSave">'+(isNew?"Start conversation":"Apply mode")+'</button>';
-    box.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{chosen=b.dataset.mode;if(chosen==="single") selected=[selected[0]||ids[0]];render();});
+    const box=$("convSetup"), fIds=freeIds(), nIds=nativeIds();
+    const modes=[["single","Individual chat","One agent"],["group","AI Group Chat","Choose participants & leader"],["team","Orchestrated workspace","Plan, delegate, synthesize"]];
+    if(isNew)modes.push(["auto","Leader auto-team","Leader creates its team for the job"]);
+    box.innerHTML='<div class="conv-modes">'+modes.map(([v,n,d])=>'<button type="button" class="conv-choice '+(v===chosen?"chosen":"")+'" data-mode="'+v+'"><strong>'+n+'</strong><small>'+d+'</small></button>').join("")+'</div>'+(chosen!=="auto"&&fIds.length?'<label class="switch"><input id="convFreeOnly" type="checkbox" '+(freeOnly?'checked':'')+'> Free-only preset</label>':'')+'<div id="convFields"></div><button class="send" id="convSave">'+(chosen==="auto"?"Let Leader build team":(isNew?"Start conversation":"Apply mode"))+'</button>';
+    box.querySelectorAll("[data-mode]").forEach(b=>{b.disabled=submitting;b.onclick=()=>{if(submitting)return;chosen=b.dataset.mode;if(chosen==="single"){selected=[selected[0]||ids[0]];leader="";}else if(leader&&!selected.includes(leader))leader="";render();};});
     if($("convFreeOnly"))$("convFreeOnly").onchange=e=>{
       freeOnly=e.target.checked;
       if(freeOnly){
-        selected=selected.filter(a=>freeIds.includes(a));
-        if(!selected.length)selected=[freeIds[0]];
-        if(chosen==="group"&&selected.length<2&&freeIds.length>1)selected=freeIds.slice(0,2);
-        if(!freeIds.includes(roles.orchestrator))roles.orchestrator=freeIds[0];
-        if(!freeIds.includes(roles.coordinator))roles.coordinator=freeIds[1]||freeIds[0];
-        roles.executors=roles.executors.filter(a=>freeIds.includes(a));
-        if(!roles.executors.length)roles.executors=[freeIds[2]||freeIds[0]];
+        selected=selected.filter(a=>fIds.includes(a));
+        if(!selected.length)selected=[fIds[0]];
+        if(chosen==="group"&&selected.length<2&&fIds.length>1)selected=fIds.slice(0,2);
+        if(!fIds.includes(roles.orchestrator))roles.orchestrator=fIds[0];
+        if(!fIds.includes(roles.coordinator))roles.coordinator=fIds[1]||fIds[0];
+        roles.executors=roles.executors.filter(a=>fIds.includes(a));
+        if(!roles.executors.length)roles.executors=[fIds[2]||fIds[0]];
         roles.verifier="";
+        if(leader&&!selected.includes(leader))leader="";
       }render();
     };
     const fields=$("convFields");
-    if(chosen!=="team"){
-      fields.innerHTML='<div class="sec">Participants</div>'+groups(a=>'<label class="switch"><input type="'+(chosen==="single"?"radio":"checkbox")+'" name="convAgent" value="'+esc(a)+'" '+(selected.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>');
-      fields.querySelectorAll("input").forEach(el=>el.onchange=()=>{selected=chosen==="single"?[el.value]:ids.filter(a=>[...fields.querySelectorAll("input:checked")].some(x=>x.value===a));});
+    if(chosen==="auto"){
+      fields.innerHTML='<div class="field"><label>Team Leader (chooses &amp; creates seats)</label><select id="autoLeader">'+nIds.map(a=>'<option value="'+esc(a)+'"'+(a===autoLeader?' selected':'')+'>'+esc(NAMES[a]||a)+'</option>').join("")+'</select></div><div class="field"><label>Job / task description</label><textarea id="autoTask" rows="4" maxlength="4000" placeholder="Describe the job — the leader will choose and create specialist CLI seats for it…">'+esc(autoTask)+'</textarea></div><div class="field"><label>Workspace mode</label><select id="autoMode"><option value="direct"'+(autoMode==="direct"?" selected":"")+'>AI Group Chat (Leader speaks first)</option><option value="team"'+(autoMode==="team"?" selected":"")+'>Orchestrated workspace (Leader delegates)</option></select></div><p class="hint">Calls the selected Leader once to propose 1–4 specialist seats from GPT, Gemini, and Claude, creates them automatically, and opens the new thread.</p>';
+      $("autoLeader").onchange=e=>autoLeader=e.target.value;
+      $("autoTask").oninput=e=>autoTask=e.target.value;
+      $("autoMode").onchange=e=>autoMode=e.target.value;
+    }else if(chosen!=="team"){
+      const leadHtml=chosen==="group"?'<div class="field"><label>Leader (optional · speaks first)</label><select id="convLeader"><option value="">None (equal group)</option>'+selected.map(a=>'<option value="'+esc(a)+'"'+(a===leader?' selected':'')+'>'+esc(taggedName(a))+'</option>').join("")+'</select></div>':"";
+      fields.innerHTML='<div style="display:flex;align-items:center;justify-content:space-between"><div class="sec">Participants</div><button type="button" class="mini" id="convAddSeat">+ Add CLI seat</button></div>'+groups(a=>'<label class="switch"><input type="'+(chosen==="single"?"radio":"checkbox")+'" name="convAgent" value="'+esc(a)+'" '+(selected.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>')+leadHtml;
+      $("convAddSeat").onclick=()=>openAddSeatDialog(()=>conversationDialog(isNew));
+      fields.querySelectorAll("input").forEach(el=>el.onchange=()=>{selected=chosen==="single"?[el.value]:ids.filter(a=>[...fields.querySelectorAll("input:checked")].some(x=>x.value===a));if(leader&&!selected.includes(leader))leader="";if(chosen==="group")render();});
+      if($("convLeader"))$("convLeader").onchange=e=>leader=e.target.value;
     }else{
-      fields.innerHTML='<div class="field"><label>Orchestrator</label><select id="cvOrch">'+options(roles.orchestrator)+'</select></div><div class="field"><label>Coordinator</label><select id="cvCoord">'+options(roles.coordinator)+'</select></div><div class="sec">Executors</div>'+groups(a=>'<label class="switch"><input type="checkbox" name="cvExec" value="'+esc(a)+'" '+(roles.executors.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>')+'<div class="field"><label>Independent verifier (optional)</label><select id="cvVerify">'+(freeOnly?'<option value="">None - independent identity unverified</option>':options(roles.verifier,true))+'</select></div><div class="field"><label>Execution policy</label><select id="cvPolicy"><option value="adaptive">Adaptive</option><option value="always">Always delegate</option></select></div><details><summary>Role instructions</summary>'+["orchestrator","coordinator","executor","verifier"].map(k=>'<div class="field"><label>'+k+'</label><textarea rows="3" maxlength="2000" data-role="'+k+'" placeholder="Use default role instructions">'+esc(roles.instructions[k]||"")+'</textarea></div>').join("")+'</details><p class="hint">Text-only preview. Up to three tasks, seven calls. No automatic agent fallback. Each selected route may consume its own quota.</p>';
+      fields.innerHTML='<div style="display:flex;align-items:center;justify-content:space-between"><div class="sec">Team roles</div><button type="button" class="mini" id="convAddSeat">+ Add CLI seat</button></div><div class="field"><label>Orchestrator / Leader</label><select id="cvOrch">'+options(roles.orchestrator)+'</select></div><div class="field"><label>Coordinator</label><select id="cvCoord">'+options(roles.coordinator)+'</select></div><div class="sec">Executors</div>'+groups(a=>'<label class="switch"><input type="checkbox" name="cvExec" value="'+esc(a)+'" '+(roles.executors.includes(a)?"checked":"")+'> '+esc(taggedName(a))+'</label>')+'<div class="field"><label>Independent verifier (optional)</label><select id="cvVerify">'+(freeOnly?'<option value="">None - independent identity unverified</option>':options(roles.verifier,true))+'</select></div><div class="field"><label>Execution policy</label><select id="cvPolicy"><option value="adaptive">Adaptive</option><option value="always">Always delegate</option></select></div><details><summary>Role instructions</summary>'+["orchestrator","coordinator","executor","verifier"].map(k=>'<div class="field"><label>'+k+'</label><textarea rows="3" maxlength="2000" data-role="'+k+'" placeholder="Use default role instructions">'+esc(roles.instructions[k]||"")+'</textarea></div>').join("")+'</details><p class="hint">Text-only preview. Up to three tasks, seven calls. No automatic agent fallback. Each selected route may consume its own quota.</p>';
+      $("convAddSeat").onclick=()=>openAddSeatDialog(()=>conversationDialog(isNew));
       $("cvPolicy").value=roles.policy;
       for(const [id,k] of [["cvOrch","orchestrator"],["cvCoord","coordinator"],["cvVerify","verifier"],["cvPolicy","policy"]]) $(id).onchange=e=>roles[k]=e.target.value;
       fields.querySelectorAll("[name=cvExec]").forEach(el=>el.onchange=()=>roles.executors=[...fields.querySelectorAll("[name=cvExec]:checked")].map(x=>x.value));
       fields.querySelectorAll("[data-role]").forEach(el=>el.oninput=()=>{if(el.value.trim())roles.instructions[el.dataset.role]=el.value;else delete roles.instructions[el.dataset.role];});
     }
     $("convSave").onclick=async()=>{
+      if(chosen==="auto"){
+        if(!autoTask.trim()){toast("Describe the job or task first.");return;}
+        submitting=true;box.querySelectorAll("[data-mode]").forEach(b=>b.disabled=true);$("convSave").disabled=true;$("convSave").textContent="Leader building team…";
+        try{
+          const d=await api("POST","/api/team/auto-compose",{leader:autoLeader,task:autoTask.trim(),conversation_mode:autoMode});
+          CFG=await api("GET","/api/config");syncAgentNames();
+          if(d.panel){PANEL=d.panel;renderLineup();}
+          closeDlg();closeSheet();closeWorkspace();kick();
+          toast("Team created by "+(NAMES[d.leader]||d.leader));
+        }catch(e){submitting=false;box.querySelectorAll("[data-mode]").forEach(b=>b.disabled=false);toast(e.message);if(chosen==="auto"&&$("convSave")){$("convSave").disabled=false;$("convSave").textContent="Let Leader build team";}}
+        return;
+      }
       const participants=chosen==="team"?[...new Set([roles.orchestrator,roles.coordinator,...roles.executors,roles.verifier].filter(Boolean))]:selected;
       if(!participants.length||(chosen==="group"&&participants.length<2)||(chosen==="team"&&!roles.executors.length)){toast("Choose the required participants.");return;}
-      if(freeOnly&&participants.some(a=>!freeIds.includes(a))){toast("Free-only preset requires free participants.");return;}
+      if(freeOnly&&participants.some(a=>!fIds.includes(a))){toast("Free-only preset requires free participants.");return;}
       $("convSave").disabled=true;
       try{
-        const d=await api("POST",isNew?"/api/new":"/api/panel",{conversation_mode:chosen==="team"?"team":"direct",participants,team:roles});
+        const payload={conversation_mode:chosen==="team"?"team":"direct",participants,team:roles};
+        if(chosen==="group")payload.leader=leader||"";
+        else if(chosen==="team")payload.leader=roles.orchestrator||"";
+        else payload.leader="";
+        const d=await api("POST",isNew?"/api/new":"/api/panel",payload);
         if(d.panel){PANEL=d.panel;renderLineup();} closeDlg();closeSheet();closeWorkspace();kick();
       }catch(e){toast(e.message);if($("convSave"))$("convSave").disabled=false;}
     };

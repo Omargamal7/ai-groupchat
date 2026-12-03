@@ -109,3 +109,56 @@ class MultiSeatHttpTests(_ServerTestBase):
     def test_add_seat_rejects_invalid_base(self):
         st, _, _ = self._api_post("/api/seats/add", {"base": "unknown"}, token=self.token)
         self.assertEqual(st, 400)
+
+    def test_new_conversation_accepts_leader(self):
+        st, _, res = self._api_post("/api/new", {
+            "conversation_mode": "direct",
+            "participants": ["gpt", "gemini"],
+            "leader": "gemini",
+        }, token=self.token)
+        self.assertEqual(st, 200, res)
+        self.assertEqual(self.app.chat.panel.get("leader"), "gemini")
+
+    def test_leader_auto_compose_creates_specialist_team_and_new_chat(self):
+        plan_json = (
+            '{"rationale":"Split architecture and verification across GPT and Claude.",'
+            '"seats":['
+            '{"base":"gpt","name":"GPT Builder","role":"Write the Python pipeline"},'
+            '{"base":"claude","name":"Claude Reviewer","role":"Review edge cases and tests"}'
+            ']}'
+        )
+        def fake_leader(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            return {"ok": True, "text": plan_json, "meta": {}}
+
+        with patch("aigc.chat.app.resolve_bin", return_value="/usr/bin/fake"), \
+             patch.dict("aigc.adapters.catalog.RUNNERS", {"gemini": fake_leader}):
+            st, _, res = self._api_post("/api/team/auto-compose", {
+                "leader": "gemini",
+                "task": "Build and verify an Arabic OCR pipeline",
+                "conversation_mode": "team",
+            }, token=self.token)
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["leader"], "gemini")
+        self.assertEqual(len(res["seats"]), 2)
+        self.assertEqual(self.app.chat.panel.get("leader"), "gemini")
+        self.assertEqual(self.app.chat.panel.get("conversation_mode"), "team")
+        self.assertEqual(self.app.chat.panel["team"]["orchestrator"], "gemini")
+        self.assertIn("Arabic OCR pipeline", self.app.chat.goal)
+        self.assertTrue(any(m["kind"] == "system" and "GPT Builder" in m["text"] for m in self.app.chat.messages))
+
+    def test_leader_auto_compose_rejects_bad_json_without_mutating_seats(self):
+        def bad_leader(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            return {"ok": True, "text": "not json at all", "meta": {}}
+
+        before_seats = dict(self.app.cfg.get("seats") or {})
+        before_chat = self.app.chat.id
+        with patch("aigc.chat.app.resolve_bin", return_value="/usr/bin/fake"), \
+             patch.dict("aigc.adapters.catalog.RUNNERS", {"gemini": bad_leader}):
+            st, _, _ = self._api_post("/api/team/auto-compose", {
+                "leader": "gemini",
+                "task": "Build something",
+            }, token=self.token)
+        self.assertEqual(st, 400)
+        self.assertEqual(self.app.cfg.get("seats") or {}, before_seats)
+        self.assertEqual(self.app.chat.id, before_chat)

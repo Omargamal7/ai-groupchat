@@ -142,6 +142,16 @@ class App:
         p["team"] = clean_team(body.get("team", p.get("team")), ids)
         for a in ids:
             p["agents"][a]["enabled"] = a in chosen
+        if "leader" in body:
+            leader = str(body.get("leader") or "").strip()
+            if not leader:
+                p.pop("leader", None)
+            elif leader in chosen:
+                p["leader"] = leader
+            else:
+                raise RuntimeError("Selected leader must be one of the enabled participants.")
+        if p.get("leader") not in chosen:
+            p.pop("leader", None)
         if mode == "team":
             try:
                 validate_team(p["team"], chosen, self._team_family)
@@ -887,6 +897,159 @@ class App:
                 self.chat.panel = old_panel
                 raise
             return self.chat.panel
+
+    def auto_compose_team(self, body):
+        """Ask the chosen Leader CLI to design and create a specialist team for a task."""
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("Stop the current turn before auto-composing a team.")
+            leader = str(body.get("leader") or "").strip()
+            base = config.base_cli(leader)
+            if not base or (leader not in config.AGENT_IDS and leader not in (self.cfg.get("seats") or {})):
+                raise ValueError("Choose an existing native CLI or seat as Leader.")
+            task = str(body.get("task") or "").strip()
+            if not task or len(task) > 4000:
+                raise ValueError("Describe the job or task (1 to 4000 characters).")
+            conv_mode = "team" if body.get("conversation_mode") == "team" else "direct"
+            binp = resolve_bin(base, self.cfg)
+            if not binp:
+                raise ValueError(f"`{config.AGENT_META[base]['cli']}` not found on PATH.")
+            panel_snap = copy.deepcopy(self.chat.panel)
+            sel = dict(panel_snap["agents"].get(leader, {"model": "", "effort": "", "mode": "normal", "web": False}),
+                       mode="normal", web=False, full=False, full_web=False)
+            self._claim()
+            self.job = f"Leader ({self._agent_meta().get(leader, {}).get('name', leader)}) building team"
+
+        rules = (
+            "You are a Team Leader assembling specialist AI CLI seats for a specific job.\n"
+            "Available base CLIs: gpt (Codex), gemini (Antigravity), claude (Claude Code).\n"
+            "Return ONLY one valid JSON object (no prose outside JSON) with this exact shape:\n"
+            '{"rationale":"1-sentence reason for this lineup",'
+            '"seats":[{"base":"gpt|gemini|claude","name":"Short Seat Name","role":"Specific role instructions (1-2 sentences)"}]}\n'
+            "Include 1 to 4 specialist seats tailored to the job (do not include yourself as a duplicate seat)."
+        )
+        prompt = f"Job / Task:\n{task}\n\nReturn the JSON team plan now."
+        try:
+            res = catalog.RUNNERS[base](
+                self.runner, binp, sel, config.WORK_DIR, rules, prompt,
+                min(int(self.cfg.get("timeout_sec") or 120), 120),
+                QuietDraft(), {"images": [], "dirs": []},
+            )
+            if not res.get("ok"):
+                raise ValueError(f"Leader could not propose a team: {res.get('error') or 'no output'}")
+            from aigc.chat.team import parse_obj
+            raw_text = (res.get("text") or "").strip()
+            try:
+                plan = parse_obj(raw_text)
+            except ValueError:
+                # Try extracting a JSON object if the model wrapped it with brief text
+                m = re.search(r"\{[\s\S]*\}", raw_text)
+                if not m:
+                    raise ValueError("Leader did not return a valid JSON team plan.")
+                plan = parse_obj(m.group(0))
+            raw_seats = plan.get("seats")
+            if not isinstance(raw_seats, list) or not raw_seats:
+                raise ValueError("Leader returned no specialist seats.")
+            rationale = str(plan.get("rationale") or "").strip()[:400]
+            validated = []
+            for item in raw_seats[:4]:
+                if not isinstance(item, dict):
+                    continue
+                sb = str(item.get("base") or "").strip().lower()
+                if sb not in config.AGENT_IDS:
+                    continue
+                sname = str(item.get("name") or "").strip()[:80]
+                srole = str(item.get("role") or "").strip()[:1000]
+                if not sname:
+                    sname = f"{config.AGENT_META[sb]['name']} Specialist"
+                validated.append({"base": sb, "name": sname, "role": srole})
+            if not validated:
+                raise ValueError("Leader returned no valid seats (base must be gpt, gemini, or claude).")
+
+            with self.state_lock:
+                if self.runner.cancel.is_set():
+                    raise RuntimeError("Auto-compose cancelled.")
+                old_seats = copy.deepcopy(self.cfg.get("seats") or {})
+                seats = copy.deepcopy(old_seats)
+                created = []
+                seen_ids = {leader}
+                for item in validated:
+                    existing_id = next(
+                        (k for k, v in seats.items() if v["base"] == item["base"] and v["name"].lower() == item["name"].lower()),
+                        None,
+                    )
+                    if existing_id:
+                        if existing_id in seen_ids:
+                            continue
+                        seats[existing_id] = dict(seats[existing_id], role=item["role"] or seats[existing_id].get("role", ""))
+                        seen_ids.add(existing_id)
+                        created.append(dict(seats[existing_id], id=existing_id))
+                    else:
+                        if len(seats) >= 64:
+                            break
+                        slug = re.sub(r"[^a-z0-9]+", "-", item["name"].lower()).strip("-")[:20]
+                        cand = f"seat-{item['base']}-{slug}" if slug else ""
+                        if not cand or cand in seats or cand in seen_ids or not config.is_seat_agent(cand):
+                            n = 1
+                            while f"seat-{item['base']}-{n}" in seats or f"seat-{item['base']}-{n}" in seen_ids:
+                                n += 1
+                            cand = f"seat-{item['base']}-{n}"
+                        seats[cand] = {
+                            "base": item["base"],
+                            "name": item["name"],
+                            "model": "",
+                            "effort": "",
+                            "mode": "normal",
+                            "role": item["role"],
+                        }
+                        seen_ids.add(cand)
+                        created.append(dict(seats[cand], id=cand))
+                if not created:
+                    raise ValueError("Could not allocate specialist seats (64-seat limit reached or duplicates skipped).")
+                seat_ids = [c["id"] for c in created]
+                participants = [leader] + seat_ids
+                team_cfg = {
+                    "orchestrator": leader,
+                    "coordinator": leader,
+                    "executors": seat_ids,
+                    "verifier": "",
+                    "policy": "adaptive",
+                }
+                self.cfg["seats"] = seats
+                try:
+                    c = Chat()
+                    c.goal = config.clean_brief(task)
+                    c.panel = self._configure_conversation(c.panel, {
+                        "conversation_mode": conv_mode,
+                        "participants": participants,
+                        "leader": leader,
+                        "team": team_cfg,
+                    })
+                    meta_now = self._agent_meta()
+                    lead_name = meta_now.get(leader, {}).get("name", leader)
+                    lines = [f"Leader {lead_name} assembled {len(created)} specialist seat(s) for this task:"]
+                    if rationale:
+                        lines.append(rationale)
+                    for c_seat in created:
+                        lines.append(f"- {c_seat['name']} ({c_seat['base'].upper()}): {c_seat['role'] or 'Specialist'}")
+                    c.add("system", "\n".join(lines), kind="system")
+                    self.save_cfg()
+                    c.save()
+                    self.set_current(c)
+                except Exception:
+                    self.cfg["seats"] = old_seats
+                    raise
+                return {
+                    "ok": True,
+                    "chat_id": c.id,
+                    "leader": leader,
+                    "rationale": rationale,
+                    "seats": created,
+                    "panel": c.panel,
+                    "meta": meta_now,
+                }
+        finally:
+            self._release_job()
 
     def add_seat(self, body):
         """Add a custom CLI seat backed by gpt, gemini, or claude."""
