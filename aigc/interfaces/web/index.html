@@ -344,6 +344,7 @@ footer{flex:none;padding-top:8px}
       <button class="clip" id="clipBtn" title="Attach images, PDFs or text files (you can also paste or drop them)">+</button>
       <input type="file" id="fileIn" multiple hidden>
       <textarea id="input" rows="1" placeholder="Message the group…"></textarea>
+      <button class="ghost" id="skipBtn" style="display:none" title="Skip the current AI turn and move to the next one">Skip</button>
       <button class="ghost stop" id="stopBtn" style="display:none">Stop</button>
       <button class="send" id="sendBtn">Send</button>
     </div>
@@ -367,7 +368,6 @@ footer{flex:none;padding-top:8px}
       <details class="workspace-context"><summary class="sec">Thread context</summary>
       <div class="brief" id="brief"><div class="wrap">
   <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
-  <div class="bl"><label for="steerIn">Steering</label><input id="steerIn" maxlength="1000" placeholder="How the AIs should behave or coordinate right now (optional)" enterkeyhint="done"><button id="steerSave">Save</button><button id="steerClear">Clear</button></div>
 </div></div></details>
 
       <div class="sec">Team actions</div>
@@ -612,7 +612,7 @@ function addMsg(m){
   if (m.kind === "system" || m.kind === "files"){ const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq; d.textContent=m.text; list.appendChild(d); return; }
   if (m.kind === "pass"){
     const d=document.createElement("div"); d.className="note"; d.dataset.seq=m.seq;
-    d.textContent=(NAMES[m.role]||m.role)+(meta.retrying ? " is answering again…" : " had nothing to add.");
+    d.textContent=(NAMES[m.role]||m.role)+(meta.retrying ? " is answering again…" : meta.skipped ? " was skipped." : " had nothing to add.");
     if (!meta.retrying){ const r=document.createElement("button"); r.textContent="retry"; r.title="Ask "+(NAMES[m.role]||m.role)+" again"; r.onclick=()=>openRetry(m); d.appendChild(r); }
     list.appendChild(d); return;
   }
@@ -867,6 +867,7 @@ function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
 function setBusy(b){
   const wasBusy = busy;
   busy = b;
+  $("skipBtn").style.display = b ? "" : "none";
   $("stopBtn").style.display = b ? "" : "none";
   $("freeOnly").disabled = b || !!(PANEL && (PANEL.full || PANEL.conversation_mode === "team"));
   $("conversationModeBtn").disabled = b;
@@ -1007,35 +1008,33 @@ function renderLineup(){
   $("input").placeholder = teamMode ? "Ask the orchestrator…" : "Message " + (PANEL.order.filter(a=>PANEL.agents[a].enabled).map(a=>NAMES[a]).join(", ") || "nobody (turn someone on)") + "…";
   $("modeHint").textContent = (CFG && CFG.mode === "parallel") ? (PANEL.order.some(a=>/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled) ? "Sequential (ACP)" : "Parallel") : "Sequential";
 }
-/* ---------- Goal / Steering (per thread) ---------- */
-let BRIEF = {goal:"", steering:""}, BRIEF_CHAT = null;
-const BRIEF_IN = {goal:"goalIn", steering:"steerIn"};
+/* ---------- Goal (per thread) ---------- */
+let BRIEF = {goal:""}, BRIEF_CHAT = null;
+const BRIEF_IN = {goal:"goalIn"};
 function briefButtons(k){
-  const el = $(BRIEF_IN[k]), dirty = el.value.trim() !== (BRIEF[k] || "");
+  const el = $(BRIEF_IN[k]); if (!el) return;
+  const dirty = el.value.trim() !== (BRIEF[k] || "");
   el.classList.toggle("dirty", dirty);
-  $(k === "goal" ? "goalSave" : "steerSave").disabled = !dirty;
-  $(k === "goal" ? "goalClear" : "steerClear").disabled = !el.value && !BRIEF[k];
+  $("goalSave").disabled = !dirty;
+  $("goalClear").disabled = !el.value && !BRIEF[k];
 }
 function renderBrief(s){
   const newChat = s.chat_id !== BRIEF_CHAT;
   BRIEF_CHAT = s.chat_id;
-  for (const k of ["goal","steering"]){
-    const el = $(BRIEF_IN[k]), val = s[k] || "";
-    // keep what you're typing unless the thread changed
-    if (newChat || (document.activeElement !== el && !el.classList.contains("dirty"))) el.value = val;
-    BRIEF[k] = val; briefButtons(k);
-  }
+  const el = $("goalIn"), val = s.goal || "";
+  if (el && (newChat || (document.activeElement !== el && !el.classList.contains("dirty")))) el.value = val;
+  BRIEF.goal = val; briefButtons("goal");
 }
 async function saveBrief(k, val){
-  try{ const d = await api("POST", "/api/brief", {[k]: val}); BRIEF = d; $(BRIEF_IN[k]).value = d[k]; briefButtons(k); toast(k === "goal" ? (d.goal ? "Goal saved" : "Goal cleared") : (d.steering ? "Steering saved" : "Steering cleared")); }
+  try{ const d = await api("POST", "/api/brief", {[k]: val}); BRIEF = d; $("goalIn").value = d.goal || ""; briefButtons("goal"); toast(d.goal ? "Goal saved" : "Goal cleared"); }
   catch(e){ if (e.message!=="auth") toast(e.message); }
 }
-for (const k of ["goal","steering"]){
-  const el = $(BRIEF_IN[k]);
-  el.oninput = ()=>briefButtons(k);
-  el.onkeydown = e=>{ if (e.key === "Enter"){ e.preventDefault(); saveBrief(k, el.value); } else if (e.key === "Escape"){ el.value = BRIEF[k] || ""; briefButtons(k); } };
-  $(k === "goal" ? "goalSave" : "steerSave").onclick = ()=>saveBrief(k, el.value);
-  $(k === "goal" ? "goalClear" : "steerClear").onclick = ()=>saveBrief(k, "");
+if ($("goalIn")){
+  const el = $("goalIn");
+  el.oninput = ()=>briefButtons("goal");
+  el.onkeydown = e=>{ if (e.key === "Enter"){ e.preventDefault(); saveBrief("goal", el.value); } else if (e.key === "Escape"){ el.value = BRIEF.goal || ""; briefButtons("goal"); } };
+  $("goalSave").onclick = ()=>saveBrief("goal", el.value);
+  $("goalClear").onclick = ()=>saveBrief("goal", "");
 }
 async function setPanel(patch){
   try{ const d = await api("POST", "/api/panel", patch); PANEL = d.panel; renderLineup(); if (pickAid) renderPicker(); }
@@ -2012,6 +2011,7 @@ async function init(){
   $("orchOn").onchange = e=>saveCfg({orchestration_enabled: e.target.checked});
   $("verifyPolicy").onchange = e=>saveCfg({verify_policy: e.target.value});
   renderDiscuss(); renderSum(); renderVerifyMenu();
+  $("skipBtn").onclick = async ()=>{ try{ await api("POST","/api/skip",{}); toast("Skipping current AI…"); kick(); }catch(e){} };
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
   $("workspaceBtn").onclick = ()=> $("workspaceRoot").classList.contains("open") ? closeWorkspace() : openWorkspace(); $("closeWorkspace").onclick=closeWorkspace; $("workspaceScrim").onclick=closeWorkspace;
   $("activityBtn").onclick = ()=> $("activityRoot").classList.contains("open") ? closeActivity() : openActivity(); $("closeActivity").onclick=closeActivity; $("activityScrim").onclick=closeActivity;
