@@ -81,7 +81,18 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             if tool and not full and tool not in ok_tools:
                 return f"Gemini tried to use `{tool}`, which isn't on the read-only whitelist; stopped for safety."
             if tool:
-                draft.status(f"using {tool}")
+                st_state = str(st.get("state") or "").lower()
+                st_status = "done" if st_state == "done" else ("failed" if st_state in ("error", "failed") else "running")
+                if hasattr(draft, "step"):
+                    draft.step(f"using {tool}", str(st.get("tool_input") or "")[:240], st_status)
+                else:
+                    draft.status(f"using {tool}")
+            if st.get("thought") and hasattr(draft, "think"):
+                draft.think(str(st["thought"]))
+            if st.get("thinking_delta") and hasattr(draft, "think"):
+                draft.think(str(st["thinking_delta"]))
+            if st.get("step_type") == "thought" and st.get("text_delta") and hasattr(draft, "think"):
+                draft.think(str(st["text_delta"]))
             if st.get("step_type") == "agent_response" and st.get("text_delta"):
                 draft.append(st["text_delta"])
         elif kind == "result":

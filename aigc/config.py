@@ -132,6 +132,8 @@ DEFAULT_CONFIG = {
     "summary_agent": "claude",            # who writes "Sum up"
     "memo_agent": "claude",               # who summarizes the older part of long threads ("off" = just drop it)
     "verify_policy": "auto",              # auto | manual | always
+    "default_full": False,                # global default: Full access on new threads/presets
+    "default_full_web": False,            # global default: Full network / live web on native CLIs
     "orchestration_enabled": True,        # runtime feature flag (also AIGC_ORCHESTRATION env)
     "domain_checks": [],                  # opt-in verification checks: py_compile | ast_valid | json_valid
     "token": "",
@@ -253,6 +255,8 @@ def load_config() -> dict:
             preserve_corrupt(CONFIG_PATH, raw)
     if cfg.get("verify_policy") not in VERIFY_POLICIES:
         cfg["verify_policy"] = "auto"
+    cfg["default_full"] = bool(cfg.get("default_full", False))
+    cfg["default_full_web"] = bool(cfg.get("default_full_web", False))
     cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))
     cfg["domain_checks"] = normalize_domain_checks(cfg.get("domain_checks"))
     cfg["seats"] = clean_seats(cfg.get("seats"))

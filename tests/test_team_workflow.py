@@ -85,7 +85,7 @@ class TeamWorkflowTests(_ServerTestBase):
     def test_cancellation_and_role_restrictions(self):
         self.assertEqual(self.setup_team(verifier="gpt")[0],409)
         self.assertEqual(self.setup_team()[0],200)
-        self.assertEqual(self.post("/api/panel",{"full":True})[0],409)
+        self.assertEqual(self.post("/api/panel",{"full":True})[0],200)
         self.assertEqual(self.post("/api/send",{"text":"x","attachments":["x"]})[0],409)
         self.assertFalse(self.app.start_turn("x","reply",remote=True)[0])
         started=threading.Event();release=threading.Event()

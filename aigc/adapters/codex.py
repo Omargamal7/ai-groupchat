@@ -49,10 +49,25 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             model_info["model_version"] = str(ev["model"])
         elif isinstance(ev.get("thread"), dict) and ev["thread"].get("model") and not model_info["model_version"]:
             model_info["model_version"] = str(ev["thread"]["model"])
-        if t == "item.started" and item.get("type") in config.CODEX_STATUS:
-            draft.status(config.CODEX_STATUS[item["type"]])
-        elif t == "item.completed" and item.get("type") == "agent_message" and item.get("text"):
-            draft.replace(item["text"])     # Codex sends whole messages, not token deltas
+        itype = item.get("type", "")
+        if t == "item.started" and itype in config.CODEX_STATUS:
+            detail = str(item.get("command") or item.get("query") or item.get("name") or "")[:240]
+            if hasattr(draft, "step"):
+                draft.step(config.CODEX_STATUS[itype], detail, "running")
+            else:
+                draft.status(config.CODEX_STATUS[itype])
+        elif t == "item.completed":
+            if itype == "agent_message" and item.get("text"):
+                draft.replace(item["text"])     # Codex sends whole messages, not token deltas
+            elif itype == "reasoning" and item.get("text") and hasattr(draft, "think"):
+                draft.think(str(item["text"]) + "\n")
+            elif itype in config.CODEX_STATUS and hasattr(draft, "step"):
+                detail = str(item.get("command") or item.get("query") or item.get("name") or "")[:240]
+                out_snip = str(item.get("aggregated_output") or "")[:300]
+                if out_snip:
+                    detail = (detail + "\n" + out_snip).strip()
+                st_label = "failed" if item.get("exit_code") not in (None, 0) else "done"
+                draft.step(config.CODEX_STATUS[itype], detail, st_label)
         elif t == "turn.completed" and isinstance(ev.get("usage"), dict):
             usage.update(ev["usage"])
         elif t == "turn.failed":
