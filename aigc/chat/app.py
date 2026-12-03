@@ -341,7 +341,8 @@ class App:
         def call(aid, role, rules, prompt):
             if self.runner.cancel.is_set():
                 raise InterruptedError("Team stopped.")
-            self._set_job(role.capitalize()+" · "+self._agent_meta()[aid]["name"])
+            meta_name = (self._agent_meta().get(aid) or {}).get("name") or aid
+            self._set_job(role.capitalize()+" · "+meta_name)
             remaining = int(deadline - time.monotonic())
             if remaining <= 0:
                 raise RuntimeError("Team time budget exhausted.")
@@ -353,11 +354,14 @@ class App:
                 if not r.ok:
                     raise RuntimeError("Selected ACP agent failed; no fallback.")
                 return r.text
-            binp=resolve_bin(aid,self.cfg)
+            base = config.base_cli(aid)
+            if not base:
+                raise RuntimeError(f"Unsupported team agent: {aid}")
+            binp = resolve_bin(base, self.cfg)
             if not binp:
                 raise RuntimeError("Selected native agent is unavailable; no fallback.")
-            sel=dict(panel["agents"][aid],mode="normal",full=False,web=False,full_web=False)
-            r=catalog.RUNNERS[aid](self.runner,binp,sel,config.WORK_DIR,rules,prompt,timeout,QuietDraft(),{"images":[],"dirs":[]})
+            sel = dict(panel["agents"][aid], mode="normal", full=False, web=False, full_web=False)
+            r = catalog.RUNNERS[base](self.runner, binp, sel, config.WORK_DIR, rules, prompt, timeout, QuietDraft(), {"images": [], "dirs": []})
             if not r.get("ok"):
                 raise RuntimeError("Selected native agent failed; no fallback.")
             return r.get("text","")

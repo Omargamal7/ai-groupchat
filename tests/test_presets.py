@@ -116,5 +116,36 @@ class PresetsHttpE2ETests(_ServerTestBase):
             self.app.busy = False
 
 
+
+    def test_orchestrated_team_turn_runs_custom_cli_seat_executors(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+        calls = []
+
+        def fake_gpt(_runner, _binp, sel, _cwd, _rules, prompt, _timeout, _draft, _att):
+            calls.append(("gpt", sel.get("model")))
+            if '"allowed_executors"' in prompt and '"tasks"' not in prompt:
+                return {"ok": True, "text": '{"action":"delegate","tasks":["Check repo"]}'}
+            if '"tasks"' in prompt and '"allowed_executors"' in prompt:
+                return {"ok": True, "text": '{"assignments":[{"task":0,"agent":"seat-claude-fast"}]}'}
+            return {"ok": True, "text": "Synthesized answer from Claude Fast."}
+
+        def fake_claude(_runner, _binp, sel, _cwd, _rules, _prompt, _timeout, _draft, _att):
+            calls.append(("claude", sel.get("model")))
+            return {"ok": True, "text": "Repo checked cleanly."}
+
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"),              patch.dict(cat_mod.RUNNERS, {"gpt": fake_gpt, "claude": fake_claude}):
+            st, _h, _ = self._post("/api/presets/deploy", {"id": "planner-fast-cli", "new_chat": True})
+            self.assertEqual(st, 200)
+            st_send, _hs, _ = self._post("/api/send", {"text": "Analyse repo"})
+            self.assertEqual(st_send, 200)
+            self._wait_idle(timeout=10.0)
+
+        last = self.app.chat.messages[-1]
+        self.assertEqual(last["kind"], "msg", last)
+        self.assertIn("Synthesized answer", last["text"])
+        self.assertIn(("claude", "haiku"), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

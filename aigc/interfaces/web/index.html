@@ -1832,6 +1832,7 @@ function conversationDialog(isNew){
             submitting = false;
             closeDlg(); closeWorkspace();
             CFG = await api("GET", "/api/config");
+            syncAgentNames();
             kick();
             const skipMsg = (r.skipped && r.skipped.length) ? (" (skipped unavailable: " + r.skipped.join(", ") + ")") : "";
             toast("Deployed " + (r.name || r.preset) + skipMsg);
