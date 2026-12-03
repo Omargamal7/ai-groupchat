@@ -293,6 +293,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(e)})
             except Exception:
                 return self._send(503, {"error": "Agent handshake failed; no model prompt was sent."})
+        if u.path == "/api/team/auto-compose":
+            try:
+                return self._send(200, app.auto_compose_team(body))
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
+            except OSError:
+                return self._send(503, {"error": "Could not save auto-composed team. Check storage and retry."})
         if u.path == "/api/seats/add":
             try:
                 return self._send(200, app.add_seat(body))
