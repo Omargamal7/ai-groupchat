@@ -1,6 +1,6 @@
 # Current development roadmap
 
-Updated 2026-12-02.
+Updated 2026-12-03 (baseline 1bcd7064).
 The goal is a modular, lightweight local agent workbench, not another full
 framework merged into the application. Preserve optional orchestration.
 Security and privacy tasks are handled separately; use secrets/env for any
@@ -8,35 +8,34 @@ logins or API keys.
 
 | Priority | Deliverable | Acceptance gate |
 |---|---|---|
+| **Next** | Builder → cross-vendor reviewer loop | After a builder seat produces a change, a read-only reviewer from a different vendor reviews the diff (passed inline, tools forbidden); the third vendor is tie-breaker or fallback when the reviewer fails or disagrees; findings appear in the thread with Stop/cancel honored; never auto-merges or pushes; deterministic tests with fake CLIs, no real inference |
 | P1 (Done) | Global Agent Manager | Discover installed CLIs/ACP/RPC/local endpoints on explicit scan; list version, transport, provider/model, auth status, price class and health separately; approve/register individual routes with local configuration; revoke cleanly; model catalog and Free preset work across all modes |
-| P2 | Local execution adapters | Validate Kimi login/ACP on pong; negotiate Kilo and Goose; integrate Pi RPC with tools disabled, exact model confirmation and cancellation; repair/verify Codex ACP on pong or use native RPC; support ORI, DeepSeek Harness, Gemini API and other proven transports where useful; add each adapter only with its own test gates |
+| P2 (Partly done) | Local execution adapters | Done: slices 2.0–2.3 (Pi RPC, Goose/Kilo ACP, Codex app-server RPC). Remaining: Kimi (pending `kimi login --region global` on pong), Kiro, direct OpenRouter CLI, `dsh`, Gemini API. Original gate: Validate Kimi login/ACP on pong; negotiate Kilo and Goose; integrate Pi RPC with tools disabled, exact model confirmation and cancellation; repair/verify Codex ACP on pong or use native RPC; support ORI, DeepSeek Harness, Gemini API and other proven transports where useful; add each adapter only with its own test gates |
 | P3 | Account/budget identity | Provider/account/credential-source metadata (using secrets/env for keys); actual usage and rate limits where available; separate subscription/free/API pools; durable per-thread billing policy, budget limits and explicit fallback opt-in; no same-pool double-counting or false independent-review claims |
 | P4 | Team workflow expansion | Optional coordinator/scheduler and reusable role presets; persistent sessions only when supported; validated task dependencies, bounded parallelism, cancellation and retry/correction/reverification loops; Team MCP injection only under explicit tool and workspace configuration; clean activity UI and final-answer synthesis |
 | P5 | Multi-host execution | Laptop/pong discovery, resource-aware scheduling and explicit host/route selection; lazy process startup, bounded RAM/concurrency, reconnect/cleanup; read-only status by default |
 | P6 | Verification and usability | Review relevant context/artifacts, stronger evidence and correction feedback, per-thread drafts, incremental DOM updates, accessible model/role pickers, retention/trash and controlled memory learning; evaluate via held-out fake/offline replay before changing routing priors |
 
-P1 is implemented; P2 (Local execution adapters) is the next feature.
+P1 and P2 slices 2.0–2.3 are implemented. The next feature is the
+Builder → cross-vendor reviewer loop; the remaining P2 adapters follow.
 Do not expand scope into P4–P6 before the corresponding interfaces and gates
 are ready. Use existing kernel contracts, avoid large framework imports.
 
-## P1 suggested slices
+## Review loop suggested slices
 
-1. Introduce a normalized catalog entry: stable route ID, display name, harness,
-   transport, provider, exact model ID, host, price class, capability claims,
-   observed health and last probe timestamp. Keep stable historical authors.
-2. Separate passive inventory, explicit bounded discovery, operator approval,
-   authentication status and execution. Model aliases are not account identity.
-3. Persist approvals locally using atomic files and explicit command validation
-   for custom local executables. Keep logins and API keys in secrets/env rather
-   than Git.
-4. Make the Agent Manager global: provider groups, model search, Free filter,
-   explicit route approval/revocation and direct link to conversation selection.
-   Distinguish missing, found, discovered, approved, authenticated and inference-tested.
-5. Test malformed catalogs, unknown executable IDs, revoked selections, failed
-   saves, simultaneous scan/cancel, pricing failures and absence of hidden
-   fallback. Validate the actual browser layout on mobile and desktop.
-6. Document how to add a route without editing application source; leave
-   unvalidated harnesses discovery-only until P2.
+1. Pick the reviewer from the builder's vendor: GPT → Gemini or Claude, and so on;
+   seats map to their base CLI (`config.base_cli`). Same-vendor review is never
+   reported as independent.
+2. Pass the diff inline and forbid tools. Tested manually on pong: `agy --mode plan`
+   with a diff file path hangs waiting for file-read permission, while
+   `agy --output-format text --print-timeout 120s -p "...Do NOT run any tools. $DIFF"`
+   works; run Codex reviews as `exec -s read-only --ephemeral --skip-git-repo-check`.
+3. Bound diff size, call count and time; Stop cancels the reviewer subprocess tree.
+4. Use the third vendor only on reviewer failure or an explicit disagreement.
+5. Show findings in the thread; the user decides whether to apply them. No
+   automatic fixes, merges or pushes.
+6. Tests: fake CLIs for each vendor pair, oversize diff, reviewer failure → fallback,
+   Stop mid-review, and no call when no other vendor is available.
 
 ## Operating constraints
 
