@@ -430,7 +430,8 @@ class App:
         panel = copy.deepcopy(chat.panel)
         team = panel["team"]
         activity = []
-        deadline = time.monotonic() + 600
+        cfg_timeout = max(300, int(self.cfg.get("timeout_sec") or 300))
+        deadline = time.monotonic() + max(1200, cfg_timeout * 4)
         history = [{"role": m["role"], "text":m["text"][:4000]} for m in chat.messages[:-1]
                    if m["kind"] in ("msg","summary")][-8:]
         context = {"history":history,"goal":chat.goal,"steering":chat.steering}
@@ -442,7 +443,7 @@ class App:
             remaining = int(deadline - time.monotonic())
             if remaining <= 0:
                 raise RuntimeError("Team time budget exhausted.")
-            timeout = min(180, remaining, int(self.cfg.get("timeout_sec") or 300))
+            timeout = min(remaining, cfg_timeout)
             if config.is_optional_agent(aid):
                 backend = self.agent_registry.backend(aid, self.runner.cancel)
                 r = backend.invoke(ProviderCallRequest(aid=aid,role="worker",prompt=prompt,
@@ -485,6 +486,8 @@ class App:
                             self.typing.remove(aid)
                         self.drafts.pop(aid, None)
             if not r.get("ok"):
+                if r.get("timed_out"):
+                    raise RuntimeError(f"Selected native agent failed ({meta_name}): timed out after {timeout}s")
                 detail = str(r.get("error") or "").strip()[:300]
                 raise RuntimeError(f"Selected native agent failed ({meta_name}): {detail}" if detail else f"Selected native agent failed ({meta_name}); no fallback.")
             return r.get("text","")
