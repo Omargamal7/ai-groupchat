@@ -463,10 +463,13 @@ class App:
             use_web = bool(ag_cfg.get("full_web") if use_full else ag_cfg.get("web")) if is_exec else False
             sel = dict(ag_cfg, mode=use_mode, full=use_full, web=use_web)
             cwd = config.WORK_DIR
-            if is_exec and (use_mode == "cli" or use_full) and panel.get("workdir"):
-                cand = Path(os.path.expanduser(panel["workdir"]))
-                if cand.is_dir():
-                    cwd = cand
+            if is_exec and (use_mode == "cli" or use_full):
+                if panel.get("workdir"):
+                    cand = Path(os.path.expanduser(panel["workdir"]))
+                    if cand.is_dir():
+                        cwd = cand
+                elif use_full:
+                    cwd = Path.home()
             draft = Draft(self, aid) if is_exec else QuietDraft()
             if is_exec:
                 with self.state_lock:
@@ -482,7 +485,8 @@ class App:
                             self.typing.remove(aid)
                         self.drafts.pop(aid, None)
             if not r.get("ok"):
-                raise RuntimeError("Selected native agent failed; no fallback.")
+                detail = str(r.get("error") or "").strip()[:300]
+                raise RuntimeError(f"Selected native agent failed ({meta_name}): {detail}" if detail else f"Selected native agent failed ({meta_name}); no fallback.")
             return r.get("text","")
         def record(role,aid,status,text):
             activity.append({"role":role,"agent":aid,"status":status,"text":text[:12000]})
