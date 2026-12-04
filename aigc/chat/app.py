@@ -370,16 +370,25 @@ class App:
             enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
             if not enabled:
                 return False, "Turn on at least one AI in this thread's lineup."
-            mentioned = parse_targets(text) if kind == "reply" else []
+            mentioned = []
             if kind == "reply":
-                explicit_opt = re.findall(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text, re.I)
-                if any(a.lower() not in enabled for a in explicit_opt):
+                explicit_native = []
+                broadcast = False
+                for m in config.MENTION_RE.finditer(text or ""):
+                    t = config.MENTION_ALIASES[m.group(1).lower()]
+                    if t == "all":
+                        broadcast = True
+                    elif t not in explicit_native:
+                        explicit_native.append(t)
+                explicit_opt = [
+                    a.lower()
+                    for a in re.findall(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text or "", re.I)
+                ]
+                if any(a not in enabled for a in explicit_opt):
                     return False, "The mentioned agent is unavailable or switched off."
-                mentioned += [a.lower() for a in explicit_opt]
-                if re.search(r"(?<![\w@])@(all|everyone)\b", text, re.I):
-                    mentioned = list(enabled)
-                elif any(a not in enabled for a in mentioned):
+                if any(a not in enabled for a in explicit_native):
                     return False, "The AI you mentioned is switched off in this thread."
+                mentioned = list(enabled) if broadcast else (explicit_native + explicit_opt)
             if mentioned:
                 responders = [a for a in panel["order"] if a in mentioned and panel["agents"][a]["enabled"]]
                 if not responders:
