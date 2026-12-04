@@ -18,7 +18,7 @@ route approval/revocation (`GET /api/agents`, `POST /api/agents/approve`,
 are implemented. **P2 slices 2.0–2.3 are done** (Pi RPC, Goose/Kilo ACP, Codex
 app-server RPC); the remaining P2 adapters are optional/pending.
 
-**Next feature: Builder → cross-vendor reviewer loop** (top of ROADMAP.md).
+**v1 Builder → cross-vendor reviewer loop shipped** (`aigc/verification/diff_review.py`, `POST /api/review/diff`, Workspace → Review diff): single read-only cross-vendor reviewer with automatic third-vendor fallback on failure/timeout/malformed JSON, Stop subprocess-tree cancellation, and deterministic fake-CLI tests (`tests/test_diff_review.py`).
 Do not restart P1 or P2 slices 2.0–2.3.
 
 The HTTP handler rejects incomplete JSON bodies and uploads, invalid attachment
