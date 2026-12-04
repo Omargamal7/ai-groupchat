@@ -955,12 +955,23 @@ function setBusy(b){
   if (b){ closeMenus(); if (!wasBusy && innerWidth < 900 && $("workspaceRoot").classList.contains("open")) closeWorkspace(); }
 }
 
-let lastPanelJson = "", lastQueuedSig = "";
+let lastPanelJson = "", lastQueuedSig = "", stateEtag = "";
 async function poll(){
   if (polling || document.hidden) return;
   polling = true; clearTimeout(pollTimer);
   try{
-    const s = await api("GET", "/api/state?since=" + since);
+    const headers = {"X-Token": TOKEN};
+    if (stateEtag) headers["If-None-Match"] = stateEtag;
+    const r = await fetch("/api/state?since=" + since, {method: "GET", headers});
+    if (r.status === 401){ lockScreen(); throw new Error("auth"); }
+    if (r.status === 304){
+      const streaming = Object.keys(LAST_DRAFTS || {}).length > 0;
+      if (!document.hidden) pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : busy ? 700 : 2500); else polling = false;
+      return;
+    }
+    let s = {}; try{ s = await r.json(); }catch(e){}
+    if (!r.ok) throw new Error(s.error || ("HTTP " + r.status));
+    stateEtag = r.headers.get("ETag") || "";
     if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; VERIFIABLE_SEQS = []; selectedTraceMsg = null; LAST_DRAFTS = {}; $("list").innerHTML = ""; polling = false; return poll(); }
     if (REV !== null && s.rev !== REV){      // a message changed in place (retry, vote): redraw, keep the scroll position
       const keep = $("main").scrollTop;
@@ -991,7 +1002,7 @@ async function poll(){
   polling = false;
 }
 function notifyTurnStarted(){ if (window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} } }
-function kick(){ clearTimeout(pollTimer); polling = false; poll(); }
+function kick(){ stateEtag = ""; clearTimeout(pollTimer); polling = false; poll(); }
 
 /* ---------- lineup (per thread) ---------- */
 function modelLabel(aid, id){

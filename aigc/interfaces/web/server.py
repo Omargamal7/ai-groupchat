@@ -155,7 +155,15 @@ class Handler(BaseHTTPRequestHandler):
                 since = int((q.get("since") or ["0"])[0])
             except ValueError:
                 since = 0
-            return self._send(200, app.state(since))
+            payload = json.dumps(app.state(since), ensure_ascii=False).encode("utf-8")
+            etag = '"' + hashlib.sha256(payload).hexdigest()[:16] + '"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            return self._send(200, payload, "application/json; charset=utf-8", {"ETag": etag})
         if u.path == "/api/config":
             return self._send(200, app.public_cfg())
         if u.path == "/api/agents":
@@ -443,6 +451,7 @@ class Handler(BaseHTTPRequestHandler):
                 task=str(body.get("task") or ""),
                 max_diff_bytes=body.get("max_diff_bytes") or 48_000,
                 timeout_sec=body.get("timeout_sec") or 120.0,
+                force=bool(body.get("force")),
             )
             if not ok:
                 code = int(res.get("code") or 409) if isinstance(res, dict) else 409
