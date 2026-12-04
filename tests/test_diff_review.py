@@ -201,7 +201,10 @@ class CrossVendorDiffReviewTests(unittest.TestCase):
     def test_android_wait_service_called_on_turn_start_actions(self):
         html = (Path(__file__).resolve().parents[1] / "aigc/interfaces/web/index.html").read_text("utf-8")
         self.assertIn("function notifyTurnStarted()", html)
-        self.assertGreaterEqual(html.count("notifyTurnStarted()"), 5)
+        self.assertGreaterEqual(html.count("notifyTurnStarted()"), 6)
+        self.assertIn('id="reviewDiffBtn"', html)
+        self.assertIn("function openReviewDiff()", html)
+        self.assertIn('"/api/review/diff"', html)
 
 
 if __name__ == "__main__":

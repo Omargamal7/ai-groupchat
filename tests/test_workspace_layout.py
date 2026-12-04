@@ -25,7 +25,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         path=Path(__file__).resolve().parents[1]/"aigc/interfaces/web/index.html"
         html=path.read_text()
         tree=Layout();tree.feed(html)
-        for key in ("lineup","brief","goalIn","verifyBtn","sumBtn","discussBtn","cmpBtn","kidsBtn","chats","freeOnly","setBtn"):
+        for key in ("lineup","brief","goalIn","verifyBtn","reviewDiffBtn","sumBtn","discussBtn","cmpBtn","kidsBtn","chats","freeOnly","setBtn"):
             self.assertEqual(len(tree.ids[key]),1,key)
             self.assertIn("workspaceRoot",tree.ids[key][0],key)
         for key in ("sendBtn","skipBtn","stopBtn","input","clipBtn","workspaceBtn"):

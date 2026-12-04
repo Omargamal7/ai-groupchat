@@ -412,6 +412,7 @@ footer .wrap{position:relative}
         <button class="arrow" id="verifyArrow" title="Choose verifier" aria-label="Choose verifier" aria-haspopup="menu">▾</button>
         <div class="menu" id="verifyMenu" role="menu"></div>
       </div>
+      <button class="ghost" id="reviewDiffBtn" title="Run an independent cross-vendor read-only review of the repo git diff">Review diff</button>
       <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
       <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
 
@@ -945,7 +946,7 @@ function setBusy(b){
   $("stopBtn").style.display = b ? "" : "none";
   $("freeOnly").disabled = b || !!(PANEL && (PANEL.full || PANEL.conversation_mode === "team"));
   $("conversationModeBtn").disabled = b;
-  for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","cmpBtn","newBtn"]) $(id).disabled = b;
+  for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","reviewDiffBtn","cmpBtn","newBtn"]) $(id).disabled = b;
   $("sendBtn").disabled = false;
   $("sendBtn").textContent = b ? "Queue" : "Send";
   $("sendBtn").title = b ? "Queue message to send right after the current AI finishes (keeps turn order)" : "Send message";
@@ -1453,6 +1454,42 @@ function openRetry(m){
   $("rtGo").onclick = async ()=>{
     try{ await api("POST","/api/retry",{seq:m.seq, model:$("rtModel").value, effort:$("rtEffort").value}); closeDlg(); kick(); }
     catch(e){ if (e.message!=="auth") toast(e.message); }
+  };
+}
+function openReviewDiff(){
+  if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
+  const nativeIds = ((PANEL && PANEL.order) || ["gpt","gemini","claude"]).filter(a => !!baseCli(a));
+  const defaultBuilder = (PANEL && PANEL.leader && baseCli(PANEL.leader)) ? PANEL.leader : (nativeIds[0] || "gpt");
+  const defaultDir = (PANEL && PANEL.workdir) || "";
+  const defaultTask = (BRIEF && BRIEF.goal) || "";
+  openDlg("Cross-vendor diff review",
+    '<p class="hint" style="margin:10px 0 6px">Captures tracked and untracked git changes inline and runs a read-only reviewer from a different vendor (with automatic third-vendor fallback only if the primary fails). Never auto-applies or pushes.</p>' +
+    '<div class="field"><label for="rdDir">Repository folder</label><input id="rdDir" type="text" placeholder="e.g. ~/ai-groupchat" value="'+esc(defaultDir)+'"></div>' +
+    '<div class="field"><label for="rdBuilder">Builder (reviewer will be a different vendor)</label><select id="rdBuilder">'+
+      nativeIds.map(a => '<option value="'+esc(a)+'"'+(a === defaultBuilder ? ' selected' : '')+'>'+esc(NAMES[a] || a)+'</option>').join("") +
+    '</select></div>' +
+    '<div class="field"><label for="rdTask">Focus / task context (optional)</label><input id="rdTask" type="text" maxlength="500" placeholder="Optional context for the reviewer" value="'+esc(defaultTask)+'"></div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button type="button" class="mini" id="rdCancel">Cancel</button><button type="button" class="send" id="rdGo" style="height:40px">Run review</button></div>'
+  );
+  $("rdCancel").onclick = closeDlg;
+  $("rdGo").onclick = async () => {
+    const repo_dir = ($("rdDir").value || "").trim();
+    if (!repo_dir){ toast("Enter a repository folder first."); $("rdDir").focus(); return; }
+    $("rdGo").disabled = true;
+    try{
+      const r = await api("POST", "/api/review/diff", {
+        builder: $("rdBuilder").value,
+        repo_dir,
+        task: ($("rdTask").value || "").trim(),
+      });
+      closeDlg(); closeWorkspace();
+      notifyTurnStarted();
+      toast("Started diff review with " + (NAMES[r.primary_reviewer] || r.primary_reviewer));
+      kick();
+    }catch(e){
+      if (e.message !== "auth") toast(e.message);
+      if ($("rdGo")) $("rdGo").disabled = false;
+    }
   };
 }
 function openCompare(){
@@ -2154,6 +2191,7 @@ async function init(){
   $("sumArrow").onclick = e=>{ e.stopPropagation(); renderSum(); toggleMenu("sumMenu"); };
   $("verifyBtn").onclick = ()=>verifyMessage(null, null);
   $("verifyArrow").onclick = e=>{ e.stopPropagation(); renderVerifyMenu(); toggleMenu("verifyMenu"); };
+  $("reviewDiffBtn").onclick = openReviewDiff;
   $("cmpBtn").onclick = openCompare;
   document.addEventListener("click", e=>{ if (!e.target.closest(".split")) closeMenus(); });
   $("searchBtn").onclick = openSearch; $("closeSearch").onclick = closeSearch; $("searchScrim").onclick = closeSearch;
