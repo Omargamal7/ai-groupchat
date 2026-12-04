@@ -436,6 +436,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(e)})
             except RuntimeError as e:
                 return self._send(409, {"error": str(e)})
+        if u.path == "/api/review/diff":
+            ok, res = app.start_diff_review(
+                builder=str(body.get("builder") or ""),
+                repo_dir=str(body.get("repo_dir") or ""),
+                task=str(body.get("task") or ""),
+                max_diff_bytes=body.get("max_diff_bytes") or 48_000,
+                timeout_sec=body.get("timeout_sec") or 120.0,
+            )
+            if not ok:
+                code = int(res.get("code") or 409) if isinstance(res, dict) else 409
+                err = res.get("error") if isinstance(res, dict) else str(res)
+                return self._send(code, {"ok": False, "error": err})
+            return self._send(200, res)
         if u.path == "/api/verify":
             if not config.is_orchestration_enabled(app.cfg):
                 return self._send(503, {"error": "orchestration disabled"})

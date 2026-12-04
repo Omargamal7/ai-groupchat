@@ -974,7 +974,7 @@ async function poll(){
     $("title").firstChild.nodeValue = s.title || "AI Group Chat";
     const pj = JSON.stringify(s.panel); if (pj !== lastPanelJson){ lastPanelJson = pj; PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
     renderBrief(s);
-    if (s.busy && !busy && window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} }   // Android app: "Replies ready" notification
+    if (s.busy && !busy) notifyTurnStarted();
     LAST_DRAFTS = s.drafts || {}; setDrafts(s.drafts, s.typing, s.job); renderQueued(s.queued); renderActivity(LAST_DRAFTS); setBusy(s.busy);
     if (stick) toBottom();
     if (JUMP != null){
@@ -989,6 +989,7 @@ async function poll(){
   }
   polling = false;
 }
+function notifyTurnStarted(){ if (window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} } }
 function kick(){ clearTimeout(pollTimer); polling = false; poll(); }
 
 /* ---------- lineup (per thread) ---------- */
@@ -1322,6 +1323,7 @@ async function send(){
     const r = await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id), kids: KIDS, queue: busy});
     clearComposer();
     if (r && r.queued) toast("Queued — will send right after the current AI finishes.");
+    else notifyTurnStarted();
     kick();
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
@@ -1362,7 +1364,7 @@ function renderDiscuss(){
 }
 async function discuss(rounds){
   const n = rounds === undefined ? curRounds() : rounds;
-  try{ await api("POST", "/api/discuss", {rounds: n}); if (CFG) CFG.discuss_rounds = n; renderDiscuss(); kick(); }
+  try{ await api("POST", "/api/discuss", {rounds: n}); if (CFG) CFG.discuss_rounds = n; renderDiscuss(); notifyTurnStarted(); kick(); }
   catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 function curSummarizer(){ return (CFG && CFG.summary_agent) || "claude"; }
@@ -1374,7 +1376,7 @@ function renderSum(){
 }
 async function sumUp(aid){
   const a = aid || curSummarizer();
-  try{ await api("POST", "/api/summary", {aid: a}); if (CFG) CFG.summary_agent = a; renderSum(); kick(); }
+  try{ await api("POST", "/api/summary", {aid: a}); if (CFG) CFG.summary_agent = a; renderSum(); notifyTurnStarted(); kick(); }
   catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 const VERIFY_CHOICES = [
@@ -1477,7 +1479,7 @@ function openCompare(){
   $("cmpGo").onclick = async ()=>{
     const body = {text: $("input").value.trim(), attachments: PENDING.map(f=>f.id), kids: KIDS, aid: $("cmpAi").value,
                   a: {model: $("cmpMa").value, effort: $("cmpEa").value}, b: {model: $("cmpMb").value, effort: $("cmpEb").value}};
-    try{ await api("POST", "/api/compare", body); closeDlg(); clearComposer(); kick(); }
+    try{ await api("POST", "/api/compare", body); closeDlg(); clearComposer(); notifyTurnStarted(); kick(); }
     catch(e){ if (e.message!=="auth") toast(e.message); }
   };
 }

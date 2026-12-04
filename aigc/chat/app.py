@@ -1652,6 +1652,106 @@ class App:
         finally:
             self._set_job(prev_job)
 
+    def start_diff_review(
+        self,
+        builder: str = "",
+        repo_dir: str = "",
+        task: str = "",
+        max_diff_bytes: int = 48_000,
+        timeout_sec: float = 120.0,
+    ) -> Tuple[bool, Any]:
+        """Launch an opt-in cross-vendor read-only diff review job under runner cancellation ownership."""
+        from aigc.verification.diff_review import (
+            DEFAULT_MAX_DIFF_BYTES,
+            DEFAULT_REVIEW_TIMEOUT_SEC,
+            ReviewJob,
+            default_cli_invoker,
+            pick_reviewers,
+        )
+
+        with self.state_lock:
+            if self.busy:
+                return False, {"code": 409, "error": "The AIs are still replying. Wait or press Stop."}
+            panel = self.chat.panel
+            target_dir = (repo_dir or panel.get("workdir") or "").strip()
+            if not target_dir:
+                return False, {"code": 400, "error": "Set a repository folder (workdir) before running diff review."}
+            b_aid = (builder or "").strip()
+            if not b_aid:
+                for m in reversed(self.chat.messages):
+                    if m.get("role") in config.AGENT_IDS + self._seat_ids() and m.get("kind") in ("msg", "summary"):
+                        b_aid = m["role"]
+                        break
+            if not b_aid:
+                b_aid = "gpt"
+            available = [a for a in config.AGENT_IDS if resolve_bin(a, self.cfg)]
+            reviewers = pick_reviewers(b_aid, available)
+            if not reviewers:
+                return False, {"code": 409, "error": f"No cross-vendor reviewer CLI is available for builder {b_aid}."}
+            self._claim()
+            self.job = f"Cross-vendor diff review ({reviewers[0]})"
+            chat = self.chat
+            cfg_copy = copy.deepcopy(self.cfg)
+            cap = max(512, min(200_000, int(max_diff_bytes or DEFAULT_MAX_DIFF_BYTES)))
+            tsec = max(15.0, min(600.0, float(timeout_sec or DEFAULT_REVIEW_TIMEOUT_SEC)))
+
+        job = ReviewJob(
+            builder_aid=b_aid,
+            repo_dir=target_dir,
+            available_vendors=available,
+            invoker=default_cli_invoker(cfg_copy, self.runner, Path(target_dir).expanduser()),
+            task=str(task or ""),
+            max_diff_bytes=cap,
+            timeout_sec=tsec,
+            cancel=self.runner.cancel,
+        )
+
+        def run():
+            try:
+                job.run()
+                with self.state_lock:
+                    if job.state == "completed" and job.verdict is not None:
+                        v = job.verdict
+                        vdict = v.to_dict()
+                        lines = [
+                            f"Cross-vendor diff review by **{config.AGENT_META.get(job.used_reviewer, {}).get('name', job.used_reviewer)}** "
+                            f"(builder: `{job.builder_aid}`): **{v.verdict.upper()}**",
+                        ]
+                        if job.primary_error:
+                            lines.append(f"_Primary reviewer ({job.primary_reviewer}) failed: {job.primary_error}; fell back to {job.used_reviewer}._")
+                        if job.snapshot and job.snapshot.truncated:
+                            lines.append(f"_Diff truncated to {job.snapshot.included_bytes} / {job.snapshot.total_bytes} bytes._")
+                        if v.findings:
+                            for f in v.findings:
+                                lines.append(f"- **[{f['severity']}]** `{f['location']}` — {f['issue']} (Fix: {f['fix']})")
+                        else:
+                            lines.append("No findings reported.")
+                        self._add_msg(
+                            chat,
+                            job.used_reviewer,
+                            "\n".join(lines),
+                            kind="msg",
+                            meta={
+                                "diff_review": job.to_dict(),
+                                "verification": {
+                                    "status": v.verdict,
+                                    "reviewer": job.used_reviewer,
+                                    "manifest_sha256": v.artifact_manifest_sha256,
+                                    "review": vdict,
+                                    "deterministic": {"passed": True, "summary": f"git diff snapshot ({job.snapshot.included_bytes if job.snapshot else 0} bytes)"},
+                                },
+                            },
+                        )
+                    elif job.state == "cancelled":
+                        self._add_msg(chat, "system", "Cross-vendor diff review cancelled.", kind="system", meta={"diff_review": job.to_dict()})
+                    else:
+                        self._add_msg(chat, "system", f"Cross-vendor diff review failed: {job.error}", kind="system", meta={"diff_review": job.to_dict()})
+            finally:
+                self._release_job()
+
+        threading.Thread(target=run, daemon=True).start()
+        return True, {"ok": True, "job_id": job.job_id, "primary_reviewer": reviewers[0], "fallback_reviewer": reviewers[1] if len(reviewers) > 1 else ""}
+
     def verify_message(self, seq: int, reviewer: Optional[str] = None) -> Tuple[bool, Any]:
         if not config.is_orchestration_enabled(self.cfg):
             return False, {"code": 503, "error": "orchestration disabled"}
