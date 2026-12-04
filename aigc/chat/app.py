@@ -79,7 +79,8 @@ class App:
         self.cfg = config.load_config()
         self.agent_registry = AgentRegistry(config.APP_DIR / "agents.json")
         self.runner = Runner()
-        self.bg_runner = Runner()   # background jobs (thread summaries); Stop doesn't touch them
+        self.bg_runner = Runner()
+        self.diff_review_cache = None   # background jobs (thread summaries); Stop doesn't touch them
         self.state_lock = threading.Lock()
         self.stats_lock = threading.Lock()
         self.verify_lock = threading.Lock()
@@ -1659,15 +1660,19 @@ class App:
         task: str = "",
         max_diff_bytes: int = 48_000,
         timeout_sec: float = 120.0,
+        force: bool = False,
     ) -> Tuple[bool, Any]:
         """Launch an opt-in cross-vendor read-only diff review job under runner cancellation ownership."""
         from aigc.verification.diff_review import (
             DEFAULT_MAX_DIFF_BYTES,
             DEFAULT_REVIEW_TIMEOUT_SEC,
+            ReviewCache,
             ReviewJob,
             default_cli_invoker,
             pick_reviewers,
         )
+        if self.diff_review_cache is None:
+            self.diff_review_cache = ReviewCache()
 
         with self.state_lock:
             if self.busy:
@@ -1704,6 +1709,9 @@ class App:
             max_diff_bytes=cap,
             timeout_sec=tsec,
             cancel=self.runner.cancel,
+            cache=self.diff_review_cache,
+            reviewer_model=(panel.get("agents", {}).get(reviewers[0], {}) or {}).get("model", ""),
+            force=bool(force),
         )
 
         def run():
@@ -1713,9 +1721,15 @@ class App:
                     if job.state == "completed" and job.verdict is not None:
                         v = job.verdict
                         vdict = v.to_dict()
+                        tm = job.timings
+                        timing_tag = (
+                            f"cached · {tm.get('total_ms', 0)}ms"
+                            if job.cache_hit
+                            else f"capture {tm.get('capture_ms', 0)}ms · review {tm.get('primary_ms', 0) + tm.get('fallback_ms', 0)}ms"
+                        )
                         lines = [
                             f"Cross-vendor diff review by **{config.AGENT_META.get(job.used_reviewer, {}).get('name', job.used_reviewer)}** "
-                            f"(builder: `{job.builder_aid}`): **{v.verdict.upper()}**",
+                            f"(builder: `{job.builder_aid}` · {timing_tag}): **{v.verdict.upper()}**",
                         ]
                         if job.primary_error:
                             lines.append(f"_Primary reviewer ({job.primary_reviewer}) failed: {job.primary_error}; fell back to {job.used_reviewer}._")

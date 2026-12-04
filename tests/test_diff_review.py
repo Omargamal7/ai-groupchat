@@ -13,6 +13,7 @@ import unittest
 
 from aigc.adapters.runner import Runner
 from aigc.verification.diff_review import (
+    ReviewCache,
     ReviewJob,
     capture_diff_snapshot,
     pick_reviewers,
@@ -205,6 +206,64 @@ class CrossVendorDiffReviewTests(unittest.TestCase):
         self.assertIn('id="reviewDiffBtn"', html)
         self.assertIn("function openReviewDiff()", html)
         self.assertIn('"/api/review/diff"', html)
+
+
+
+    def test_review_deduplication_cache_hit_and_goal_model_invalidation(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_repo(Path(td))
+            cache = ReviewCache()
+            calls = []
+
+            def fake_invoker(aid, prompt, timeout):
+                calls.append(aid)
+                sha = prompt.split('"artifact_manifest_sha256":"')[1].split('"')[0]
+                return True, _verdict_json(sha, verdict="approve"), ""
+
+            # 1st run populates cache and records timings
+            j1 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check edge cases", cache=cache, reviewer_model="sonnet",
+            ).run()
+            self.assertEqual(j1.state, "completed")
+            self.assertFalse(j1.cache_hit)
+            self.assertEqual(len(calls), 1)
+            self.assertGreaterEqual(j1.timings["total_ms"], 0)
+            self.assertGreaterEqual(j1.timings["capture_ms"], 0)
+
+            # 2nd identical run hits cache -> 0 additional CLI calls
+            j2 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check edge cases", cache=cache, reviewer_model="sonnet",
+            ).run()
+            self.assertEqual(j2.state, "completed")
+            self.assertTrue(j2.cache_hit)
+            self.assertEqual(j2.history, ["queued", "capturing", "completed"])
+            self.assertEqual(len(calls), 1)
+
+            # Different Goal invalidates cache -> invokes CLI again
+            j3 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check performance", cache=cache, reviewer_model="sonnet",
+            ).run()
+            self.assertFalse(j3.cache_hit)
+            self.assertEqual(len(calls), 2)
+
+            # Different reviewer model invalidates cache -> invokes CLI again
+            j4 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check performance", cache=cache, reviewer_model="opus",
+            ).run()
+            self.assertFalse(j4.cache_hit)
+            self.assertEqual(len(calls), 3)
+
+            # force=True bypasses cache
+            j5 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check performance", cache=cache, reviewer_model="opus", force=True,
+            ).run()
+            self.assertFalse(j5.cache_hit)
+            self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":

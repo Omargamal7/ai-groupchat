@@ -207,6 +207,50 @@ def default_cli_invoker(
     return invoke
 
 
+
+
+class ReviewCache:
+    """Thread-safe bounded cache keyed by (repo, diff_sha256, goal_sha256, reviewer, model)."""
+
+    def __init__(self, max_entries: int = 32) -> None:
+        self._max = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries: Dict[str, Tuple[ReviewVerdict, str]] = {}
+        self._order: List[str] = []
+
+    @staticmethod
+    def make_key(
+        repo_dir: Any,
+        diff_sha256: str,
+        task: str,
+        reviewer: str,
+        reviewer_model: str = "",
+    ) -> str:
+        repo_norm = str(Path(repo_dir).expanduser().resolve())
+        goal_sha = hashlib.sha256((task or "").strip().encode("utf-8")).hexdigest()
+        raw = f"{repo_norm}|{diff_sha256}|{goal_sha}|{reviewer}|{reviewer_model or ''}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def get(self, key: str) -> Optional[Tuple[ReviewVerdict, str]]:
+        with self._lock:
+            return self._entries.get(key)
+
+    def put(self, key: str, verdict: ReviewVerdict, used_reviewer: str) -> None:
+        with self._lock:
+            if key in self._entries:
+                self._order.remove(key)
+            self._entries[key] = (verdict, used_reviewer)
+            self._order.append(key)
+            while len(self._order) > self._max:
+                old = self._order.pop(0)
+                self._entries.pop(old, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._order.clear()
+
+
 @dataclass
 class ReviewJob:
     """Single-reviewer + fallback-on-failure diff review lifecycle.
@@ -223,6 +267,9 @@ class ReviewJob:
     max_diff_bytes: int = DEFAULT_MAX_DIFF_BYTES
     timeout_sec: float = DEFAULT_REVIEW_TIMEOUT_SEC
     cancel: Optional[threading.Event] = None
+    cache: Optional[ReviewCache] = None
+    reviewer_model: str = ""
+    force: bool = False
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     state: str = "queued"
     history: List[str] = field(default_factory=lambda: ["queued"])
@@ -235,6 +282,9 @@ class ReviewJob:
     error: str = ""
     snapshot: Optional[DiffSnapshot] = None
     verdict: Optional[ReviewVerdict] = None
+    cache_hit: bool = False
+    cache_key: str = ""
+    timings: Dict[str, int] = field(default_factory=lambda: {"capture_ms": 0, "primary_ms": 0, "fallback_ms": 0, "total_ms": 0})
     started_at: float = 0.0
     finished_at: float = 0.0
 
@@ -259,59 +309,80 @@ class ReviewJob:
         except ValueError as exc:
             return None, f"malformed verdict: {exc}"
 
+    def _finish(self, t0_mono: float) -> "ReviewJob":
+        self.finished_at = time.time()
+        self.timings["total_ms"] = int(round((time.monotonic() - t0_mono) * 1000))
+        return self
+
     def run(self) -> "ReviewJob":
+        t0 = time.monotonic()
         self.started_at = time.time()
         self.builder_vendor_name = builder_vendor(self.builder_aid)
         reviewers = pick_reviewers(self.builder_aid, self.available_vendors)
         if not reviewers:
             self.error = f"No cross-vendor reviewer available for builder {self.builder_aid}."
             self._transition("failed")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
 
         self.primary_reviewer = reviewers[0]
         self.fallback_reviewer = reviewers[1] if len(reviewers) > 1 else ""
 
         if self._is_cancelled():
             self._transition("cancelled")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
 
         self._transition("capturing")
+        tc = time.monotonic()
         try:
             self.snapshot = capture_diff_snapshot(self.repo_dir, max_bytes=self.max_diff_bytes)
         except Exception as exc:
+            self.timings["capture_ms"] = int(round((time.monotonic() - tc) * 1000))
             self.error = f"Diff capture failed: {exc}"
             self._transition("failed")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
+        self.timings["capture_ms"] = int(round((time.monotonic() - tc) * 1000))
 
         if not self.snapshot.text:
             self.error = "No working-tree changes to review."
             self._transition("failed")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
 
         if self._is_cancelled():
             self._transition("cancelled")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
+
+        self.cache_key = ReviewCache.make_key(
+            self.repo_dir,
+            self.snapshot.sha256,
+            self.task,
+            self.primary_reviewer,
+            self.reviewer_model,
+        )
+        if self.cache is not None and not self.force:
+            hit = self.cache.get(self.cache_key)
+            if hit is not None:
+                self.verdict, self.used_reviewer = hit
+                self.cache_hit = True
+                self._transition("completed")
+                return self._finish(t0)
 
         prompt = build_diff_review_prompt(self.snapshot, self.builder_aid, task=self.task)
 
         # Stage 1: Primary cross-vendor reviewer
         self._transition("running_primary")
+        tp = time.monotonic()
         verdict, err = self._run_one(self.primary_reviewer, prompt)
+        self.timings["primary_ms"] = int(round((time.monotonic() - tp) * 1000))
         if self._is_cancelled() or err == "cancelled":
             self._transition("cancelled")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
         if verdict is not None:
             self.verdict = verdict
             self.used_reviewer = self.primary_reviewer
+            if self.cache is not None:
+                self.cache.put(self.cache_key, verdict, self.used_reviewer)
             self._transition("completed")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
 
         self.primary_error = err
 
@@ -319,21 +390,22 @@ class ReviewJob:
         if not self.fallback_reviewer:
             self.error = f"Primary reviewer {self.primary_reviewer} failed ({err}) and no fallback vendor is available."
             self._transition("failed")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
 
         self._transition("running_fallback")
+        tf = time.monotonic()
         verdict, fb_err = self._run_one(self.fallback_reviewer, prompt)
+        self.timings["fallback_ms"] = int(round((time.monotonic() - tf) * 1000))
         if self._is_cancelled() or fb_err == "cancelled":
             self._transition("cancelled")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
         if verdict is not None:
             self.verdict = verdict
             self.used_reviewer = self.fallback_reviewer
+            if self.cache is not None:
+                self.cache.put(self.cache_key, verdict, self.used_reviewer)
             self._transition("completed")
-            self.finished_at = time.time()
-            return self
+            return self._finish(t0)
 
         self.fallback_error = fb_err
         self.error = (
@@ -341,8 +413,7 @@ class ReviewJob:
             f"fallback {self.fallback_reviewer} failed ({fb_err})."
         )
         self._transition("failed")
-        self.finished_at = time.time()
-        return self
+        return self._finish(t0)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -362,5 +433,8 @@ class ReviewJob:
             "included_bytes": self.snapshot.included_bytes if self.snapshot else 0,
             "truncated": self.snapshot.truncated if self.snapshot else False,
             "files": list(self.snapshot.files) if self.snapshot else [],
+            "cache_hit": self.cache_hit,
+            "cache_key": self.cache_key,
+            "timings": dict(self.timings),
             "verdict": self.verdict.to_dict() if self.verdict else None,
         }
