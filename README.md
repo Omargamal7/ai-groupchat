@@ -50,7 +50,7 @@ Tap a name above the message box to set, **for this thread only**:
 A new thread starts with the current thread's lineup. Old threads keep their own.
 
 Other controls:
-- `@gpt` / `@gemini` / `@claude` / `@all` decides who answers one message.
+- `@gpt` / `@gemini` / `@claude` / `@seat-…` / `@all` (with an inline `@` mention picker in direct/group chat) decides who answers one message.
 - **Keep discussing** gives the AIs another round to answer each other. Any of them can reply `PASS`.
 - Settings → **Sequential** (each AI reads the replies before it) or **Parallel** (faster, independent answers).
 - Export a thread as Markdown. Threads are saved in `~/.ai-groupchat/chats/`.
@@ -88,7 +88,7 @@ Settings → **CLIs & sign-in** shows the path, version and sign-in state of eac
 ## How it keeps you on the subscription
 
 - Before launching each CLI, the app removes API-key environment variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, …). That way each CLI uses the account you signed in with. Claude's `--bare` mode is never used, because it ignores subscription logins and requires an API key.
-- **No AI can change your files or run commands, in either mode.** This is enforced per CLI, not just asked for in the prompt:
+- **In the default Read-only mode, no AI can change your files or run commands** (enabling per-thread **Full access** explicitly lifts these restrictions for native CLIs). Read-only mode is enforced per CLI, not just asked for in the prompt:
   - **Codex:** always `--sandbox read-only`. Tested on Termux: a write attempt got "Permission denied".
   - **Claude:** an explicit `--tools` whitelist with no `Bash`, `Edit` or `Write`, plus `--permission-mode dontAsk`.
   - **Gemini:** your own `agy` settings can auto-approve everything (`toolPermission: always-proceed`), so prompts and permission flags aren't enough. The app runs Gemini as one of two custom agents whose frontmatter `tools:` whitelist holds only read and search tools. It writes these agents to `~/.gemini/config/agents/groupchat-normal/` and `groupchat-cli/`. Tested on agy 1.3.0 with always-proceed settings: told to use `write_to_file`, the agent reported it had no such tool and created nothing.

@@ -72,7 +72,7 @@ MENTION_ALIASES = {
     "claude": "claude", "anthropic": "claude",
     "all": "all", "everyone": "all",
 }
-MENTION_RE = re.compile(r"@(" + "|".join(sorted(MENTION_ALIASES, key=len, reverse=True)) + r")\b", re.I)
+MENTION_RE = re.compile(r"(?<![\w@])@(" + "|".join(sorted(MENTION_ALIASES, key=len, reverse=True)) + r")\b", re.I)
 
 STYLES = {
     "concise":  "Keep it short, like a real group chat: usually 1-4 sentences. Go longer only when the question truly needs it.",

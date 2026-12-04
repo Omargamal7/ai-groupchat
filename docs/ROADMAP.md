@@ -1,6 +1,6 @@
 # Current development roadmap
 
-Updated 2026-12-03 (baseline 1bcd7064).
+Updated 2026-12-04 (post-0dbd0053 UI efficiency Steps 1–6 + mention picker).
 The goal is a modular, lightweight local agent workbench, not another full
 framework merged into the application. Preserve optional orchestration.
 Security and privacy tasks are handled separately; use secrets/env for any
@@ -14,7 +14,7 @@ logins or API keys.
 | P3 | Account/budget identity | Provider/account/credential-source metadata (using secrets/env for keys); actual usage and rate limits where available; separate subscription/free/API pools; durable per-thread billing policy, budget limits and explicit fallback opt-in; no same-pool double-counting or false independent-review claims |
 | P4 | Team workflow expansion | Optional coordinator/scheduler and reusable role presets; persistent sessions only when supported; validated task dependencies, bounded parallelism, cancellation and retry/correction/reverification loops; Team MCP injection only under explicit tool and workspace configuration; clean activity UI and final-answer synthesis |
 | P5 | Multi-host execution | Laptop/pong discovery, resource-aware scheduling and explicit host/route selection; lazy process startup, bounded RAM/concurrency, reconnect/cleanup; read-only status by default |
-| P6 | Verification and usability | Review relevant context/artifacts, stronger evidence and correction feedback, per-thread drafts, incremental DOM updates, accessible model/role pickers, retention/trash and controlled memory learning; evaluate via held-out fake/offline replay before changing routing priors |
+| P6 | Verification and usability | Done: incremental streaming DOM updates, visibility-aware polling, Activity pane, inline `@` mention picker, keyboard shortcuts, per-agent Skip. Remaining: review relevant context/artifacts, stronger evidence and correction feedback, per-thread drafts, accessible model/role pickers, retention/trash and controlled memory learning; evaluate via held-out fake/offline replay before changing routing priors |
 
 P1 and P2 slices 2.0–2.3 are implemented. The next feature is the
 Builder → cross-vendor reviewer loop; the remaining P2 adapters follow.
