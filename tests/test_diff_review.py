@@ -1,0 +1,208 @@
+"""Deterministic tests for Builder -> cross-vendor diff reviewer loop (v1) and Android WaitService hook."""
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from aigc.adapters.runner import Runner
+from aigc.verification.diff_review import (
+    ReviewJob,
+    capture_diff_snapshot,
+    pick_reviewers,
+)
+
+
+def _git(repo: Path, *args: str) -> None:
+    r = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        },
+    )
+    assert r.returncode == 0
+
+
+def _make_repo(tmp: Path) -> Path:
+    repo = tmp / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+    # Tracked modification + untracked file
+    (repo / "app.py").write_text("x = 2\ny = 3\n", encoding="utf-8")
+    (repo / "new_helper.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    return repo
+
+
+def _verdict_json(sha: str, verdict: str = "approve", findings=None) -> str:
+    return json.dumps({
+        "schema_version": 1,
+        "artifact_manifest_sha256": sha,
+        "verdict": verdict,
+        "findings": findings if findings is not None else [],
+        "checks": ["inspected inline diff statically"],
+    })
+
+
+class CrossVendorDiffReviewTests(unittest.TestCase):
+    def test_pick_reviewers_never_picks_same_vendor_including_seats(self):
+        all_v = ["gpt", "gemini", "claude"]
+        self.assertEqual(pick_reviewers("gpt", all_v), ["claude", "gemini"])
+        self.assertEqual(pick_reviewers("seat-gpt-builder", all_v), ["claude", "gemini"])
+        self.assertEqual(pick_reviewers("claude", all_v), ["gpt", "gemini"])
+        self.assertEqual(pick_reviewers("seat-claude-fast", all_v), ["gpt", "gemini"])
+        self.assertEqual(pick_reviewers("gemini", all_v), ["claude", "gpt"])
+        self.assertEqual(pick_reviewers("seat-gemini-lead", all_v), ["claude", "gpt"])
+        # No cross-vendor available -> empty list
+        self.assertEqual(pick_reviewers("gpt", ["gpt"]), [])
+        self.assertEqual(pick_reviewers("seat-claude-1", ["claude"]), [])
+
+    def test_capture_diff_snapshot_includes_tracked_and_untracked_and_bounds_oversize(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_repo(Path(td))
+            snap = capture_diff_snapshot(repo, max_bytes=48_000)
+            self.assertFalse(snap.truncated)
+            self.assertIn("app.py", snap.files)
+            self.assertIn("new_helper.py", snap.untracked_files)
+            self.assertIn("+x = 2", snap.text)
+            self.assertIn("+def add(a, b):", snap.text)
+
+            # Oversize diff is strictly bounded
+            (repo / "big.txt").write_text("A" * 10_000 + "\n", encoding="utf-8")
+            capped = capture_diff_snapshot(repo, max_bytes=1024)
+            self.assertTrue(capped.truncated)
+            self.assertGreater(capped.total_bytes, 1024)
+            self.assertLessEqual(capped.included_bytes, 1024)
+            self.assertIn("DIFF TRUNCATED", capped.text)
+
+    def test_primary_success_completes_without_calling_fallback_even_on_request_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_repo(Path(td))
+            calls = []
+
+            def fake_invoker(aid, prompt, timeout):
+                calls.append(aid)
+                self.assertIn("Do NOT run any tools", prompt)
+                sha = prompt.split('"artifact_manifest_sha256":"')[1].split('"')[0]
+                return True, _verdict_json(
+                    sha,
+                    verdict="request_changes",
+                    findings=[{"severity": "blocking", "location": "app.py:2", "issue": "unused var y", "fix": "remove y"}],
+                ), ""
+
+            job = ReviewJob(
+                builder_aid="seat-gpt-builder",
+                repo_dir=repo,
+                available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker,
+            ).run()
+            self.assertEqual(job.state, "completed")
+            self.assertEqual(job.history, ["queued", "capturing", "running_primary", "completed"])
+            self.assertEqual(calls, ["claude"])
+            self.assertEqual(job.used_reviewer, "claude")
+            self.assertEqual(job.verdict.verdict, "request_changes")
+            self.assertEqual(len(job.verdict.findings), 1)
+
+    def test_primary_failure_or_malformed_output_triggers_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_repo(Path(td))
+            calls = []
+
+            def fake_invoker(aid, prompt, timeout):
+                calls.append(aid)
+                sha = prompt.split('"artifact_manifest_sha256":"')[1].split('"')[0]
+                if aid == "claude":
+                    return True, "not valid json at all", ""
+                return True, _verdict_json(sha, verdict="approve"), ""
+
+            job = ReviewJob(
+                builder_aid="gpt",
+                repo_dir=repo,
+                available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker,
+            ).run()
+            self.assertEqual(job.state, "completed")
+            self.assertEqual(job.history, ["queued", "capturing", "running_primary", "running_fallback", "completed"])
+            self.assertEqual(calls, ["claude", "gemini"])
+            self.assertEqual(job.used_reviewer, "gemini")
+            self.assertIn("malformed verdict", job.primary_error)
+
+    def test_no_other_vendor_makes_zero_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_repo(Path(td))
+            calls = []
+            job = ReviewJob(
+                builder_aid="claude",
+                repo_dir=repo,
+                available_vendors=["claude"],
+                invoker=lambda aid, p, t: (calls.append(aid), (True, "", ""))[1],
+            ).run()
+            self.assertEqual(job.state, "failed")
+            self.assertEqual(calls, [])
+            self.assertIn("No cross-vendor reviewer", job.error)
+
+    def test_stop_cancels_fake_cli_subprocess_tree_without_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = _make_repo(tmp)
+            fake_cli = tmp / "slow_reviewer.py"
+            fake_cli.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+            fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+            runner = Runner()
+            calls = []
+
+            def proc_invoker(aid, prompt, timeout):
+                calls.append(aid)
+                res = runner.call(aid, [sys.executable, str(fake_cli)], None, timeout, repo)
+                if res.get("aborted") == "cancelled":
+                    return False, "", "cancelled"
+                return True, res.get("out", ""), ""
+
+            job = ReviewJob(
+                builder_aid="gpt",
+                repo_dir=repo,
+                available_vendors=["gpt", "claude", "gemini"],
+                invoker=proc_invoker,
+                cancel=runner.cancel,
+                timeout_sec=20.0,
+            )
+
+            t = threading.Thread(target=job.run)
+            t.start()
+            # Wait briefly until primary subprocess starts, then Stop
+            deadline = time.monotonic() + 3.0
+            while not runner.procs and time.monotonic() < deadline:
+                time.sleep(0.05)
+            runner.stop_all()
+            t.join(timeout=5.0)
+
+            self.assertFalse(t.is_alive())
+            self.assertEqual(job.state, "cancelled")
+            self.assertEqual(calls, ["claude"])
+            self.assertNotIn("running_fallback", job.history)
+
+    def test_android_wait_service_called_on_turn_start_actions(self):
+        html = (Path(__file__).resolve().parents[1] / "aigc/interfaces/web/index.html").read_text("utf-8")
+        self.assertIn("function notifyTurnStarted()", html)
+        self.assertGreaterEqual(html.count("notifyTurnStarted()"), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
