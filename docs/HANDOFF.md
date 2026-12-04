@@ -1,8 +1,8 @@
-# Development handoff — 2026-12-03
+# Development handoff — 2026-12-04
 
 ## Baseline and quick takeover
 
-Last functional commit: 1bcd7064 (Team Presets). Since the previous baseline
+Last functional baseline: UI efficiency pass Steps 1–6 (post-0dbd0053, adding inline `@` mention picker, mention-boundary fixes, visibility-aware polling, incremental streaming, Activity split pane + badge, per-agent Skip, mid-turn queue, and desktop dark theme) on top of 1bcd7064 (Team Presets). Since the previous baseline
 7af9dbd0 this adds P2 slices 2.0–2.3 (d2964eb5 Pi RPC + Goose/Kilo ACP routes,
 5cbc2bef Codex app-server RPC), custom CLI seats with Team Leader selection
 (cc6af7da, 88318faa), single/batch thread delete with Antigravity session
@@ -41,7 +41,7 @@ Client disconnects during request handling exit quietly.
 | Seats and Leader | Unlimited custom native CLI seats (`seat-{gpt,gemini,claude}-<name>`, own model/effort/mode/role) via `/api/seats/add` and `/api/seats/remove`; per-thread Team Leader picked in the New dialog; Leader auto-team (`/api/team/auto-compose`) creates specialist seats and a new chat |
 | Team Presets | Built-in Free Only, Pro Planner + Free Executors, Pro Planner + Fast CLI Executors and Heavy Multi-Vendor, plus custom save/delete; deploy (`/api/presets/deploy`) creates seats/models, skips members missing on this device and is rejected while busy |
 | Thread management | Single and batch delete (`/api/chats/delete`) removes uploads and traces; optional Antigravity (`agy`) conversation cleanup; deleting every thread creates a fresh current chat |
-| UI | Responsive left Workspace drawer, quiet chat canvas, compact composer, Stop always available, provider groups, New dialog with mode/participant/role selection |
+| UI | Responsive left Workspace drawer, Codex-style right Activity split pane with live badge, quiet chat canvas with desktop dark theme, compact composer with Skip/Stop/Queue and inline `@` mention picker, visibility-aware polling, incremental streaming, empty-screen one-tap presets, keyboard shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+.`, `Alt+N`, `Alt+S`) |
 
 ## Where to work
 
@@ -60,7 +60,7 @@ Client disconnects during request handling exit quietly.
 | aigc/verification/ | Reviewers, manifests, verdict validation |
 | aigc/storage/, aigc/config.py | Chat, uploads, config and persistence |
 | aigc/interfaces/web/{server.py,index.html} | HTTP API and WebUI |
-| tests/test_{agent_registry,agent_manager,acp_backend,acp_chat,pi_rpc,codex_rpc,free_pool,model_catalog,team_workflow,multi_seat,presets,batch_delete,workspace_layout,http_e2e}.py | Primary integration/regression coverage |
+| tests/test_{agent_registry,agent_manager,acp_backend,acp_chat,pi_rpc,codex_rpc,free_pool,model_catalog,team_workflow,multi_seat,presets,batch_delete,workspace_layout,queue_and_activity,mentions_and_picker,http_e2e}.py | Primary integration/regression coverage |
 | .github/workflows/ | Python regression and Android build |
 
 Consult ARCHITECTURE.md, AGENT-REGISTRY.md and CONVERSATION-MODES.md for

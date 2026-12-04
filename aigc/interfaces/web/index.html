@@ -255,7 +255,7 @@ footer{flex:none;padding-top:8px}
 .composer textarea{min-width:0}
 .composer .stop{height:44px;border-radius:12px;flex:none;font-weight:650}
 .row.ai .bubble{max-width:calc(100% - 40px)}
-.av[class*="acp-"],.av[class*="rpc-"]{background:#64748b}.av[class*="seat-gpt"]{background:var(--gpt)}.av[class*="seat-gemini"]{background:var(--gem)}.av[class*="seat-claude"]{background:var(--cla)}
+.av[class*="acp-"],.av[class*="rpc-"]{background:#64748b}.av[class*="seat-gpt"]{background:var(--gpt)}.av[class*="seat-gemini"]{background:var(--gemini)}.av[class*="seat-claude"]{background:var(--claude)}
 .workspace{left:0;right:auto;width:min(var(--workspace-width),90vw);transform:translateX(-105%);border-left:0;border-right:1px solid var(--line);z-index:21}
 #workspaceRoot:not(.open) .workspace{visibility:hidden}
 .workspace .content{padding:12px 14px 30px}
@@ -337,7 +337,17 @@ footer{flex:none;padding-top:8px}
 .provider-group{grid-column:1/-1;border:1px solid var(--line);border-radius:10px;padding:8px}
 .provider-group summary{cursor:pointer;font-weight:650;padding:4px}
 .provider-rows{display:grid;gap:6px;margin-top:8px}
-.catalog-row{padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.catalog-row .mini{margin-top:5px}.workspace-intro{flex-wrap:wrap}</style>
+.catalog-row{padding:9px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.catalog-row .mini{margin-top:5px}.workspace-intro{flex-wrap:wrap}
+footer .wrap{position:relative}
+.mention-menu{position:absolute;left:0;right:0;bottom:calc(100% + 6px);max-width:420px;max-height:220px;overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.22);padding:4px;z-index:25}
+.mention-menu[hidden]{display:none}
+.mention-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:transparent;border-radius:8px;padding:7px 9px;font-size:13.5px}
+.mention-item:hover,.mention-item.active{background:var(--soft)}
+.mention-item.active{outline:1px solid var(--accent)}
+.mention-item .av{width:22px;height:22px;font-size:10px;margin:0}
+.mention-item .mn{font-weight:650}
+.mention-item .mid{margin-left:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted)}
+</style>
 </head>
 <body>
 <header class="top">
@@ -354,6 +364,7 @@ footer{flex:none;padding-top:8px}
 
     <div class="queued-bar" id="queuedBar" hidden></div>
     <div class="pending" id="pending"></div>
+    <div class="mention-menu" id="mentionMenu" role="listbox" aria-label="Mention an active AI" hidden></div>
     <div class="composer">
       <button class="clip" id="clipBtn" title="Attach images, PDFs or text files (you can also paste or drop them)">+</button>
       <input type="file" id="fileIn" multiple hidden>
@@ -1210,6 +1221,70 @@ function openAddSeatDialog(onDone){
   };
 }
 
+
+/* ---------- inline @ mention picker ---------- */
+let MENTION_ITEMS = [], MENTION_IDX = 0, MENTION_RANGE = null;
+const MENTION_ID_OK = /^(?:gpt|gemini|claude|(?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])$/i;
+function mentionCandidates(query){
+  if (!PANEL || PANEL.conversation_mode === "team") return [];
+  const enabled = (PANEL.order || []).filter(id => PANEL.agents && PANEL.agents[id] && PANEL.agents[id].enabled && MENTION_ID_OK.test(id));
+  if (!enabled.length) return [];
+  const items = enabled.map(id => ({id, label: NAMES[id] || id, init: INIT[id] || id.slice(0,2)}));
+  if (enabled.length > 1) items.push({id: "all", label: "Everyone", init: "All"});
+  const q = (query || "").toLowerCase();
+  if (!q) return items;
+  return items.filter(it => it.id.toLowerCase().includes(q) || it.label.toLowerCase().includes(q));
+}
+function closeMentionMenu(){
+  MENTION_ITEMS = []; MENTION_IDX = 0; MENTION_RANGE = null;
+  const menu = $("mentionMenu");
+  if (menu){ menu.hidden = true; menu.innerHTML = ""; }
+}
+function renderMentionMenu(){
+  const menu = $("mentionMenu"); if (!menu) return;
+  if (!MENTION_ITEMS.length){ closeMentionMenu(); return; }
+  if (MENTION_IDX < 0) MENTION_IDX = MENTION_ITEMS.length - 1;
+  if (MENTION_IDX >= MENTION_ITEMS.length) MENTION_IDX = 0;
+  menu.hidden = false;
+  menu.innerHTML = MENTION_ITEMS.map((it, i) =>
+    '<button type="button" class="mention-item' + (i === MENTION_IDX ? " active" : "") + '" role="option" aria-selected="' + (i === MENTION_IDX) + '" data-mention-idx="' + i + '">' +
+      '<span class="av ' + esc(it.id) + '">' + esc(it.init) + '</span>' +
+      '<span class="mn">' + esc(it.label) + '</span>' +
+      '<span class="mid">@' + esc(it.id) + '</span>' +
+    '</button>'
+  ).join("");
+  const act = menu.querySelector(".mention-item.active");
+  if (act && act.scrollIntoView) act.scrollIntoView({block: "nearest"});
+}
+function updateMentionMenu(){
+  const ta = $("input"); if (!ta || !PANEL || PANEL.conversation_mode === "team"){ closeMentionMenu(); return; }
+  if (ta.selectionStart !== ta.selectionEnd){ closeMentionMenu(); return; }
+  const pos = ta.selectionStart || 0;
+  const before = ta.value.slice(0, pos);
+  const m = /(?:^|[^\w])@([a-z0-9._-]*)$/i.exec(before);
+  if (!m){ closeMentionMenu(); return; }
+  const start = pos - m[1].length - 1;
+  const items = mentionCandidates(m[1]);
+  if (!items.length){ closeMentionMenu(); return; }
+  MENTION_RANGE = {start, end: pos};
+  MENTION_ITEMS = items;
+  if (MENTION_IDX >= items.length) MENTION_IDX = 0;
+  renderMentionMenu();
+}
+function applyMention(idx){
+  const ta = $("input"), it = MENTION_ITEMS[idx];
+  if (!ta || !it || !MENTION_RANGE) return;
+  const insert = "@" + it.id + " ";
+  const val = ta.value;
+  ta.value = val.slice(0, MENTION_RANGE.start) + insert + val.slice(MENTION_RANGE.end);
+  const caret = MENTION_RANGE.start + insert.length;
+  ta.focus();
+  ta.setSelectionRange(caret, caret);
+  closeMentionMenu();
+  autosize();
+  saveDraft();
+}
+
 /* ---------- composer ---------- */
 let PENDING = [];   // {local, name, kind, size, id?, preview?, uploading}
 const MAX_MB = 25;
@@ -1251,7 +1326,7 @@ async function send(){
   }catch(e){ if (e.message!=="auth") toast(e.message); }
 }
 function clearComposer(){
-  const ta = $("input"); ta.value = ""; autosize(); saveDraft();
+  const ta = $("input"); ta.value = ""; closeMentionMenu(); autosize(); saveDraft();
   PENDING.forEach(f=>{ if (f.preview && f.preview.startsWith("blob:")) URL.revokeObjectURL(f.preview); }); PENDING = []; renderPending();
 }
 // The unsent text survives reloads and restarts. Attachments don't: unsent uploads live only in server memory.
@@ -2160,7 +2235,7 @@ if($("savePresetBtn"))$("savePresetBtn").onclick=()=>{
     }catch(err){ toast(err.message || "Could not apply preset."); pb.disabled = false; }
   });
   document.addEventListener("keydown", e=>{
-    if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); closeWorkspace(); closeActivity(); return; }
+    if (e.key === "Escape"){ closeMentionMenu(); closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); closeWorkspace(); closeActivity(); return; }
     const mod = e.ctrlKey || e.metaKey;
     const typingField = e.target && e.target.matches && e.target.matches("input,textarea,select,[contenteditable]");
     if (mod && !e.shiftKey && !e.altKey && e.code === "KeyK"){ e.preventDefault(); openSearch(); return; }
@@ -2179,10 +2254,24 @@ if($("savePresetBtn"))$("savePresetBtn").onclick=()=>{
   ta.addEventListener("input", autosize);
   try{ const d = localStorage.getItem("gc_draft"); if (d && !ta.value){ ta.value = d; autosize(); } }catch(e){}
   ta.addEventListener("input", saveDraft);
+  ta.addEventListener("input", updateMentionMenu);
+  ta.addEventListener("click", updateMentionMenu);
+  ta.addEventListener("keyup", e=>{ if (["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) updateMentionMenu(); });
+  ta.addEventListener("blur", ()=>setTimeout(()=>{ if (!$("mentionMenu").contains(document.activeElement)) closeMentionMenu(); }, 120));
+  $("mentionMenu").addEventListener("mousedown", e=>{ e.preventDefault(); });
+  $("mentionMenu").addEventListener("click", e=>{ const b = e.target.closest && e.target.closest("[data-mention-idx]"); if (b) applyMention(+b.dataset.mentionIdx); });
   document.addEventListener("click", e=>{ const b = e.target.closest && e.target.closest(".cpy"); if (b) copyCode(b); });
   addEventListener("popstate", onBack);
   new MutationObserver(syncBack).observe(document.body, {subtree: true, attributes: true, attributeFilter: ["class"]});
-  ta.addEventListener("keydown", e=>{ if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); } });
+  ta.addEventListener("keydown", e=>{
+    if (MENTION_ITEMS.length){
+      if (e.key === "ArrowDown"){ e.preventDefault(); MENTION_IDX = (MENTION_IDX + 1) % MENTION_ITEMS.length; renderMentionMenu(); return; }
+      if (e.key === "ArrowUp"){ e.preventDefault(); MENTION_IDX = (MENTION_IDX - 1 + MENTION_ITEMS.length) % MENTION_ITEMS.length; renderMentionMenu(); return; }
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing){ e.preventDefault(); applyMention(MENTION_IDX); return; }
+      if (e.key === "Escape"){ e.preventDefault(); e.stopPropagation(); closeMentionMenu(); return; }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); }
+  });
   poll();
   loadModels(false);
   if (CFG.health_busy || !Object.keys(CFG.health||{}).length) checkHealth();

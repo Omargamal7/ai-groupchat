@@ -376,8 +376,10 @@ class App:
                 if any(a.lower() not in enabled for a in explicit_opt):
                     return False, "The mentioned agent is unavailable or switched off."
                 mentioned += [a.lower() for a in explicit_opt]
-                if re.search(r"@(all|everyone)\b", text, re.I):
+                if re.search(r"(?<![\w@])@(all|everyone)\b", text, re.I):
                     mentioned = list(enabled)
+                elif any(a not in enabled for a in mentioned):
+                    return False, "The AI you mentioned is switched off in this thread."
             if mentioned:
                 responders = [a for a in panel["order"] if a in mentioned and panel["agents"][a]["enabled"]]
                 if not responders:
