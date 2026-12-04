@@ -43,6 +43,14 @@ class MentionBoundaryTests(unittest.TestCase):
             self.assertEqual(captured[-1], ["seat-gpt-arch"])
             app.busy = False
 
+            # Duplicate mentions deduplicate and preserve panel order (custom seat before native)
+            app.chat.panel["order"] = ["seat-gpt-arch", "gpt", "gemini", "claude"]
+            ok, err = app.start_turn("@gpt @seat-gpt-arch @gpt review", "reply")
+            self.assertTrue(ok, err)
+            self.assertEqual(captured[-1], ["seat-gpt-arch", "gpt"])
+            app.busy = False
+            app.chat.panel["order"] = ["gpt", "gemini", "claude", "seat-gpt-arch"]
+
             # Real @all expands to all enabled participants (including enabled custom seats)
             ok, err = app.start_turn("@all sync up", "reply")
             self.assertTrue(ok, err)
