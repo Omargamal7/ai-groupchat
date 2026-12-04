@@ -62,6 +62,11 @@ class MentionBoundaryTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("switched off", err)
 
+            # Explicit disabled native mention combined with @all must still reject
+            ok, err = app.start_turn("@claude @all check this", "reply")
+            self.assertFalse(ok)
+            self.assertIn("switched off", err)
+
             # Disabled custom seat returns error and does not spawn
             app.chat.panel["agents"]["seat-gpt-arch"]["enabled"] = False
             ok, err = app.start_turn("@seat-gpt-arch are you on?", "reply")
