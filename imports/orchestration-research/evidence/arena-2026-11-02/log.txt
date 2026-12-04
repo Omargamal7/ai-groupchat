@@ -1,5 +1,0 @@
-{"first_output_seconds":0.21,"outcome":"ok","seconds":0.214,"stderr_bytes":0,"stdout_bytes":24,"step":"codex-auth"}
-{"first_output_seconds":7.566,"outcome":"ok","seconds":8.694,"stderr_bytes":0,"stdout_bytes":339,"step":"agy-usage"}
-{"first_output_seconds":29.109,"outcome":"ok","seconds":31.469,"stderr_bytes":0,"stdout_bytes":191,"step":"worker"}
-{"first_output_seconds":0.065,"outcome":"ok","seconds":0.073,"stderr_bytes":0,"stdout_bytes":31,"step":"deterministic-check"}
-{"first_output_seconds":4.77,"outcome":"ok","seconds":37.114,"stderr_bytes":3457,"stdout_bytes":624,"step":"reviewer-codex"}
