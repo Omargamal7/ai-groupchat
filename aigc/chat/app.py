@@ -372,7 +372,7 @@ class App:
                 return False, "Turn on at least one AI in this thread's lineup."
             mentioned = parse_targets(text) if kind == "reply" else []
             if kind == "reply":
-                explicit_opt = re.findall(r"(?<!\w)@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text, re.I)
+                explicit_opt = re.findall(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text, re.I)
                 if any(a.lower() not in enabled for a in explicit_opt):
                     return False, "The mentioned agent is unavailable or switched off."
                 mentioned += [a.lower() for a in explicit_opt]
