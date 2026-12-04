@@ -290,6 +290,15 @@ footer{flex:none;padding-top:8px}
 .act-step pre,.act-think{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:6px 8px;border-radius:8px;font-size:11.5px;max-height:220px;overflow:auto;margin:4px 0 0}
 .act-pill{margin-top:6px;display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11.5px;color:var(--muted);background:transparent;cursor:pointer}
 .act-pill:hover{background:var(--soft);color:var(--ink)}
+.empty-presets{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:14px}
+.empty-presets button{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:10px;padding:7px 12px;font-size:13px}
+.empty-presets button:hover{background:var(--soft);border-color:var(--accent)}
+.tchip-wrap{display:inline-flex;align-items:center;gap:2px}
+.tchip-btn{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:999px;padding:4px 10px;font-size:12.5px;display:inline-flex;align-items:center;gap:6px}
+.tchip-btn:hover{background:var(--soft);border-color:var(--accent)}
+.tchip-skip{border:0;background:transparent;color:var(--muted);padding:2px 5px;border-radius:6px;font-size:13px;line-height:1}
+.tchip-skip:hover{color:var(--err);background:var(--soft)}
+.bubble.draft .body{white-space:pre-wrap;overflow-wrap:anywhere}
 .queued-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 10px;margin-bottom:6px;border:1px solid var(--line);border-radius:10px;background:var(--soft);font-size:12px}
 .queued-bar[hidden]{display:none}
 .queued-bar span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -846,26 +855,75 @@ function compareRow(m){
   row.appendChild(b);
   return row;
 }
+let lastEmptySig = "";
 function showEmpty(){
-  $("list").innerHTML = '<div class="empty"><h2>New conversation</h2><p>Ask the group anything, or choose a specific agent from Workspace.</p><p class="hint">Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code> or an enabled ACP agent ID to address one directly.</p></div>';
+  const presets = ((CFG && CFG.presets) || []).filter(p => p.ready);
+  const sig = presets.map(p => p.id + ":" + p.name).join("|");
+  if ($("list").querySelector(".empty") && lastEmptySig === sig) return;
+  lastEmptySig = sig;
+  const pHtml = presets.length
+    ? '<div class="empty-presets">' + presets.map(p => '<button type="button" data-empty-preset="' + esc(p.id) + '" title="' + esc(p.description || p.name) + '">' + esc(p.name) + '</button>').join("") + '</div>'
+    : "";
+  $("list").innerHTML = '<div class="empty"><h2>New conversation</h2><p>Ask the group anything, or deploy a team preset in one tap.</p>' + pHtml + '<p class="hint" style="margin-top:12px">Use <code>@gpt</code>, <code>@gemini</code>, <code>@claude</code> or a seat ID to address one directly.</p></div>';
 }
 function fileUrl(id){ return "/api/file?chat=" + encodeURIComponent(chatId) + "&id=" + encodeURIComponent(id) + "&t=" + encodeURIComponent(TOKEN); }
 function fmtSize(n){ n = +n || 0; return n < 1024 ? n + " B" : n < 1048576 ? (n/1024).toFixed(0) + " KB" : (n/1048576).toFixed(1) + " MB"; }
 function setDrafts(drafts, typing, job){
   drafts = drafts || {};
+  const root = $("typing");
   const order = (PANEL && PANEL.order) || ["gpt","gemini","claude"];
   const ids = order.filter(a => drafts[a] || (typing||[]).includes(a));
-  let chips = "", rows = "";
+  if (!job && !ids.length){
+    if (root.childNodes.length) root.innerHTML = "";
+    return;
+  }
+  let jobEl = root.querySelector(":scope > .jobline");
+  if (job){
+    if (!jobEl){ jobEl = document.createElement("div"); jobEl.className = "jobline"; root.prepend(jobEl); }
+    if (jobEl.textContent !== job) jobEl.textContent = job;
+  } else if (jobEl){ jobEl.remove(); }
+
+  const activeDraftIds = new Set(), activeChipIds = new Set();
   for (const a of ids){
     const d = drafts[a] || {text:"", status:"", secs:0};
     const st = (d.status || (d.text ? "writing" : "thinking")) + (d.secs ? " · " + d.secs + "s" : "");
     if (d.text){
-      rows += '<div class="row ai"><div class="av '+a+'">'+INIT[a]+'</div><div class="bubble draft"><div class="who '+a+'">'+esc(NAMES[a])+' <span class="m">'+esc(st)+'</span></div><div class="body">'+md(d.text)+'</div></div></div>';
+      activeDraftIds.add(a);
+      let row = root.querySelector(':scope > [data-draft-aid="'+CSS.escape(a)+'"]');
+      if (!row){
+        row = document.createElement("div"); row.className = "row ai"; row.dataset.draftAid = a;
+        row.innerHTML = '<div class="av '+esc(a)+'">'+esc(INIT[a]||a.slice(0,2))+'</div><div class="bubble draft"><div class="who '+esc(a)+'">'+esc(NAMES[a]||a)+' <span class="m"></span></div><div class="body"></div></div>';
+        const chipsBox = root.querySelector(":scope > .chips");
+        if (chipsBox) root.insertBefore(row, chipsBox); else root.appendChild(row);
+      }
+      const mEl = row.querySelector(".who .m"); if (mEl && mEl.textContent !== st) mEl.textContent = st;
+      const bEl = row.querySelector(".body"); if (bEl && bEl.textContent !== d.text) bEl.textContent = d.text;
     } else {
-      chips += '<span class="tchip '+a+'"><b>'+esc(NAMES[a])+'</b> '+esc(st)+' <span class="dots"><span></span><span></span><span></span></span></span>';
+      activeChipIds.add(a);
     }
   }
-  $("typing").innerHTML = (job ? '<div class="jobline">'+esc(job)+'</div>' : "") + rows + (chips ? '<div class="chips">'+chips+'</div>' : "");
+  for (const el of Array.from(root.querySelectorAll(":scope > [data-draft-aid]"))){
+    if (!activeDraftIds.has(el.dataset.draftAid)) el.remove();
+  }
+  let chipsBox = root.querySelector(":scope > .chips");
+  if (activeChipIds.size){
+    if (!chipsBox){ chipsBox = document.createElement("div"); chipsBox.className = "chips"; root.appendChild(chipsBox); }
+    for (const a of activeChipIds){
+      const d = drafts[a] || {text:"", status:"", secs:0};
+      const st = (d.status || "thinking") + (d.secs ? " · " + d.secs + "s" : "");
+      let wrap = chipsBox.querySelector('[data-chip-aid="'+CSS.escape(a)+'"]');
+      if (!wrap){
+        wrap = document.createElement("span"); wrap.className = "tchip-wrap"; wrap.dataset.chipAid = a;
+        wrap.innerHTML = '<button type="button" class="tchip-btn" data-open-activity="'+esc(a)+'" title="Open live Activity"><b>'+esc(NAMES[a]||a)+'</b> <span class="m"></span> <span class="dots"><span></span><span></span><span></span></span></button>' +
+          '<button type="button" class="tchip-skip" data-skip-aid="'+esc(a)+'" title="Skip '+esc(NAMES[a]||a)+'" aria-label="Skip '+esc(NAMES[a]||a)+'">×</button>';
+        chipsBox.appendChild(wrap);
+      }
+      const mEl = wrap.querySelector(".m"); if (mEl && mEl.textContent !== st) mEl.textContent = st;
+    }
+    for (const el of Array.from(chipsBox.querySelectorAll("[data-chip-aid]"))){
+      if (!activeChipIds.has(el.dataset.chipAid)) el.remove();
+    }
+  } else if (chipsBox){ chipsBox.remove(); }
 }
 function nearBottom(){ const el=$("main"); return el.scrollHeight - el.scrollTop - el.clientHeight < 160; }
 function toBottom(){ const el=$("main"); el.scrollTop = el.scrollHeight; }
@@ -885,8 +943,10 @@ function setBusy(b){
   if (b){ closeMenus(); if (!wasBusy && innerWidth < 900 && $("workspaceRoot").classList.contains("open")) closeWorkspace(); }
 }
 
+let lastPanelJson = "", lastQueuedSig = "";
 async function poll(){
-  if (polling) return; polling = true; clearTimeout(pollTimer);
+  if (polling || document.hidden) return;
+  polling = true; clearTimeout(pollTimer);
   try{
     const s = await api("GET", "/api/state?since=" + since);
     if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; VERIFIABLE_SEQS = []; selectedTraceMsg = null; LAST_DRAFTS = {}; $("list").innerHTML = ""; polling = false; return poll(); }
@@ -901,7 +961,7 @@ async function poll(){
     for (const m of s.messages) addMsg(m);
     since = s.seq;
     $("title").firstChild.nodeValue = s.title || "AI Group Chat";
-    if (JSON.stringify(s.panel) !== JSON.stringify(PANEL)){ PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
+    const pj = JSON.stringify(s.panel); if (pj !== lastPanelJson){ lastPanelJson = pj; PANEL = s.panel; renderLineup(); if (pickAid) renderPicker(); }
     renderBrief(s);
     if (s.busy && !busy && window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} }   // Android app: "Replies ready" notification
     LAST_DRAFTS = s.drafts || {}; setDrafts(s.drafts, s.typing, s.job); renderQueued(s.queued); renderActivity(LAST_DRAFTS); setBusy(s.busy);
@@ -911,7 +971,7 @@ async function poll(){
       if (el){ JUMP = null; el.scrollIntoView({block:"center"}); el.classList.add("flash"); setTimeout(()=>el.classList.remove("flash"), 3200); }
     }
     const streaming = Object.keys(s.drafts || {}).length > 0;
-    pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : s.busy ? 700 : 2500);
+    if (!document.hidden) pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : s.busy ? 700 : 2500); else polling = false;
   }catch(e){
     if (e.message !== "auth") pollTimer = setTimeout(()=>{ polling=false; poll(); }, 3000);
     return;
@@ -1490,7 +1550,7 @@ function closeWorkspace(){
   $("workspaceRoot").inert = true; $("workspaceRoot").setAttribute("aria-hidden","true");
   $("workspaceBtn").setAttribute("aria-expanded","false");
 }
-function openSheet(){ closeWorkspace(); closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadChats(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
+function openSheet(){ closeWorkspace(); closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
 /* Android Back: the app calls WebView.goBack() when there is history, so an open overlay pushes one entry and
    Back (popstate) closes the top overlay instead of leaving the app. Closing it any other way pops the entry. */
@@ -1500,13 +1560,25 @@ function closeActivity(){ $("activityRoot").classList.remove("open"); $("activit
 function renderQueued(list){
   const bar = $("queuedBar"); if (!bar) return;
   const items = Array.isArray(list) ? list : [];
+  const sig = items.map(q => q.id + ":" + q.text).join("|");
+  if (sig === lastQueuedSig) return;
+  lastQueuedSig = sig;
   if (!items.length){ bar.hidden = true; bar.innerHTML = ""; return; }
   bar.hidden = false;
   bar.innerHTML = "<span><strong>Queued (" + items.length + "):</strong> " + esc(items[0].text || "(attachments)") + "</span>" +
     '<button type="button" class="mini" id="qClearBtn">Cancel</button>';
   $("qClearBtn").onclick = async () => { try{ await api("POST","/api/queue/clear",{}); kick(); }catch(e){} };
 }
+function syncActivityBadge(drafts){
+  const btn = $("activityBtn"); if (!btn) return;
+  const active = Object.values(drafts || {}).filter(d => d && (d.thinking || (d.steps && d.steps.length) || d.status));
+  const steps = active.reduce((n, d) => n + ((d.steps || []).length), 0);
+  const label = active.length ? ("Activity" + (steps ? " · " + steps : " ●")) : "Activity";
+  if (btn.textContent !== label) btn.textContent = label;
+}
 function renderActivity(drafts){
+  syncActivityBadge(drafts);
+  if (!$("activityRoot") || !$("activityRoot").classList.contains("open")) return;
   const box = $("activityBody"); if (!box) return;
   const active = Object.entries(drafts || {}).filter(([,d]) => d && (d.thinking || (d.steps && d.steps.length) || d.status));
   let html = "";
@@ -2070,7 +2142,32 @@ if($("savePresetBtn"))$("savePresetBtn").onclick=()=>{
   const move = dir=>{ const o = PANEL.order.slice(); const i = o.indexOf(pickAid), j = i+dir; if (j<0||j>=o.length) return; [o[i],o[j]]=[o[j],o[i]]; setPanel({order:o}); };
   $("pkUp").onclick = ()=>move(-1); $("pkDown").onclick = ()=>move(1);
   $("pkRefresh").onclick = ()=>{ $("pkSrc").textContent = "refreshing…"; loadModels(true); };
-  document.addEventListener("keydown", e=>{ if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); closeWorkspace(); closeActivity(); } });
+  document.addEventListener("visibilitychange", ()=>{ if (!document.hidden) kick(); else clearTimeout(pollTimer); });
+  $("typing").addEventListener("click", async e=>{
+    const sk = e.target.closest && e.target.closest("[data-skip-aid]");
+    if (sk){ try{ await api("POST","/api/skip",{aid:sk.dataset.skipAid}); toast("Skipping "+(NAMES[sk.dataset.skipAid]||sk.dataset.skipAid)+"…"); kick(); }catch(err){} return; }
+    if (e.target.closest && (e.target.closest("[data-open-activity]") || e.target.closest(".bubble.draft"))) openActivity();
+  });
+  $("list").addEventListener("click", async e=>{
+    const pb = e.target.closest && e.target.closest("[data-empty-preset]");
+    if (!pb || busy) return;
+    pb.disabled = true;
+    try{
+      const r = await api("POST", "/api/presets/deploy", {id: pb.dataset.emptyPreset, new_chat: false});
+      CFG = await api("GET", "/api/config"); syncAgentNames(); kick();
+      const skipMsg = (r.skipped && r.skipped.length) ? (" (skipped: " + r.skipped.join(", ") + ")") : "";
+      toast("Applied " + (r.name || r.preset) + skipMsg);
+    }catch(err){ toast(err.message || "Could not apply preset."); pb.disabled = false; }
+  });
+  document.addEventListener("keydown", e=>{
+    if (e.key === "Escape"){ closeMenus(); closeDlg(); closeSearch(); closePicker(); closeSheet(); closeWorkspace(); closeActivity(); return; }
+    const mod = e.ctrlKey || e.metaKey;
+    const typingField = e.target && e.target.matches && e.target.matches("input,textarea,select,[contenteditable]");
+    if (mod && !e.shiftKey && !e.altKey && e.code === "KeyK"){ e.preventDefault(); openSearch(); return; }
+    if (mod && !e.shiftKey && !e.altKey && e.code === "Period"){ e.preventDefault(); $("activityRoot").classList.contains("open") ? closeActivity() : openActivity(); return; }
+    if (e.altKey && !mod && !typingField && e.code === "KeyN" && !busy){ e.preventDefault(); newChat(); return; }
+    if (e.altKey && !mod && !typingField && e.code === "KeyS" && busy){ e.preventDefault(); $("skipBtn").click(); return; }
+  });
   const ta = $("input");
   $("clipBtn").onclick = ()=>$("fileIn").click();
   $("fileIn").onchange = e=>{ addFiles(e.target.files); e.target.value = ""; };
