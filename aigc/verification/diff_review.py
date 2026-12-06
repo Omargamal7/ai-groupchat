@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 import hashlib
+import re
 import subprocess
 import threading
 import time
@@ -9,8 +10,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from aigc import config
-from aigc.adapters.runner import Runner, resolve_bin
 from aigc.core.contracts import ReviewVerdict
 from aigc.verification.verdicts import parse_verdict
 
@@ -23,6 +22,9 @@ _VENDOR_PREFERENCE: Dict[str, Tuple[str, str]] = {
     "claude": ("gpt", "gemini"),
     "gemini": ("claude", "gpt"),
 }
+
+_NATIVE_VENDORS = ("gpt", "gemini", "claude")
+_SEAT_ID_RE = re.compile(r"^seat-(gpt|gemini|claude)-[a-z0-9_-]{1,32}$")
 
 VALID_STATES = (
     "queued",
@@ -37,18 +39,22 @@ VALID_STATES = (
 
 def builder_vendor(builder_aid: str) -> str:
     """Resolve a native agent or custom seat ID to its base vendor (gpt/gemini/claude)."""
-    return config.base_cli(builder_aid or "")
+    aid = builder_aid or ""
+    if aid in _NATIVE_VENDORS:
+        return aid
+    m = _SEAT_ID_RE.fullmatch(aid)
+    return m.group(1) if m else ""
 
 
 def pick_reviewers(builder_aid: str, available_vendors: Sequence[str]) -> List[str]:
     """Select [primary, fallback] cross-vendor reviewers; never returns the builder's vendor."""
     b_vendor = builder_vendor(builder_aid)
-    avail = {v for v in available_vendors if v in config.AGENT_IDS}
+    avail = {v for v in available_vendors if v in _NATIVE_VENDORS}
     if b_vendor in _VENDOR_PREFERENCE:
         ordered = [v for v in _VENDOR_PREFERENCE[b_vendor] if v in avail and v != b_vendor]
         return ordered[:2]
     # Unknown builder: allow any two distinct native vendors.
-    return [v for v in config.AGENT_IDS if v in avail][:2]
+    return [v for v in _NATIVE_VENDORS if v in avail][:2]
 
 
 @dataclass
@@ -169,44 +175,6 @@ def build_diff_review_prompt(
         "Use approve only with zero blocking findings. Use request_changes for fixable defects.\n"
         f"DIFF-{nonce}\n{snapshot.text}\nEND-DIFF-{nonce}\n"
     )
-
-
-def default_cli_invoker(
-    cfg: Dict[str, Any],
-    runner: Runner,
-    cwd: Path,
-) -> Callable[[str, str, float], Tuple[bool, str, str]]:
-    """Build a read-only CLI invoker bound to `runner` so Stop cancels the reviewer subprocess tree."""
-
-    def invoke(reviewer_aid: str, prompt: str, timeout_sec: float) -> Tuple[bool, str, str]:
-        binp = resolve_bin(reviewer_aid, cfg)
-        if not binp:
-            return False, "", f"{reviewer_aid} CLI not found"
-        if reviewer_aid == "gpt":
-            cmd = [binp, "exec", "-s", "read-only", "--ephemeral", "--skip-git-repo-check", "-"]
-            res = runner.call("gpt", cmd, prompt, timeout_sec, cwd)
-        elif reviewer_aid == "claude":
-            cmd = [binp, "-p", "--tools", "", "--permission-mode", "dontAsk", "--output-format", "text"]
-            res = runner.call("claude", cmd, prompt, timeout_sec, cwd)
-        elif reviewer_aid == "gemini":
-            t_flag = f"{max(15, int(timeout_sec))}s"
-            cmd = [binp, "--output-format", "text", "--print-timeout", t_flag, "-p", prompt]
-            res = runner.call("gemini", cmd, None, timeout_sec, cwd)
-        else:
-            return False, "", f"unsupported reviewer {reviewer_aid}"
-
-        if res.get("aborted") == "cancelled":
-            return False, "", "cancelled"
-        if res.get("timed_out"):
-            return False, "", f"timed out after {int(timeout_sec)}s"
-        if res.get("rc") != 0:
-            err = (res.get("err") or res.get("out") or f"exit {res.get('rc')}").strip()
-            return False, "", err[:500]
-        return True, (res.get("out") or "").strip(), ""
-
-    return invoke
-
-
 
 
 class ReviewCache:
