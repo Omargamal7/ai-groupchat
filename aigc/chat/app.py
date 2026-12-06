@@ -1668,9 +1668,9 @@ class App:
             DEFAULT_REVIEW_TIMEOUT_SEC,
             ReviewCache,
             ReviewJob,
-            default_cli_invoker,
             pick_reviewers,
         )
+        from aigc.adapters.review_invoker import default_cli_invoker
         if self.diff_review_cache is None:
             self.diff_review_cache = ReviewCache()
 
