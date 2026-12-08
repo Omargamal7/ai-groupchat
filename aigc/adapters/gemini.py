@@ -99,7 +99,8 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             result.update(ev.get("result") or {})
         return None
 
-    r = runner.call("gemini", cmd, None, timeout, cwd, on_line)
+    runner_aid = str(sel.get("aid") or "").strip() or "gemini"
+    r = runner.call(runner_aid, cmd, None, timeout, cwd, on_line)
     meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
     usage = result.get("stats") or result.get("usage")
     if isinstance(usage, dict) and usage:

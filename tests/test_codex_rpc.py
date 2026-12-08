@@ -1,12 +1,15 @@
 """P2 Slice 2.3: Codex app-server JSON-RPC backend and registry integration."""
+from collections import deque
 import importlib
 import json
+import os
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from aigc.adapters.codex_rpc import CodexRpcExecutionBackend
 from aigc.core.budget import Cancelled
@@ -17,8 +20,14 @@ from tests.test_http_e2e import _ServerTestBase
 
 FAKE_CODEX_SCRIPT = r"""import json, os, sys, time
 scenario = json.loads(open(os.environ["FAKE_CODEX_SCENARIO"]).read())
+env_capture = {k: os.environ.get(k) for k in scenario.get("capture_env", [])}
 with open(scenario["log"], "a") as lf:
-    lf.write(json.dumps({"hello": True, "pid": os.getpid(), "argv": sys.argv[1:]}) + "\n")
+    lf.write(json.dumps({"hello": True, "pid": os.getpid(), "argv": sys.argv[1:], "env": env_capture}) + "\n")
+if scenario.get("behavior") == "early_stderr_crash":
+    for line in scenario.get("stderr_lines", []):
+        sys.stderr.write(line + "\n")
+    sys.stderr.flush()
+    sys.exit(2)
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -43,12 +52,26 @@ for raw in sys.stdin:
         sys.stdout.write(json.dumps({"id": rid, "result": {"thread": {"id": "thr-1", "model": reported}, "model": reported}}) + "\n")
         sys.stdout.flush()
     elif method == "turn/start":
+        behavior = scenario.get("behavior", "ok")
+        if behavior == "burst_large":
+            lines = [
+                json.dumps({"id": rid, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}}),
+            ]
+            chunks = scenario.get("chunks", ["Hello ", "from Codex RPC!"])
+            for chunk in chunks:
+                lines.append(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "thr-1", "turnId": "turn-1", "itemId": "it-1", "delta": chunk}}))
+            lines.append(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}}}))
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.stdout.flush()
+            continue
         sys.stdout.write(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}}) + "\n")
         sys.stdout.flush()
-        behavior = scenario.get("behavior", "ok")
         if behavior == "hang":
             time.sleep(30)
         elif behavior == "premature_eof":
+            for line in scenario.get("stderr_lines", []):
+                sys.stderr.write(line + "\n")
+            sys.stderr.flush()
             sys.stdout.write("123\n[1,2]\n")
             sys.stdout.write(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "thr-1", "turnId": "turn-1", "itemId": "it-1", "delta": "partial"}}) + "\n")
             sys.stdout.flush()
@@ -64,6 +87,9 @@ for raw in sys.stdin:
             sys.stdout.write(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}}}) + "\n")
             sys.stdout.flush()
         elif behavior == "failed":
+            for line in scenario.get("stderr_lines", []):
+                sys.stderr.write(line + "\n")
+            sys.stderr.flush()
             sys.stdout.write(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "failed", "error": {"message": "rate limit"}}}}) + "\n")
             sys.stdout.flush()
         else:
@@ -195,6 +221,84 @@ class CodexRpcBackendTests(unittest.TestCase):
             self.assertTrue(res.timed_out)
             recs2 = [json.loads(line) for line in log2.read_text().splitlines()]
             self.assertTrue(pid_gone(recs2[0]["pid"]))
+
+    def test_env_scrubs_api_keys_and_tokens_and_supports_extra_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            log = tmp / "codex_env.log"
+            watched = [
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "CUSTOM_API_KEY",
+                "MY_AUTH_TOKEN",
+                "CLOUD_ACCESS_TOKEN",
+                "NO_COLOR",
+                "SCOPED_OPT_IN_API_KEY",
+            ]
+            exe = _make_fake_codex(tmp, {"log": str(log), "capture_env": watched})
+            poisoned = {
+                "OPENAI_API_KEY": "sk-openai-secret",
+                "CODEX_API_KEY": "sk-codex-secret",
+                "ANTHROPIC_API_KEY": "sk-ant-secret",
+                "CUSTOM_API_KEY": "custom-secret",
+                "MY_AUTH_TOKEN": "auth-secret",
+                "CLOUD_ACCESS_TOKEN": "access-secret",
+            }
+            with patch.dict(os.environ, poisoned, clear=False):
+                b = CodexRpcExecutionBackend(
+                    "rpc-codex",
+                    str(exe),
+                    expected_model="gpt-6.2-sol",
+                    extra_env={"SCOPED_OPT_IN_API_KEY": "explicit-only"},
+                )
+                res = b.invoke(ProviderCallRequest(aid="rpc-codex", role="worker", prompt="Env check"))
+            self.assertTrue(res.ok, res.error)
+            recs = [json.loads(line) for line in log.read_text().splitlines()]
+            seen_env = recs[0]["env"]
+            for secret_key in poisoned:
+                self.assertIsNone(seen_env[secret_key], f"{secret_key} leaked into Codex RPC child env")
+            self.assertEqual(seen_env["NO_COLOR"], "1")
+            self.assertEqual(seen_env["SCOPED_OPT_IN_API_KEY"], "explicit-only")
+
+    def test_bounded_stderr_capture_on_premature_exit_and_early_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            stderr_lines = [f"codex-err-line-{i}" for i in range(30)]
+            log1 = tmp / "codex_premature.log"
+            exe1 = _make_fake_codex(tmp, {"log": str(log1), "behavior": "premature_eof", "stderr_lines": stderr_lines})
+            b1 = CodexRpcExecutionBackend("rpc-codex", str(exe1), expected_model="gpt-6.2-sol")
+            res1 = b1.invoke(ProviderCallRequest(aid="rpc-codex", role="worker", prompt="Crash with stderr"))
+            self.assertFalse(res1.ok)
+            self.assertIn("prematurely", res1.error.lower())
+            self.assertIn("codex-err-line-29", res1.error)
+            self.assertNotIn("codex-err-line-0", res1.error)
+            self.assertIsInstance(b1.last_stderr_tail, deque)
+            self.assertEqual(b1.last_stderr_tail.maxlen, 20)
+            self.assertEqual(len(b1.last_stderr_tail), 20)
+            self.assertEqual(b1.last_stderr_tail[0], "codex-err-line-10")
+            self.assertEqual(b1.last_stderr_tail[-1], "codex-err-line-29")
+
+            log2 = tmp / "codex_early.log"
+            exe2 = _make_fake_codex(tmp, {"log": str(log2), "behavior": "early_stderr_crash", "stderr_lines": ["app-server failed to start"]})
+            b2 = CodexRpcExecutionBackend("rpc-codex", str(exe2), expected_model="gpt-6.2-sol")
+            res2 = b2.invoke(ProviderCallRequest(aid="rpc-codex", role="worker", prompt="Early crash"))
+            self.assertFalse(res2.ok)
+            self.assertIn("app-server failed to start", res2.error)
+
+    def test_buffered_4096_reads_handle_large_multichunk_and_multiline_burst(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            log = tmp / "codex_large.log"
+            big_chunk = "X" * 10000 + "Y" * 10000
+            chunks_in = ["start-", big_chunk, "-middle-", "finish"]
+            exe = _make_fake_codex(tmp, {"log": str(log), "behavior": "burst_large", "chunks": chunks_in})
+            got = []
+            b = CodexRpcExecutionBackend("rpc-codex", str(exe), expected_model="gpt-6.2-sol", on_chunk=got.append)
+            res = b.invoke(ProviderCallRequest(aid="rpc-codex", role="worker", prompt="Large burst"))
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(got, chunks_in)
+            self.assertEqual(res.text, "".join(chunks_in))
 
 
 class CodexRpcRegistryHttpTests(_ServerTestBase):

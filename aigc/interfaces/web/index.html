@@ -1007,12 +1007,13 @@ function kick(){ stateEtag = ""; clearTimeout(pollTimer); polling = false; poll(
 /* ---------- lineup (per thread) ---------- */
 function modelLabel(aid, id){
   if (!id) return "default";
-  const list = (MODELS[baseCli(aid) || aid] && MODELS[baseCli(aid) || aid].models) || [];
+  const list = ((MODELS[aid] || MODELS[baseCli(aid)] || {}).models) || [];
   const hit = list.find(m => m.id === id);
   return hit ? hit.label : id;
 }
 function statusClass(aid){
-  const x = (CFG && CFG.health || {})[baseCli(aid) || aid];
+  const health = (CFG && CFG.health) || {};
+  const x = health[aid] || health[baseCli(aid)];
   if (!x) return "";
   if (!x.bin || x.auth_ok === false) return "bad";
   return "ok";
@@ -1146,14 +1147,14 @@ async function loadModels(force){
 function openPicker(aid){ pickAid = aid; renderPicker(); $("pickRoot").classList.add("open"); }
 function closePicker(){ pickAid = null; $("pickRoot").classList.remove("open"); }
 function effortsFor(aid, modelId){
-  const cat = MODELS[baseCli(aid) || aid] || {};
+  const cat = MODELS[aid] || MODELS[baseCli(aid)] || {};
   const hit = (cat.models||[]).find(m => m.id === modelId);
   if (hit && hit.efforts && hit.efforts.length) return {list: hit.efforts, def: hit.default_effort || ""};
   return {list: cat.efforts || [], def: ""};
 }
 function renderPicker(){
   const a = pickAid; if (!a || !PANEL) return;
-  const s = PANEL.agents[a], base = baseCli(a), acp = /^(?:acp|rpc)-/.test(a), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : MODELS[base || a] || {models:[], efforts:[]};
+  const s = PANEL.agents[a], base = baseCli(a), acp = /^(?:acp|rpc)-/.test(a), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : (MODELS[a] || MODELS[base] || {models:[], efforts:[]});
   $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
   $("pkTitle").textContent = NAMES[a] + " in this thread";
   $("pkOn").checked = !!s.enabled;
@@ -1434,7 +1435,7 @@ async function sendVerifyFeedback(traceId, feedback){
 function openDlg(title, html){ closeMenus(); $("dlgTitle").textContent = title; $("dlgBody").innerHTML = html; $("dlgRoot").classList.add("open"); }
 function closeDlg(){ $("dlgRoot").classList.remove("open"); }
 function modelOptions(aid, current){
-  const models = (MODELS[aid] && MODELS[aid].models) || [];
+  const models = ((MODELS[aid] || MODELS[baseCli(aid)] || {}).models) || [];
   let h = '<option value="">Default model</option>' + models.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.label)+'</option>').join("");
   if (current && !models.some(m=>m.id === current)) h += '<option value="'+esc(current)+'">'+esc(current)+'</option>';
   return h;
@@ -1509,7 +1510,7 @@ function openCompare(){
   if (busy){ toast("Wait until the AIs finish, or press Stop."); return; }
   if (!$("input").value.trim() && !PENDING.length){ toast("Write the question to test in the message box first."); $("input").focus(); return; }
   if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
-  const first = (PANEL && PANEL.order.find(a=>!/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled)) || "gpt";
+  const first = baseCli(PANEL && PANEL.order.find(a=>!!baseCli(a) && PANEL.agents[a].enabled)) || "gpt";
   const side = k=>'<div><div class="sec" style="margin-top:6px">Setting '+k.toUpperCase()+'</div><div class="field"><label for="cmpM'+k+'">Model</label><select id="cmpM'+k+'"></select></div><div class="field"><label for="cmpE'+k+'">Effort</label><select id="cmpE'+k+'"></select></div></div>';
   openDlg("Blind test",
     '<p class="hint" style="margin:10px 0 4px">Your message goes to one AI twice, with two settings. You see Answer 1 and Answer 2 without labels, pick the better one, and then the settings are revealed. Blind tests run read-only.</p>' +

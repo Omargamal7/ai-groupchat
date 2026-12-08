@@ -477,7 +477,7 @@ class App:
             use_full = bool(panel.get("full")) and is_exec
             use_mode = ag_cfg.get("mode", "normal") if is_exec else "normal"
             use_web = bool(ag_cfg.get("full_web") if use_full else ag_cfg.get("web")) if is_exec else False
-            sel = dict(ag_cfg, mode=use_mode, full=use_full, web=use_web)
+            sel = dict(ag_cfg, aid=aid, mode=use_mode, full=use_full, web=use_web)
             cwd = config.WORK_DIR
             if is_exec and (use_mode == "cli" or use_full):
                 if panel.get("workdir"):
@@ -549,7 +549,7 @@ class App:
         base = config.base_cli(aid)
         binp = resolve_bin(base, cfg)
         t0 = time.time()
-        sel = dict(panel["agents"][aid], full=bool(panel.get("full")))
+        sel = dict(panel["agents"][aid], aid=aid, full=bool(panel.get("full")))
         if sel["full"]:
             sel["web"] = bool(sel.get("full_web", False))
         cwd = config.WORK_DIR
@@ -749,7 +749,7 @@ class App:
                 return False, "Use the orchestrator or switch to direct chat for this action."
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
-            if not any(m["role"] in config.AGENT_IDS and m["kind"] in ("msg", "compare") for m in self.chat.messages):
+            if not any(m["role"] in config.AGENT_IDS + self._seat_ids() and m["kind"] in ("msg", "compare") for m in self.chat.messages):
                 return False, "Nothing to sum up yet."
             candidate = dict(self.cfg, summary_agent=aid)
             try:
@@ -817,7 +817,7 @@ class App:
         if kind == "summary":
             over = dict(over, **config.SUMMARY_SETTINGS)
         history = [x for x in chat.messages if x["seq"] < seq]
-        self._set_job(f"Retrying {self._agent_meta()[aid]['name']}")
+        self._set_job(f"Retrying {self._agent_meta().get(aid, {}).get('name', aid)}")
         try:
             res, meta, _partial = self._run_agent(chat, aid, history, kind, over)
         except Exception:
@@ -973,7 +973,7 @@ class App:
                 panel = copy.deepcopy(src.panel)
                 old = (src.memo or {}).get("text") or ""
             rules, convo = memo_prompt(user, old, "\n\n".join(b for _, b in take))
-            sel = dict(panel["agents"][aid], mode="normal", web=False, full=False, effort="low")
+            sel = dict(panel["agents"][aid], aid=aid, mode="normal", web=False, full=False, effort="low")
             timeout = int(self.cfg.get("timeout_sec") or 300)
             nothing = {"images": [], "dirs": []}
             r = catalog.RUNNERS[aid](self.bg_runner, binp, sel, config.WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
@@ -1006,7 +1006,7 @@ class App:
             target = str(aid or "").strip() or (self.typing[0] if self.typing else "")
             if target:
                 self.skipped_aids.add(target)
-            runner_aid = (config.base_cli(target) or target) if target else None
+            runner_aid = target or None
         self.runner.skip_current(runner_aid)
         return True
 
@@ -1097,7 +1097,7 @@ class App:
                 raise ValueError(f"`{config.AGENT_META[base]['cli']}` not found on PATH.")
             panel_snap = copy.deepcopy(self.chat.panel)
             sel = dict(panel_snap["agents"].get(leader, {"model": "", "effort": "", "mode": "normal", "web": False}),
-                       mode="normal", web=False, full=False, full_web=False)
+                       aid=leader, mode="normal", web=False, full=False, full_web=False)
             self._claim()
             self.job = f"Leader ({self._agent_meta().get(leader, {}).get('name', leader)}) building team"
 
@@ -1616,7 +1616,7 @@ class App:
                 cand = Path(os.path.expanduser(panel["workdir"]))
                 if cand.is_dir():
                     cwd = cand
-        self._set_job(f"Verifying {config.AGENT_META[worker]['name']}")
+        self._set_job(f"Verifying {self._agent_meta().get(worker, {}).get('name', worker)}")
         try:
             with self.verify_lock:
                 if self.runner.cancel.is_set():

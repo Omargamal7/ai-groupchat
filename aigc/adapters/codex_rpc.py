@@ -5,6 +5,7 @@ zero-inference `model/list` discovery, runs ephemeral read-only threads via
 `thread/start` + `turn/start`, streams `item/agentMessage/delta`, and enforces
 process-group cancellation on Stop.
 """
+from collections import deque
 import json
 import os
 import select
@@ -12,12 +13,31 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Dict, Mapping, Optional
 
 from aigc import config
+from aigc.adapters.runner import child_env
 from aigc.core.budget import Cancelled
 from aigc.core.contracts import ProviderCallRequest, ProviderCallResult, ProviderCapabilities
+
+_READ_CHUNK_BYTES = 4096
+_MAX_LINE_BYTES = 4_000_000
+_STDERR_TAIL_MAXLEN = 20
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN")
+
+
+def _drain_stderr(stream, tail_buf: deque, lock: threading.Lock) -> None:
+    """Continuously drain child stderr into a bounded deque to avoid pipe stalls."""
+    try:
+        for raw in iter(lambda: stream.readline(_READ_CHUNK_BYTES), b""):
+            line = raw.decode("utf-8", "replace").strip()[:300]
+            if line:
+                with lock:
+                    tail_buf.append(line)
+    except (OSError, ValueError):
+        pass
 
 
 class CodexRpcExecutionBackend:
@@ -31,6 +51,7 @@ class CodexRpcExecutionBackend:
         expected_model: str = "",
         cancel=None,
         on_chunk: Optional[Callable[[str], None]] = None,
+        extra_env: Optional[Mapping[str, str]] = None,
         probe_timeout_sec: float = 12.0,
     ):
         self.aid = aid
@@ -38,19 +59,60 @@ class CodexRpcExecutionBackend:
         self.expected_model = expected_model.strip()
         self.cancel = cancel
         self.on_chunk = on_chunk
+        self.extra_env = dict(extra_env or {})
         self.probe_timeout_sec = probe_timeout_sec
         self._next_id = 0
+        self._streams_lock = threading.Lock()
+        self._streams: Dict[object, dict] = {}
+        self.last_stderr_tail: deque = deque(maxlen=_STDERR_TAIL_MAXLEN)
 
     def _next_req_id(self) -> int:
         self._next_id += 1
         return self._next_id
 
+    def _env(self) -> Dict[str, str]:
+        env = child_env(self.aid)
+        for key in list(env):
+            if key.upper().endswith(_SECRET_ENV_SUFFIXES):
+                env.pop(key, None)
+        env.update(self.extra_env)
+        return env
+
+    def _stderr_hint(self, proc, wait: bool = False) -> str:
+        if proc is None:
+            return ""
+        with self._streams_lock:
+            state = self._streams.get(proc)
+        if not state:
+            return ""
+        if wait:
+            state["stderr_thread"].join(timeout=0.5)
+        elif proc.poll() is not None:
+            state["stderr_thread"].join(timeout=0.1)
+        with state["stderr_lock"]:
+            lines = list(state["stderr_tail"])[-5:]
+        return " | ".join(lines)
+
+    def _with_stderr(self, proc, message: str, wait: bool = False) -> str:
+        if "(stderr:" in message:
+            return message
+        hint = self._stderr_hint(proc, wait=wait)
+        return f"{message} (stderr: {hint})" if hint else message
+
     def _kill_proc(self, proc) -> None:
         if proc is None:
             return
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+        with self._streams_lock:
+            state = self._streams.pop(proc, None)
+        if proc.pid and proc.pid > 1:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
             try:
                 proc.kill()
             except OSError:
@@ -59,22 +121,47 @@ class CodexRpcExecutionBackend:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             pass
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
-            if pipe is not None:
+        stderr_thread = state["stderr_thread"] if state else None
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1.0)
+        for pipe, still_reading in (
+            (proc.stdin, False),
+            (proc.stdout, False),
+            (proc.stderr, stderr_thread is not None and stderr_thread.is_alive()),
+        ):
+            if pipe is not None and not still_reading:
                 try:
                     pipe.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
     def _spawn(self, cwd: str):
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             [self.executable, "app-server", "--stdio"],
             cwd=cwd,
+            env=self._env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        stderr_tail: deque = deque(maxlen=_STDERR_TAIL_MAXLEN)
+        stderr_lock = threading.Lock()
+        stderr_thread = threading.Thread(
+            target=_drain_stderr,
+            args=(proc.stderr, stderr_tail, stderr_lock),
+            daemon=True,
+        )
+        stderr_thread.start()
+        with self._streams_lock:
+            self._streams[proc] = {
+                "buf": bytearray(),
+                "stderr_tail": stderr_tail,
+                "stderr_lock": stderr_lock,
+                "stderr_thread": stderr_thread,
+            }
+            self.last_stderr_tail = stderr_tail
+        return proc
 
     def _send(self, proc, payload: dict) -> None:
         raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -83,26 +170,44 @@ class CodexRpcExecutionBackend:
 
     def _read_line(self, proc, deadline: float):
         fd = proc.stdout.fileno()
-        buf = bytearray()
+        with self._streams_lock:
+            state = self._streams.get(proc)
+        buf = state["buf"] if state is not None else bytearray()
         while True:
             if self.cancel is not None and self.cancel.is_set():
                 raise Cancelled("Cancelled by user")
+            nl = buf.find(b"\n")
+            if nl != -1:
+                if nl > _MAX_LINE_BYTES:
+                    raise ValueError("Codex RPC response line exceeded 4 MB limit")
+                line = bytes(buf[:nl])
+                del buf[:nl + 1]
+                return line.decode("utf-8", "replace")
+            if len(buf) > _MAX_LINE_BYTES:
+                raise ValueError("Codex RPC response line exceeded 4 MB limit")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Codex app-server RPC timed out")
             ready, _, _ = select.select([fd], [], [], min(0.05, remaining))
             if not ready:
-                if proc.poll() is not None and not buf:
-                    return None
-                continue
-            ch = os.read(fd, 1)
-            if not ch:
-                return buf.decode("utf-8", "replace") if buf else None
-            if ch == b"\n":
-                return buf.decode("utf-8", "replace")
-            buf.extend(ch)
-            if len(buf) > 4_000_000:
-                raise ValueError("Codex RPC response line exceeded 4 MB limit")
+                if proc.poll() is not None:
+                    ready, _, _ = select.select([fd], [], [], 0)
+                    if not ready:
+                        if buf:
+                            line = bytes(buf).decode("utf-8", "replace")
+                            buf.clear()
+                            return line
+                        return None
+                else:
+                    continue
+            chunk = os.read(fd, _READ_CHUNK_BYTES)
+            if not chunk:
+                if buf:
+                    line = bytes(buf).decode("utf-8", "replace")
+                    buf.clear()
+                    return line
+                return None
+            buf.extend(chunk)
 
     def _decline_server_request(self, proc, msg: dict) -> None:
         if "id" in msg and "method" in msg:
@@ -121,7 +226,9 @@ class CodexRpcExecutionBackend:
         while True:
             line = self._read_line(proc, deadline)
             if line is None:
-                raise ValueError(f"Codex app-server closed before responding to {method}.")
+                raise ValueError(
+                    self._with_stderr(proc, f"Codex app-server closed before responding to {method}.", wait=True)
+                )
             line = line.strip()
             if not line:
                 continue
@@ -135,7 +242,7 @@ class CodexRpcExecutionBackend:
                 if msg.get("error") is not None:
                     err = msg["error"]
                     detail = err.get("message") if isinstance(err, dict) else str(err)
-                    raise ValueError(f"Codex {method} failed: {detail}")
+                    raise ValueError(self._with_stderr(proc, f"Codex {method} failed: {detail}"))
                 res = msg.get("result")
                 return res if isinstance(res, dict) else {}
             if "id" in msg and "method" in msg:
@@ -260,8 +367,11 @@ class CodexRpcExecutionBackend:
             t_obj = t_res.get("thread") if isinstance(t_res.get("thread"), dict) else {}
             thread_id = str(t_obj.get("id") or t_res.get("threadId") or "").strip()
             if not thread_id:
-                return ProviderCallResult(ok=False, error="Codex thread/start did not return a threadId.",
-                                          latency_sec=time.monotonic() - t0)
+                return ProviderCallResult(
+                    ok=False,
+                    error=self._with_stderr(proc, "Codex thread/start did not return a threadId."),
+                    latency_sec=time.monotonic() - t0,
+                )
             actual_model = str(t_res.get("model") or t_obj.get("model") or "").strip()
             if target_model and actual_model and actual_model != target_model:
                 return ProviderCallResult(
@@ -308,14 +418,18 @@ class CodexRpcExecutionBackend:
             if not completed:
                 return ProviderCallResult(
                     ok=False,
-                    error="Codex app-server exited prematurely before turn/completed.",
+                    error=self._with_stderr(
+                        proc,
+                        "Codex app-server exited prematurely before turn/completed.",
+                        wait=True,
+                    ),
                     model_version=model_version,
                     latency_sec=time.monotonic() - t0,
                 )
             if turn_error:
                 return ProviderCallResult(
                     ok=False,
-                    error=turn_error,
+                    error=self._with_stderr(proc, turn_error),
                     model_version=model_version,
                     latency_sec=time.monotonic() - t0,
                 )
@@ -324,7 +438,7 @@ class CodexRpcExecutionBackend:
             if not text.strip():
                 return ProviderCallResult(
                     ok=False,
-                    error="Codex app-server returned an empty response.",
+                    error=self._with_stderr(proc, "Codex app-server returned an empty response."),
                     model_version=model_version,
                     latency_sec=time.monotonic() - t0,
                 )
@@ -348,12 +462,13 @@ class CodexRpcExecutionBackend:
             raise
         except TimeoutError as exc:
             return ProviderCallResult(
-                ok=False, error=str(exc), timed_out=True,
+                ok=False, error=self._with_stderr(proc, str(exc)), timed_out=True,
                 model_version=model_version, latency_sec=time.monotonic() - t0,
             )
         except (OSError, ValueError) as exc:
             return ProviderCallResult(
-                ok=False, error=str(exc),
+                ok=False,
+                error=self._with_stderr(proc, str(exc), wait=proc is not None and proc.poll() is not None),
                 model_version=model_version, latency_sec=time.monotonic() - t0,
             )
         finally:

@@ -76,7 +76,8 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             errors.append(str(ev.get("message") or ev))
         return None
 
-    r = runner.call("gpt", cmd, rules + "\n\n" + convo, timeout, cwd, on_line)
+    runner_aid = str(sel.get("aid") or "").strip() or "gpt"
+    r = runner.call(runner_aid, cmd, rules + "\n\n" + convo, timeout, cwd, on_line)
     try:
         text = Path(last_path).read_text(encoding="utf-8", errors="replace").strip()
     except OSError:

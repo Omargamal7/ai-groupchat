@@ -54,7 +54,6 @@ class TestAuditGates(unittest.TestCase):
         src = (REPO_ROOT / "aigc/chat/app.py").read_text(encoding="utf-8")
         self.assertIn("from aigc.adapters.review_invoker import default_cli_invoker", src)
 
-    @unittest.expectedFailure  # Remove once P0 RPC-adapters ticket lands
     def test_rpc_adapters_scrub_env_and_avoid_1byte_reads(self):
         """P0 #3 & Runtime: RPC backends must pass sanitized env= and avoid 1-byte os.read(fd, 1)."""
         for rel in ("aigc/adapters/codex_rpc.py", "aigc/adapters/pi_rpc.py"):
@@ -72,7 +71,6 @@ class TestAuditGates(unittest.TestCase):
                 kw_names = {kw.arg for kw in call.keywords if kw.arg}
                 self.assertIn("env", kw_names, f"{rel} spawns subprocess without sanitized env=")
 
-    @unittest.expectedFailure  # Remove once P0 RPC-adapters ticket lands
     def test_pi_rpc_on_failure_is_single_arg(self):
         """P0 #2: on_failure callback must match free_pool.record_failure(error) 1-arg arity."""
         src = (REPO_ROOT / "aigc/adapters/pi_rpc.py").read_text(encoding="utf-8")

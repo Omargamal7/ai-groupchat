@@ -169,7 +169,7 @@ def provider_capabilities(
                 enforcement_method="none",
                 reason="gemini stream guard inactive",
             )
-        agent_cfg = ((panel or {}).get("agents") or {}).get("gemini") or {}
+        agent_cfg = ((panel or {}).get("agents") or {}).get(aid) or {}
         mode = "normal" if role == "reviewer" else str(agent_cfg.get("mode") or "normal")
         if mode not in config.GEMINI_AGENTS:
             mode = "normal"
@@ -248,10 +248,11 @@ class AdapterExecutionBackend:
                 f"read-only execution required for {request.aid}: {caps.reason or 'not enforced'}"
             )
 
-        runner_fn = catalog.RUNNERS.get(request.aid)
+        base = config.base_cli(request.aid)
+        runner_fn = catalog.RUNNERS.get(base)
         if runner_fn is None:
             raise Blocked(f"no runner registered for {request.aid}")
-        binp = resolve_bin(request.aid, self.cfg)
+        binp = resolve_bin(base, self.cfg)
         if not binp:
             raise Blocked(f"{request.aid} binary not found")
 
@@ -260,6 +261,7 @@ class AdapterExecutionBackend:
         if mode not in config.MODES:
             mode = "normal"
         sel: Dict[str, Any] = {
+            "aid": request.aid,
             "model": request.model or agent_panel.get("model") or "",
             "effort": request.effort or agent_panel.get("effort") or "",
             "mode": mode,

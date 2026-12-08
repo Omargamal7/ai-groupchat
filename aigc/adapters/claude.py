@@ -74,7 +74,8 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             result.update(ev)
         return None
 
-    r = runner.call("claude", cmd, convo, timeout, cwd, on_line)
+    runner_aid = str(sel.get("aid") or "").strip() or "claude"
+    r = runner.call(runner_aid, cmd, convo, timeout, cwd, on_line)
     meta = {"effort": sel["effort"]} if sel["effort"] else {}
     if r["aborted"]:
         return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
