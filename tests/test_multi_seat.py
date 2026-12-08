@@ -431,12 +431,14 @@ class MultiSeatHttpTests(_ServerTestBase):
 
         def fake_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             seen_aids.append(sel.get("aid"))
-            if "Assign every task index" in rules:
-                return {"ok": True, "text": json.dumps({"assignments": [{"task": 0, "agent": sid}]}), "meta": {}}
             if '"action":"delegate"' in rules:
                 return {
                     "ok": True,
-                    "text": json.dumps({"action": "delegate", "tasks": ["Do work"]}),
+                    "text": json.dumps({
+                        "action": "delegate",
+                        "tasks": ["Do work"],
+                        "assignments": [{"task": 0, "agent": sid}],
+                    }),
                     "meta": {},
                 }
             return {"ok": True, "text": "Final synthesized answer", "meta": {}}
@@ -451,8 +453,7 @@ class MultiSeatHttpTests(_ServerTestBase):
             self.assertEqual(st_send, 200, r)
             self._wait_idle()
 
-        self.assertIn("claude", seen_aids)
-        self.assertIn(sid, seen_aids)
+        self.assertEqual(seen_aids, ["claude", sid, "claude"])
 
     def test_add_seat_rejects_invalid_base(self):
         st, _, _ = self._api_post("/api/seats/add", {"base": "unknown"}, token=self.token)
@@ -468,6 +469,12 @@ class MultiSeatHttpTests(_ServerTestBase):
         self.assertEqual(self.app.chat.panel.get("leader"), "gemini")
 
     def test_leader_auto_compose_creates_specialist_team_and_new_chat(self):
+        # Configure leader with high effort to verify auto_compose_team forces effort="low"
+        st_pan, _, _ = self._api_post("/api/panel", {
+            "agents": {"gemini": {"effort": "high"}},
+        }, token=self.token)
+        self.assertEqual(st_pan, 200)
+
         plan_json = (
             '{"rationale":"Split architecture and verification across GPT and Claude.",'
             '"seats":['
@@ -475,7 +482,10 @@ class MultiSeatHttpTests(_ServerTestBase):
             '{"base":"claude","name":"Claude Reviewer","role":"Review edge cases and tests"}'
             ']}'
         )
+        seen_sel = []
+
         def fake_leader(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            seen_sel.append(dict(sel))
             return {"ok": True, "text": plan_json, "meta": {}}
 
         with patch("aigc.chat.app.resolve_bin", return_value="/usr/bin/fake"), \
@@ -489,6 +499,8 @@ class MultiSeatHttpTests(_ServerTestBase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["leader"], "gemini")
         self.assertEqual(len(res["seats"]), 2)
+        self.assertEqual(len(seen_sel), 1)
+        self.assertEqual(seen_sel[0]["effort"], "low")
         self.assertEqual(self.app.chat.panel.get("leader"), "gemini")
         self.assertEqual(self.app.chat.panel.get("conversation_mode"), "team")
         self.assertEqual(self.app.chat.panel["team"]["orchestrator"], "gemini")
@@ -510,3 +522,74 @@ class MultiSeatHttpTests(_ServerTestBase):
         self.assertEqual(st, 400)
         self.assertEqual(self.app.cfg.get("seats") or {}, before_seats)
         self.assertEqual(self.app.chat.id, before_chat)
+
+    def test_leader_auto_compose_async_mode_nonblocking_and_releases_job(self):
+        import threading
+
+        plan_json = (
+            '{"rationale":"Async specialist split.",'
+            '"seats":[{"base":"gpt","name":"Async Builder","role":"Implement features"}]}'
+        )
+        started = threading.Event()
+        release = threading.Event()
+        seen_efforts = []
+
+        def slow_leader(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            seen_efforts.append(sel.get("effort"))
+            started.set()
+            release.wait(timeout=5.0)
+            return {"ok": True, "text": plan_json, "meta": {}}
+
+        old_chat = self.app.chat.id
+        with patch("aigc.chat.app.resolve_bin", return_value="/usr/bin/fake"), \
+             patch.dict("aigc.adapters.catalog.RUNNERS", {"gemini": slow_leader}):
+            t0 = time.monotonic()
+            st, _, res = self._api_post("/api/team/auto-compose", {
+                "leader": "gemini",
+                "task": "Build async service",
+                "conversation_mode": "team",
+                "async": True,
+            }, token=self.token)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(st, 202, res)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["accepted"])
+            self.assertTrue(res["async"])
+            self.assertTrue(res["busy"])
+            self.assertIn("building team", res["job"])
+            self.assertLess(elapsed, 2.0)
+            self.assertTrue(started.wait(3.0))
+
+            # Concurrent auto-compose while busy returns 409
+            st_busy, _, _ = self._api_post("/api/team/auto-compose", {
+                "leader": "gemini",
+                "task": "Another task",
+                "async": True,
+            }, token=self.token)
+            self.assertEqual(st_busy, 409)
+
+            release.set()
+            state = self._wait_idle(timeout=5.0)
+
+        self.assertEqual(seen_efforts, ["low"])
+        self.assertNotEqual(state["chat_id"], old_chat)
+        self.assertEqual(self.app.chat.panel.get("conversation_mode"), "team")
+        self.assertIn("Build async service", self.app.chat.goal)
+        self.assertFalse(self.app.busy)
+
+        # Also verify query ?async=1 triggers 202 and error releases busy cleanly
+        def err_leader(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+            return {"ok": True, "text": "invalid json", "meta": {}}
+
+        before_chat = self.app.chat.id
+        with patch("aigc.chat.app.resolve_bin", return_value="/usr/bin/fake"), \
+             patch.dict("aigc.adapters.catalog.RUNNERS", {"gemini": err_leader}):
+            st2, _, res2 = self._api_post("/api/team/auto-compose?async=1", {
+                "leader": "gemini",
+                "task": "Failing async task",
+            }, token=self.token)
+            self.assertEqual(st2, 202, res2)
+            state2 = self._wait_idle(timeout=5.0)
+        self.assertEqual(state2["chat_id"], before_chat)
+        self.assertFalse(self.app.busy)
+        self.assertTrue(any(m["kind"] == "system" and "Something went wrong" in m["text"] for m in self.app.chat.messages))

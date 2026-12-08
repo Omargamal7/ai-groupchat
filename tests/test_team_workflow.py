@@ -111,3 +111,85 @@ class TeamWorkflowTests(_ServerTestBase):
         self.assertEqual(m["kind"],"msg",m)
         self.assertEqual(m["text"],"Final synthesized answer")
         self.assertEqual(m["meta"]["team_calls"],4)
+
+    def test_merged_orchestrator_coordinator_saves_one_call(self):
+        self.assertEqual(self.setup_team(orchestrator="gpt",coordinator="gpt",executors=["gemini"],policy="always")[0],200)
+        f=FakeRunners()
+        f.set_sequence("gpt",[
+            {"ok":True,"text":'{"action":"delegate","tasks":["Inspect repo"],"assignments":[{"task":0,"agent":"gemini"}]}'},
+            {"ok":True,"text":"Merged final answer"}])
+        f.set_reply("gemini","Repo evidence")
+        with f.patched(self.gc):
+            self.assertEqual(self.post("/api/send",{"text":"Inspect this"})[0],200)
+            s=self._wait_idle()
+        # 3 calls total: combined plan+assign (gpt), executor (gemini), synthesis (gpt)
+        self.assertEqual([c["aid"] for c in f.calls],["gpt","gemini","gpt"])
+        m=s["messages"][-1]
+        self.assertEqual(m["kind"],"msg",m)
+        self.assertEqual(m["text"],"Merged final answer")
+        self.assertEqual(m["meta"]["team_calls"],3)
+        self.assertEqual([a["role"] for a in m["meta"]["team_activity"]],["orchestrator","executor","synthesis"])
+        self.assertIn("Repo evidence",f.calls[2]["convo"])
+
+        # Invalid or unauthorized inline assignments in merged plan must fail closed in 1 call
+        for bad in (
+            '{"action":"delegate","tasks":["Inspect"],"assignments":[]}',
+            '{"action":"delegate","tasks":["Inspect"],"assignments":[{"task":0,"agent":"claude"}]}',
+        ):
+            f2=FakeRunners();f2.set_reply("gpt",bad)
+            with f2.patched(self.gc):
+                self.assertEqual(self.post("/api/send",{"text":"Try bad merged"})[0],200)
+                s2=self._wait_idle()
+            self.assertEqual(len(f2.calls),1)
+            self.assertEqual(s2["messages"][-1]["kind"],"error")
+
+    def test_team_prompts_deterministic_fence_and_low_effort_for_json_stages(self):
+        import re
+        self.assertEqual(self.setup_team(orchestrator="gpt",coordinator="gemini",executors=["gemini"],policy="always")[0],200)
+        # Set high effort on both agents so we can verify JSON planning/assignment stages override to low
+        self.assertEqual(self.post("/api/panel",{
+            "agents":{"gpt":{"effort":"high"},"gemini":{"effort":"high"}}
+        })[0],200)
+
+        f1=FakeRunners()
+        f1.set_sequence("gpt",[
+            {"ok":True,"text":'{"action":"delegate","tasks":["Step 1"]}'},
+            {"ok":True,"text":"Answer 1"}])
+        f1.set_sequence("gemini",[
+            {"ok":True,"text":'{"assignments":[{"task":0,"agent":"gemini"}]}'},
+            {"ok":True,"text":"Work 1"}])
+        with f1.patched(self.gc):
+            self.assertEqual(self.post("/api/send",{"text":"First task"})[0],200)
+            self._wait_idle()
+
+        f2=FakeRunners()
+        f2.set_sequence("gpt",[
+            {"ok":True,"text":'{"action":"delegate","tasks":["Step 2"]}'},
+            {"ok":True,"text":"Answer 2"}])
+        f2.set_sequence("gemini",[
+            {"ok":True,"text":'{"assignments":[{"task":0,"agent":"gemini"}]}'},
+            {"ok":True,"text":"Work 2"}])
+        with f2.patched(self.gc):
+            self.assertEqual(self.post("/api/send",{"text":"Second task"})[0],200)
+            self._wait_idle()
+
+        # Distinct o != c still runs both orchestrator and coordinator (4 calls)
+        self.assertEqual([c["aid"] for c in f1.calls],["gpt","gemini","gemini","gpt"])
+        # JSON planning (orchestrator) and assignment (coordinator) force effort="low"
+        self.assertEqual(f1.calls[0]["sel"]["effort"],"low")
+        self.assertEqual(f1.calls[1]["sel"]["effort"],"low")
+        # Executor and synthesis preserve configured effort
+        self.assertEqual(f1.calls[2]["sel"]["effort"],"high")
+        self.assertEqual(f1.calls[3]["sel"]["effort"],"high")
+
+        # Prompt head is static framing (no volatile random DATA-<nonce> at head) and fence is deterministic per thread
+        p1, p2 = f1.calls[0]["convo"], f2.calls[0]["convo"]
+        self.assertFalse(p1.startswith("DATA-"))
+        self.assertTrue(p1.startswith("Team workflow stage: orchestrator."))
+        m1=re.search(r"DATA-[0-9a-f]{32}",p1)
+        m2=re.search(r"DATA-[0-9a-f]{32}",p2)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        self.assertEqual(m1.group(0),m2.group(0))
+        # Static prefix before payload is identical across turns in the same thread
+        self.assertEqual(p1.split("BEGIN " + m1.group(0))[0], p2.split("BEGIN " + m2.group(0))[0])

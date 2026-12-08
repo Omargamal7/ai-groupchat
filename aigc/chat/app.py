@@ -3,6 +3,7 @@
 import copy
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -78,8 +79,10 @@ class App:
         write_support_files()
         self.cfg = config.load_config()
         self.agent_registry = AgentRegistry(config.APP_DIR / "agents.json")
+        from aigc.core.budget import UsageStore
         from aigc.core.router import CooldownState
         self.cooldowns = CooldownState(path=config.COOLDOWNS_PATH)
+        self.usage = UsageStore(path=config.USAGE_PATH)
         self.runner = Runner()
         self.bg_runner = Runner()
         self.diff_review_cache = None   # background jobs (thread summaries); Stop doesn't touch them
@@ -101,6 +104,83 @@ class App:
         self.chat = Chat.load(self.cfg.get("current_chat") or "") or Chat()
         self.chat.recover_interrupted_retry()
         self.set_current(self.chat)
+
+    def _usage_identity(self, aid: str, model: str = "") -> Tuple[str, str]:
+        base = config.base_cli(aid)
+        if base:
+            vendor = (config.AGENT_META.get(base, {}).get("company") or base).lower()
+            return vendor, "subscription"
+        prof = self.agent_registry.profiles.get(aid)
+        if prof is not None:
+            pool = (prof.pool or "subscription").lower()
+            if pool in ("free", "openrouter"):
+                vendor = "openrouter"
+            elif pool == "deepseek":
+                vendor = "deepseek"
+            elif prof.family in config.AGENT_META:
+                vendor = config.AGENT_META[prof.family]["company"].lower()
+            elif "/" in (model or ""):
+                vendor = model.split("/", 1)[0].lower()
+            else:
+                vendor = (prof.family or prof.transport or "acp").lower()
+            return vendor, pool
+        return "unknown", "unknown"
+
+    def _record_usage(
+        self,
+        aid: str,
+        *,
+        chat_id: str = "",
+        model: str = "",
+        stage: str = "",
+        kind: str = "",
+        duration_ms: float = 0.0,
+        prompt_chars: int = 0,
+        response_chars: int = 0,
+        ok: bool = True,
+        error: str = "",
+    ) -> None:
+        """Record call telemetry without ever allowing telemetry failures to break inference."""
+        try:
+            vendor, billing_pool = self._usage_identity(aid, model=model)
+            self.usage.record(
+                aid=aid,
+                chat_id=chat_id,
+                vendor=vendor,
+                model=model,
+                billing_pool=billing_pool,
+                stage=stage,
+                kind=kind,
+                duration_ms=duration_ms,
+                prompt_chars=prompt_chars,
+                response_chars=response_chars,
+                ok=ok,
+                error=error,
+            )
+        except Exception:
+            pass
+
+    def get_usage(self, window_hours: Optional[float] = 24.0, limit: int = 50) -> Dict[str, Any]:
+        """Return aggregated usage summary and recent call telemetry events."""
+        eff_window: Optional[float]
+        if window_hours is None:
+            eff_window = None
+        else:
+            try:
+                w = float(window_hours)
+            except (TypeError, ValueError):
+                w = 24.0
+            if not math.isfinite(w):
+                w = 24.0
+            eff_window = None if w <= 0.0 else min(8760.0, w)
+        try:
+            lim = max(0, min(500, int(limit)))
+        except (TypeError, ValueError):
+            lim = 50
+        return {
+            "summary": self.usage.summary(window_hours=eff_window),
+            "recent": self.usage.recent(limit=lim),
+        }
 
     def _seat_ids(self):
         return list((self.cfg.get("seats") or {}).keys())
@@ -461,10 +541,27 @@ class App:
             if remaining <= 0:
                 raise RuntimeError("Team time budget exhausted.")
             timeout = min(remaining, cfg_timeout)
+            prompt_chars = len(rules or "") + len(prompt or "")
             if config.is_optional_agent(aid):
                 backend = self.agent_registry.backend(aid, self.runner.cancel)
-                r = backend.invoke(ProviderCallRequest(aid=aid,role="worker",prompt=prompt,
-                    system_prompt=rules,model=self.agent_registry.approved[aid],timeout_sec=timeout,require_read_only=True))
+                approved_model = self.agent_registry.approved[aid]
+                t_call = time.monotonic()
+                try:
+                    r = backend.invoke(ProviderCallRequest(aid=aid,role="worker",prompt=prompt,
+                        system_prompt=rules,model=approved_model,timeout_sec=timeout,require_read_only=True))
+                except Exception as exc:
+                    self._record_usage(
+                        aid, chat_id=chat.id, model=approved_model, stage=role, kind="team",
+                        duration_ms=(time.monotonic() - t_call) * 1000.0,
+                        prompt_chars=prompt_chars, response_chars=0, ok=False, error=str(exc),
+                    )
+                    raise
+                self._record_usage(
+                    aid, chat_id=chat.id, model=r.model_version or approved_model, stage=role, kind="team",
+                    duration_ms=(time.monotonic() - t_call) * 1000.0,
+                    prompt_chars=prompt_chars, response_chars=len(r.text or ""),
+                    ok=bool(r.ok), error="" if r.ok else str(r.error or ""),
+                )
                 if not r.ok:
                     raise RuntimeError("Selected ACP agent failed; no fallback.")
                 return r.text
@@ -475,11 +572,14 @@ class App:
             if not binp:
                 raise RuntimeError("Selected native agent is unavailable; no fallback.")
             is_exec = (role == "executor")
+            is_json_stage = role in ("orchestrator", "coordinator")
             ag_cfg = panel["agents"][aid]
             use_full = bool(panel.get("full")) and is_exec
             use_mode = ag_cfg.get("mode", "normal") if is_exec else "normal"
             use_web = bool(ag_cfg.get("full_web") if use_full else ag_cfg.get("web")) if is_exec else False
             sel = dict(ag_cfg, aid=aid, mode=use_mode, full=use_full, web=use_web)
+            if is_json_stage:
+                sel["effort"] = "low"
             cwd = config.WORK_DIR
             if is_exec and (use_mode == "cli" or use_full):
                 if panel.get("workdir"):
@@ -494,14 +594,31 @@ class App:
                     if aid not in self.typing:
                         self.typing.append(aid)
                     self.drafts[aid] = {"text": "", "status": "working", "thinking": "", "steps": [], "since": time.time()}
+            t_call = time.monotonic()
             try:
                 r = catalog.RUNNERS[base](self.runner, binp, sel, cwd, rules, prompt, timeout, draft, {"images": [], "dirs": []})
+            except Exception as exc:
+                self._record_usage(
+                    aid, chat_id=chat.id, model=sel.get("model") or "", stage=role, kind="team",
+                    duration_ms=(time.monotonic() - t_call) * 1000.0,
+                    prompt_chars=prompt_chars, response_chars=0, ok=False, error=str(exc),
+                )
+                raise
             finally:
                 if is_exec:
                     with self.state_lock:
                         if aid in self.typing:
                             self.typing.remove(aid)
                         self.drafts.pop(aid, None)
+            used_model = (r.get("meta") or {}).get("model") or sel.get("model") or ""
+            call_ok = bool(r.get("ok")) and not self.runner.cancel.is_set()
+            call_err = "" if call_ok else ("cancelled" if self.runner.cancel.is_set() else str(r.get("error") or ""))
+            self._record_usage(
+                aid, chat_id=chat.id, model=used_model, stage=role, kind="team",
+                duration_ms=(time.monotonic() - t_call) * 1000.0,
+                prompt_chars=prompt_chars, response_chars=len(r.get("text") or ""),
+                ok=call_ok, error=call_err,
+            )
             if not r.get("ok"):
                 was_skipped = (r.get("aborted") == "skipped" or aid in self.skipped_aids) and not self.runner.cancel.is_set()
                 self.skipped_aids.discard(aid)
@@ -519,7 +636,7 @@ class App:
             (panel["agents"].get(a) or {}).get("mode") == "cli" for a in (team.get("executors") or [])
         )
         try:
-            answer,calls,verified=run_team(team,task,context,call,self.runner.cancel.is_set,record,allow_tools=allow_exec_tools)
+            answer,calls,verified=run_team(team,task,context,call,self.runner.cancel.is_set,record,allow_tools=allow_exec_tools,seed=chat.id)
             with self.state_lock:
                 if not self.runner.cancel.is_set():
                     chat.add(author,answer,meta={"team_run":True,"team_activity":activity,
@@ -578,12 +695,22 @@ class App:
             if self.runner.cancel.is_set():
                 res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
             else:
+                t_call = time.monotonic()
                 res = catalog.RUNNERS[base](
                     self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
                     Draft(self, aid), att,
                 )
                 if self.runner.cancel.is_set():
                     res = dict(res, ok=False, error="cancelled", aborted="cancelled")
+                used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
+                self._record_usage(
+                    aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
+                    duration_ms=(time.monotonic() - t_call) * 1000.0,
+                    prompt_chars=len(rules or "") + len(convo or ""),
+                    response_chars=len(res.get("text") or ""),
+                    ok=bool(res.get("ok")),
+                    error="" if res.get("ok") else str(res.get("error") or ""),
+                )
             if before is not None:
                 try:
                     res = dict(res, changed=(diff_snapshots(before, snapshot_dir(cwd)), str(cwd)))
@@ -611,6 +738,10 @@ class App:
         from aigc.core.contracts import ProviderCallRequest
 
         t0 = time.monotonic()
+        t_call = t0
+        invoked = False
+        prompt_chars = 0
+        approved_model = ""
         draft = Draft(self, aid)
         meta = {"backend": "acp", "mode": "normal", "agent_name": self._agent_meta().get(aid, {}).get("name", aid)}
         res = {"ok": False, "error": "ACP agent is not enabled."}
@@ -626,11 +757,15 @@ class App:
             rules, convo, _att = build_prompt(aid, self.cfg, panel, clean_history, kind, config.WORK_DIR,
                                                chat.id, memo, goal, steering, kids_mode=kids_mode,
                                                agent_meta=self._agent_meta())
+            prompt_chars = len(rules or "") + len(convo or "")
+            approved_model = self.agent_registry.approved[aid]
             # A fresh scratch workspace is allocated by ACP, never the user's selected project.
             draft.status("negotiating ACP")
             backend = self.agent_registry.backend(aid, self.runner.cancel, on_chunk=draft.append)
+            t_call = time.monotonic()
+            invoked = True
             result = backend.invoke(ProviderCallRequest(aid=aid, role="worker", prompt=convo,
-                                    system_prompt=rules, model=self.agent_registry.approved[aid],
+                                    system_prompt=rules, model=approved_model,
                                     timeout_sec=int(self.cfg.get("timeout_sec") or 300), require_read_only=True))
             res = {"ok": result.ok, "text": result.text, "error": result.error,
                    "timed_out": result.timed_out, "aborted": result.aborted}
@@ -646,6 +781,15 @@ class App:
                 partial = (self.drafts.pop(aid, None) or {}).get("text", "").strip()
         if self.runner.cancel.is_set():
             res.update(ok=False, error="cancelled", aborted="cancelled")
+        if invoked:
+            self._record_usage(
+                aid, chat_id=chat.id, model=meta.get("model") or approved_model, stage=kind, kind=kind,
+                duration_ms=(time.monotonic() - t_call) * 1000.0,
+                prompt_chars=prompt_chars,
+                response_chars=len(res.get("text") or ""),
+                ok=bool(res.get("ok")),
+                error="" if res.get("ok") else str(res.get("error") or ""),
+            )
         meta["secs"] = round(time.monotonic() - t0, 1)
         return res, meta, partial
 
@@ -974,17 +1118,34 @@ class App:
                     return
                 panel = copy.deepcopy(src.panel)
                 old = (src.memo or {}).get("text") or ""
-            rules, convo = memo_prompt(user, old, "\n\n".join(b for _, b in take))
+            rules, convo = memo_prompt(user, old, "\n\n".join(b for _, b in take), chat_id=chat_id)
             memo_model = str(self.cfg.get("memo_model") or "").strip()[:120]
             sel = dict(panel["agents"][aid], aid=aid, mode="normal", web=False, full=False, effort="low")
             if memo_model:
                 sel["model"] = memo_model
             timeout = int(self.cfg.get("timeout_sec") or 300)
             nothing = {"images": [], "dirs": []}
+            prompt_chars = len(rules or "") + len(convo or "")
+            t_call = time.monotonic()
             r = catalog.RUNNERS[aid](self.bg_runner, binp, sel, config.WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
+            used_model = (r.get("meta") or {}).get("model") or sel.get("model") or ""
+            self._record_usage(
+                aid, chat_id=chat_id, model=used_model, stage="memo", kind="memo",
+                duration_ms=(time.monotonic() - t_call) * 1000.0,
+                prompt_chars=prompt_chars, response_chars=len(r.get("text") or ""),
+                ok=bool(r.get("ok")), error="" if r.get("ok") else str(r.get("error") or ""),
+            )
             if not r.get("ok"):                # this model may not take "low": try its default effort
                 sel["effort"] = ""
+                t_call = time.monotonic()
                 r = catalog.RUNNERS[aid](self.bg_runner, binp, sel, config.WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
+                used_model = (r.get("meta") or {}).get("model") or sel.get("model") or ""
+                self._record_usage(
+                    aid, chat_id=chat_id, model=used_model, stage="memo", kind="memo",
+                    duration_ms=(time.monotonic() - t_call) * 1000.0,
+                    prompt_chars=prompt_chars, response_chars=len(r.get("text") or ""),
+                    ok=bool(r.get("ok")), error="" if r.get("ok") else str(r.get("error") or ""),
+                )
             text = (r.get("text") or "").strip() if r.get("ok") else ""
             if not text or is_pass(text):
                 return
@@ -1084,8 +1245,157 @@ class App:
                 raise
             return self.chat.panel
 
-    def auto_compose_team(self, body):
+    def _execute_auto_compose(self, leader, base, binp, sel, task, conv_mode, source_chat_id):
+        rules = (
+            "You are a Team Leader assembling specialist AI CLI seats for a specific job.\n"
+            "Available base CLIs: gpt (Codex), gemini (Antigravity), claude (Claude Code).\n"
+            "Return ONLY one valid JSON object (no prose outside JSON) with this exact shape:\n"
+            '{"rationale":"1-sentence reason for this lineup",'
+            '"seats":[{"base":"gpt|gemini|claude","name":"Short Seat Name","role":"Specific role instructions (1-2 sentences)"}]}\n'
+            "Include 1 to 4 specialist seats tailored to the job (do not include yourself as a duplicate seat)."
+        )
+        prompt = f"Job / Task:\n{task}\n\nReturn the JSON team plan now."
+        prompt_chars = len(rules) + len(prompt)
+        t_call = time.monotonic()
+        try:
+            res = catalog.RUNNERS[base](
+                self.runner, binp, sel, config.WORK_DIR, rules, prompt,
+                min(int(self.cfg.get("timeout_sec") or 120), 120),
+                QuietDraft(), {"images": [], "dirs": []},
+            )
+        except Exception as exc:
+            self._record_usage(
+                leader, chat_id=source_chat_id, model=sel.get("model") or "", stage="auto_compose", kind="auto_compose",
+                duration_ms=(time.monotonic() - t_call) * 1000.0,
+                prompt_chars=prompt_chars, response_chars=0, ok=False, error=str(exc),
+            )
+            raise
+        used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
+        call_ok = bool(res.get("ok")) and not self.runner.cancel.is_set()
+        call_err = "" if call_ok else ("cancelled" if self.runner.cancel.is_set() else str(res.get("error") or ""))
+        self._record_usage(
+            leader, chat_id=source_chat_id, model=used_model, stage="auto_compose", kind="auto_compose",
+            duration_ms=(time.monotonic() - t_call) * 1000.0,
+            prompt_chars=prompt_chars, response_chars=len(res.get("text") or ""),
+            ok=call_ok, error=call_err,
+        )
+        if not res.get("ok"):
+            raise ValueError(f"Leader could not propose a team: {res.get('error') or 'no output'}")
+        from aigc.chat.team import parse_obj
+        raw_text = (res.get("text") or "").strip()
+        try:
+            plan = parse_obj(raw_text)
+        except ValueError:
+            # Try extracting a JSON object if the model wrapped it with brief text
+            m = re.search(r"\{[\s\S]*\}", raw_text)
+            if not m:
+                raise ValueError("Leader did not return a valid JSON team plan.")
+            plan = parse_obj(m.group(0))
+        raw_seats = plan.get("seats")
+        if not isinstance(raw_seats, list) or not raw_seats:
+            raise ValueError("Leader returned no specialist seats.")
+        rationale = str(plan.get("rationale") or "").strip()[:400]
+        validated = []
+        for item in raw_seats[:4]:
+            if not isinstance(item, dict):
+                continue
+            sb = str(item.get("base") or "").strip().lower()
+            if sb not in config.AGENT_IDS:
+                continue
+            sname = str(item.get("name") or "").strip()[:80]
+            srole = str(item.get("role") or "").strip()[:1000]
+            if not sname:
+                sname = f"{config.AGENT_META[sb]['name']} Specialist"
+            validated.append({"base": sb, "name": sname, "role": srole})
+        if not validated:
+            raise ValueError("Leader returned no valid seats (base must be gpt, gemini, or claude).")
+
+        with self.state_lock:
+            if self.runner.cancel.is_set():
+                raise RuntimeError("Auto-compose cancelled.")
+            old_seats = copy.deepcopy(self.cfg.get("seats") or {})
+            seats = copy.deepcopy(old_seats)
+            created = []
+            seen_ids = {leader}
+            for item in validated:
+                existing_id = next(
+                    (k for k, v in seats.items() if v["base"] == item["base"] and v["name"].lower() == item["name"].lower()),
+                    None,
+                )
+                if existing_id:
+                    if existing_id in seen_ids:
+                        continue
+                    seats[existing_id] = dict(seats[existing_id], role=item["role"] or seats[existing_id].get("role", ""))
+                    seen_ids.add(existing_id)
+                    created.append(dict(seats[existing_id], id=existing_id))
+                else:
+                    if len(seats) >= 64:
+                        break
+                    slug = re.sub(r"[^a-z0-9]+", "-", item["name"].lower()).strip("-")[:20]
+                    cand = f"seat-{item['base']}-{slug}" if slug else ""
+                    if not cand or cand in seats or cand in seen_ids or not config.is_seat_agent(cand):
+                        n = 1
+                        while f"seat-{item['base']}-{n}" in seats or f"seat-{item['base']}-{n}" in seen_ids:
+                            n += 1
+                        cand = f"seat-{item['base']}-{n}"
+                    seats[cand] = {
+                        "base": item["base"],
+                        "name": item["name"],
+                        "model": "",
+                        "effort": "",
+                        "mode": "normal",
+                        "role": item["role"],
+                    }
+                    seen_ids.add(cand)
+                    created.append(dict(seats[cand], id=cand))
+            if not created:
+                raise ValueError("Could not allocate specialist seats (64-seat limit reached or duplicates skipped).")
+            seat_ids = [c["id"] for c in created]
+            participants = [leader] + seat_ids
+            team_cfg = {
+                "orchestrator": leader,
+                "coordinator": leader,
+                "executors": seat_ids,
+                "verifier": "",
+                "policy": "adaptive",
+            }
+            self.cfg["seats"] = seats
+            try:
+                c = Chat()
+                c.goal = config.clean_brief(task)
+                c.panel = self._configure_conversation(c.panel, {
+                    "conversation_mode": conv_mode,
+                    "participants": participants,
+                    "leader": leader,
+                    "team": team_cfg,
+                })
+                meta_now = self._agent_meta()
+                lead_name = meta_now.get(leader, {}).get("name", leader)
+                lines = [f"Leader {lead_name} assembled {len(created)} specialist seat(s) for this task:"]
+                if rationale:
+                    lines.append(rationale)
+                for c_seat in created:
+                    lines.append(f"- {c_seat['name']} ({c_seat['base'].upper()}): {c_seat['role'] or 'Specialist'}")
+                c.add("system", "\n".join(lines), kind="system")
+                self.save_cfg()
+                c.save()
+                self.set_current(c)
+            except Exception:
+                self.cfg["seats"] = old_seats
+                raise
+            return {
+                "ok": True,
+                "chat_id": c.id,
+                "leader": leader,
+                "rationale": rationale,
+                "seats": created,
+                "panel": c.panel,
+                "meta": meta_now,
+            }
+
+    def auto_compose_team(self, body, async_mode=None):
         """Ask the chosen Leader CLI to design and create a specialist team for a task."""
+        use_async = (body.get("async") is True) if async_mode is None else bool(async_mode)
         with self.state_lock:
             if self.busy:
                 raise RuntimeError("Stop the current turn before auto-composing a team.")
@@ -1102,138 +1412,35 @@ class App:
                 raise ValueError(f"`{config.AGENT_META[base]['cli']}` not found on PATH.")
             panel_snap = copy.deepcopy(self.chat.panel)
             sel = dict(panel_snap["agents"].get(leader, {"model": "", "effort": "", "mode": "normal", "web": False}),
-                       aid=leader, mode="normal", web=False, full=False, full_web=False)
+                       aid=leader, effort="low", mode="normal", web=False, full=False, full_web=False)
             self._claim()
-            self.job = f"Leader ({self._agent_meta().get(leader, {}).get('name', leader)}) building team"
+            job_text = f"Leader ({self._agent_meta().get(leader, {}).get('name', leader)}) building team"
+            self.job = job_text
+            chat = self.chat
+            source_chat_id = chat.id
 
-        rules = (
-            "You are a Team Leader assembling specialist AI CLI seats for a specific job.\n"
-            "Available base CLIs: gpt (Codex), gemini (Antigravity), claude (Claude Code).\n"
-            "Return ONLY one valid JSON object (no prose outside JSON) with this exact shape:\n"
-            '{"rationale":"1-sentence reason for this lineup",'
-            '"seats":[{"base":"gpt|gemini|claude","name":"Short Seat Name","role":"Specific role instructions (1-2 sentences)"}]}\n'
-            "Include 1 to 4 specialist seats tailored to the job (do not include yourself as a duplicate seat)."
-        )
-        prompt = f"Job / Task:\n{task}\n\nReturn the JSON team plan now."
-        try:
-            res = catalog.RUNNERS[base](
-                self.runner, binp, sel, config.WORK_DIR, rules, prompt,
-                min(int(self.cfg.get("timeout_sec") or 120), 120),
-                QuietDraft(), {"images": [], "dirs": []},
-            )
-            if not res.get("ok"):
-                raise ValueError(f"Leader could not propose a team: {res.get('error') or 'no output'}")
-            from aigc.chat.team import parse_obj
-            raw_text = (res.get("text") or "").strip()
-            try:
-                plan = parse_obj(raw_text)
-            except ValueError:
-                # Try extracting a JSON object if the model wrapped it with brief text
-                m = re.search(r"\{[\s\S]*\}", raw_text)
-                if not m:
-                    raise ValueError("Leader did not return a valid JSON team plan.")
-                plan = parse_obj(m.group(0))
-            raw_seats = plan.get("seats")
-            if not isinstance(raw_seats, list) or not raw_seats:
-                raise ValueError("Leader returned no specialist seats.")
-            rationale = str(plan.get("rationale") or "").strip()[:400]
-            validated = []
-            for item in raw_seats[:4]:
-                if not isinstance(item, dict):
-                    continue
-                sb = str(item.get("base") or "").strip().lower()
-                if sb not in config.AGENT_IDS:
-                    continue
-                sname = str(item.get("name") or "").strip()[:80]
-                srole = str(item.get("role") or "").strip()[:1000]
-                if not sname:
-                    sname = f"{config.AGENT_META[sb]['name']} Specialist"
-                validated.append({"base": sb, "name": sname, "role": srole})
-            if not validated:
-                raise ValueError("Leader returned no valid seats (base must be gpt, gemini, or claude).")
-
-            with self.state_lock:
-                if self.runner.cancel.is_set():
-                    raise RuntimeError("Auto-compose cancelled.")
-                old_seats = copy.deepcopy(self.cfg.get("seats") or {})
-                seats = copy.deepcopy(old_seats)
-                created = []
-                seen_ids = {leader}
-                for item in validated:
-                    existing_id = next(
-                        (k for k, v in seats.items() if v["base"] == item["base"] and v["name"].lower() == item["name"].lower()),
-                        None,
-                    )
-                    if existing_id:
-                        if existing_id in seen_ids:
-                            continue
-                        seats[existing_id] = dict(seats[existing_id], role=item["role"] or seats[existing_id].get("role", ""))
-                        seen_ids.add(existing_id)
-                        created.append(dict(seats[existing_id], id=existing_id))
-                    else:
-                        if len(seats) >= 64:
-                            break
-                        slug = re.sub(r"[^a-z0-9]+", "-", item["name"].lower()).strip("-")[:20]
-                        cand = f"seat-{item['base']}-{slug}" if slug else ""
-                        if not cand or cand in seats or cand in seen_ids or not config.is_seat_agent(cand):
-                            n = 1
-                            while f"seat-{item['base']}-{n}" in seats or f"seat-{item['base']}-{n}" in seen_ids:
-                                n += 1
-                            cand = f"seat-{item['base']}-{n}"
-                        seats[cand] = {
-                            "base": item["base"],
-                            "name": item["name"],
-                            "model": "",
-                            "effort": "",
-                            "mode": "normal",
-                            "role": item["role"],
-                        }
-                        seen_ids.add(cand)
-                        created.append(dict(seats[cand], id=cand))
-                if not created:
-                    raise ValueError("Could not allocate specialist seats (64-seat limit reached or duplicates skipped).")
-                seat_ids = [c["id"] for c in created]
-                participants = [leader] + seat_ids
-                team_cfg = {
-                    "orchestrator": leader,
-                    "coordinator": leader,
-                    "executors": seat_ids,
-                    "verifier": "",
-                    "policy": "adaptive",
-                }
-                self.cfg["seats"] = seats
+        if use_async:
+            def _worker(_target_chat):
                 try:
-                    c = Chat()
-                    c.goal = config.clean_brief(task)
-                    c.panel = self._configure_conversation(c.panel, {
-                        "conversation_mode": conv_mode,
-                        "participants": participants,
-                        "leader": leader,
-                        "team": team_cfg,
-                    })
-                    meta_now = self._agent_meta()
-                    lead_name = meta_now.get(leader, {}).get("name", leader)
-                    lines = [f"Leader {lead_name} assembled {len(created)} specialist seat(s) for this task:"]
-                    if rationale:
-                        lines.append(rationale)
-                    for c_seat in created:
-                        lines.append(f"- {c_seat['name']} ({c_seat['base'].upper()}): {c_seat['role'] or 'Specialist'}")
-                    c.add("system", "\n".join(lines), kind="system")
-                    self.save_cfg()
-                    c.save()
-                    self.set_current(c)
+                    self._execute_auto_compose(leader, base, binp, sel, task, conv_mode, source_chat_id)
                 except Exception:
-                    self.cfg["seats"] = old_seats
+                    if self.runner.cancel.is_set():
+                        return
                     raise
-                return {
-                    "ok": True,
-                    "chat_id": c.id,
-                    "leader": leader,
-                    "rationale": rationale,
-                    "seats": created,
-                    "panel": c.panel,
-                    "meta": meta_now,
-                }
+
+            self._spawn(chat, _worker)
+            return {
+                "ok": True,
+                "accepted": True,
+                "async": True,
+                "busy": True,
+                "job": job_text,
+                "leader": leader,
+                "conversation_mode": conv_mode,
+            }
+
+        try:
+            return self._execute_auto_compose(leader, base, binp, sel, task, conv_mode, source_chat_id)
         finally:
             with self.state_lock:
                 self._release_job()
@@ -1724,11 +1931,34 @@ class App:
             if len(reviewers) > 1
             else ""
         )
+        base_invoker = default_cli_invoker(cfg_copy, self.runner, config.WORK_DIR, panel=panel_copy)
+
+        def tracked_invoker(reviewer_aid, prompt, t_sec):
+            rev_model = (panel_copy.get("agents", {}).get(reviewer_aid, {}) or {}).get("model", "")
+            prompt_chars = len(prompt or "")
+            t_call = time.monotonic()
+            try:
+                ok, out, err = base_invoker(reviewer_aid, prompt, t_sec)
+            except Exception as exc:
+                self._record_usage(
+                    reviewer_aid, chat_id=chat.id, model=rev_model, stage="diff_review", kind="diff_review",
+                    duration_ms=(time.monotonic() - t_call) * 1000.0,
+                    prompt_chars=prompt_chars, response_chars=0, ok=False, error=str(exc),
+                )
+                raise
+            self._record_usage(
+                reviewer_aid, chat_id=chat.id, model=rev_model, stage="diff_review", kind="diff_review",
+                duration_ms=(time.monotonic() - t_call) * 1000.0,
+                prompt_chars=prompt_chars, response_chars=len(out or ""),
+                ok=bool(ok), error="" if ok else str(err or ""),
+            )
+            return ok, out, err
+
         job = ReviewJob(
             builder_aid=b_aid,
             repo_dir=target_dir,
             available_vendors=available,
-            invoker=default_cli_invoker(cfg_copy, self.runner, config.WORK_DIR, panel=panel_copy),
+            invoker=tracked_invoker,
             task=str(task or ""),
             max_diff_bytes=cap,
             timeout_sec=tsec,

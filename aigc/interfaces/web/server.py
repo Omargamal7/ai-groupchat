@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import re
 import secrets
 import signal
@@ -204,6 +205,29 @@ class Handler(BaseHTTPRequestHandler):
                               {"Content-Disposition": content_disposition(name)})
         if u.path == "/api/experience":
             return self._send(200, app.experience_summary())
+        if u.path == "/api/usage":
+            raw_w = (q.get("window_hours") or [""])[0].strip()
+            if raw_w:
+                try:
+                    window_hours = float(raw_w)
+                    if not math.isfinite(window_hours):
+                        window_hours = 24.0
+                except ValueError:
+                    window_hours = 24.0
+            else:
+                window_hours = 24.0
+            if window_hours > 0.0:
+                window_hours = min(8760.0, window_hours)
+            raw_l = (q.get("limit") or [""])[0].strip()
+            if raw_l:
+                try:
+                    limit = int(raw_l)
+                except ValueError:
+                    limit = 50
+            else:
+                limit = 50
+            limit = max(0, min(500, limit))
+            return self._send(200, app.get_usage(window_hours=window_hours, limit=limit))
         if u.path == "/api/traces":
             try:
                 limit = int((q.get("limit") or ["50"])[0])
@@ -310,8 +334,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._send(503, {"error": "Agent handshake failed; no model prompt was sent."})
         if u.path == "/api/team/auto-compose":
+            q_async = str((q.get("async") or [""])[0]).strip().lower() in ("1", "true", "yes")
+            is_async = q_async or (body.get("async") is True)
             try:
-                return self._send(200, app.auto_compose_team(body))
+                res = app.auto_compose_team(body, async_mode=is_async)
+                return self._send(202 if is_async else 200, res)
             except RuntimeError as e:
                 return self._send(409, {"error": str(e)})
             except (TypeError, ValueError) as e:

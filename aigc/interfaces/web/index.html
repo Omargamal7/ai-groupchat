@@ -510,6 +510,9 @@ footer .wrap{position:relative}
       <div class="field"><label for="memoAgent">When a thread gets long</label>
         <select id="memoAgent"><option value="claude">Claude summarizes the older part</option><option value="gpt">GPT summarizes the older part</option><option value="gemini">Gemini summarizes the older part</option><option value="off">Just drop the older part</option></select>
         <div class="hint">The AIs see about the last 16,000 characters of a thread. Older messages are condensed into a short summary they also see, so they aren't forgotten. It costs one extra low-effort reply each time about 3,000 more characters drop out.</div></div>
+      <div class="field"><label for="memoModel">Summary model override (optional)</label>
+        <input type="text" id="memoModel" maxlength="120" placeholder="Blank = use the summary AI's thread model">
+        <div class="hint">Optional lightweight model ID for background thread summaries (e.g. haiku, gemini-2.5-flash-lite, gpt-5-mini). Leave blank to use the thread's configured model at low effort.</div></div>
 
       <div class="sec">Shared memory</div>
       <label class="switch"><input type="checkbox" id="memOn"> <span>Send memory to all AIs with every reply</span></label>
@@ -530,7 +533,7 @@ footer .wrap{position:relative}
       <label class="switch"><input type="checkbox" id="defFullWeb"> <span>Default Full network (live web) on native CLIs</span></label>
       <label class="switch"><input type="checkbox" id="orchOn"> <span>Enable independent verification &amp; orchestration</span></label>
       <div class="field"><label for="verifyPolicy">Verification policy</label>
-        <select id="verifyPolicy"><option value="auto">Auto (selective by risk/uncertainty)</option><option value="manual">Manual (Verify button only)</option><option value="always">Always</option></select></div>
+        <select id="verifyPolicy"><option value="manual" selected>Manual (Verify button only)</option><option value="auto">Auto (selective by risk/uncertainty)</option><option value="always">Always</option></select></div>
       <div id="expStats" class="hint">No verification runs yet.</div>
 
       <div class="sec">CLIs &amp; sign-in</div>
@@ -1778,10 +1781,12 @@ function renderSettings(){
   $("userName").value = CFG.user_name; $("mode").value = CFG.mode; $("style").value = CFG.style; $("timeout").value = CFG.timeout_sec;
   $("memOn").checked = CFG.memory_on !== false; $("memKw").value = (CFG.memory_keywords||[]).join(", ");
   $("memoAgent").value = CFG.memo_agent || "claude";
+  $("memoModel").value = CFG.memo_model || "";
+  $("memoModel").disabled = (CFG.memo_agent || "claude") === "off";
   $("defFull").checked = CFG.default_full === true;
   $("defFullWeb").checked = CFG.default_full_web === true;
   $("orchOn").checked = CFG.orchestration_enabled !== false;
-  $("verifyPolicy").value = CFG.verify_policy || "auto";
+  $("verifyPolicy").value = CFG.verify_policy || "manual";
   $("ver").textContent = "v" + CFG.version;
   $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
   const inventory = $("agentInventory");
@@ -2212,6 +2217,7 @@ async function init(){
   $("searchIn").addEventListener("input", ()=>{ clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
   $("dlgClose").onclick = closeDlg; $("dlgScrim").onclick = closeDlg;
   $("memoAgent").onchange = e=>saveCfg({memo_agent: e.target.value});
+  $("memoModel").onchange = e=>saveCfg({memo_model: e.target.value.trim()});
   $("defFull").onchange = e=>saveCfg({default_full: e.target.checked}).then(kick);
   $("defFullWeb").onchange = e=>saveCfg({default_full_web: e.target.checked}).then(kick);
   $("orchOn").onchange = e=>saveCfg({orchestration_enabled: e.target.checked});

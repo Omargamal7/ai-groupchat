@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Same background colour as the web UI (dark). -->
-    <color name="bg">#16171A</color>
-    <color name="fg">#E8E6E3</color>
+    <!-- Same background colour as the web UI (dark), so there is no flash while it loads. -->
+    <color name="bg">#050A14</color>
+    <color name="fg">#E4F7E8</color>
 </resources>
