@@ -1480,6 +1480,7 @@ function openReviewDiff(){
       nativeIds.map(a => '<option value="'+esc(a)+'"'+(a === defaultBuilder ? ' selected' : '')+'>'+esc(NAMES[a] || a)+'</option>').join("") +
     '</select></div>' +
     '<div class="field"><label for="rdTask">Focus / task context (optional)</label><input id="rdTask" type="text" maxlength="500" placeholder="Optional context for the reviewer" value="'+esc(defaultTask)+'"></div>' +
+    '<label class="switch" style="margin-top:8px"><input type="checkbox" id="rdForce"> <span>Force re-review (bypass cache)</span></label>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button type="button" class="mini" id="rdCancel">Cancel</button><button type="button" class="send" id="rdGo" style="height:40px">Run review</button></div>'
   );
   $("rdCancel").onclick = closeDlg;
@@ -1492,6 +1493,7 @@ function openReviewDiff(){
         builder: $("rdBuilder").value,
         repo_dir,
         task: ($("rdTask").value || "").trim(),
+        force: !!($("rdForce") && $("rdForce").checked),
       });
       closeDlg(); closeWorkspace();
       notifyTurnStarted();

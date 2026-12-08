@@ -37,7 +37,6 @@ class TestAuditGates(unittest.TestCase):
                                 f"{py.relative_to(REPO_ROOT)} illegally imports {name}",
                             )
 
-    @unittest.expectedFailure  # Remove once P0 diff-review ticket lands
     def test_review_verdict_has_to_dict(self):
         """P0 #1: start_diff_review and ReviewJob.to_dict require ReviewVerdict.to_dict()."""
         self.assertTrue(
@@ -45,13 +44,11 @@ class TestAuditGates(unittest.TestCase):
             "ReviewVerdict must define to_dict()",
         )
 
-    @unittest.expectedFailure  # Remove once P0 diff-review ticket lands
     def test_app_has_no_missing_add_msg_calls(self):
         """P0 #1: App.start_diff_review must use chat.add(), not nonexistent self._add_msg()."""
         src = (REPO_ROOT / "aigc/chat/app.py").read_text(encoding="utf-8")
         self.assertNotIn("self._add_msg(", src)
 
-    @unittest.expectedFailure  # Remove once P0 diff-review ticket lands
     def test_app_imports_review_invoker_from_adapters(self):
         """P0 #1 / PR #10: App.start_diff_review must import default_cli_invoker from aigc.adapters.review_invoker."""
         src = (REPO_ROOT / "aigc/chat/app.py").read_text(encoding="utf-8")

@@ -1021,5 +1021,89 @@ class TestMemoryProposalsApi(_ServerTestBase):
         self.assertEqual(mem_after["text"], mem["text"])
 
 
+class DiffReviewHttpE2ETests(_ServerTestBase):
+    def _make_dirty_repo(self) -> Path:
+        repo = self.tmp_path / "sample-repo"
+        repo.mkdir()
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True, env=env)
+        (repo / "mod.py").write_text("val = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "mod.py"], cwd=str(repo), check=True, capture_output=True, env=env)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True, env=env)
+        (repo / "mod.py").write_text("val = 2\n", encoding="utf-8")
+        return repo
+
+    def test_post_review_diff_succeeds_and_caches(self):
+        from aigc.verification.diff_review import capture_diff_snapshot
+
+        repo = self._make_dirty_repo()
+        snap = capture_diff_snapshot(repo)
+        verdict = json.dumps({
+            "schema_version": 1,
+            "artifact_manifest_sha256": snap.sha256,
+            "verdict": "approve",
+            "findings": [],
+            "checks": ["checked inline diff"],
+        })
+        self.fake_clis.set_scenario("claude", {"mode": "ok", "text": verdict})
+
+        st, _, _ = self._api_post(
+            "/api/panel",
+            {"agents": {"claude": {"model": "sonnet", "effort": "low"}}},
+            token=self.token,
+        )
+        self.assertEqual(st, 200)
+
+        st, _, res = self._api_post(
+            "/api/review/diff",
+            {"builder": "gpt", "repo_dir": str(repo), "task": "Verify value change"},
+            token=self.token,
+        )
+        self.assertEqual(st, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["primary_reviewer"], "claude")
+
+        state = self._wait_idle()
+        self.assertFalse(state["busy"])
+        last = state["messages"][-1]
+        self.assertEqual(last["role"], "claude")
+        self.assertEqual(last["kind"], "msg")
+        dr = last["meta"]["diff_review"]
+        self.assertEqual(dr["state"], "completed")
+        self.assertFalse(dr["cache_hit"])
+        self.assertEqual(dr["verdict"]["verdict"], "approve")
+
+        # Verify hardened Claude flags + model/effort forwarding
+        claude_calls = [c for c in self.fake_clis.read_calls() if c.get("aid") == "claude" and "-p" in (c.get("argv") or [])]
+        self.assertEqual(len(claude_calls), 1, claude_calls)
+        argv = claude_calls[-1]["argv"]
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertIn("--no-session-persistence", argv)
+        self.assertIn("--model", argv)
+        self.assertIn("sonnet", argv)
+        self.assertIn("--effort", argv)
+        self.assertIn("low", argv)
+
+        # Second identical request hits cache without invoking claude again
+        st2, _, res2 = self._api_post(
+            "/api/review/diff",
+            {"builder": "gpt", "repo_dir": str(repo), "task": "Verify value change"},
+            token=self.token,
+        )
+        self.assertEqual(st2, 200, res2)
+        state2 = self._wait_idle()
+        last2 = state2["messages"][-1]
+        self.assertTrue(last2["meta"]["diff_review"]["cache_hit"])
+        claude_calls_after = [c for c in self.fake_clis.read_calls() if c.get("aid") == "claude" and "-p" in (c.get("argv") or [])]
+        self.assertEqual(len(claude_calls_after), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

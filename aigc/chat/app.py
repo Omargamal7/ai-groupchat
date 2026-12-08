@@ -1230,7 +1230,8 @@ class App:
                     "meta": meta_now,
                 }
         finally:
-            self._release_job()
+            with self.state_lock:
+                self._release_job()
 
     def add_seat(self, body):
         """Add a custom CLI seat backed by gpt, gemini, or claude."""
@@ -1663,12 +1664,12 @@ class App:
         force: bool = False,
     ) -> Tuple[bool, Any]:
         """Launch an opt-in cross-vendor read-only diff review job under runner cancellation ownership."""
+        from aigc.adapters.review_invoker import default_cli_invoker
         from aigc.verification.diff_review import (
             DEFAULT_MAX_DIFF_BYTES,
             DEFAULT_REVIEW_TIMEOUT_SEC,
             ReviewCache,
             ReviewJob,
-            default_cli_invoker,
             pick_reviewers,
         )
         if self.diff_review_cache is None:
@@ -1697,73 +1698,78 @@ class App:
             self.job = f"Cross-vendor diff review ({reviewers[0]})"
             chat = self.chat
             cfg_copy = copy.deepcopy(self.cfg)
+            panel_copy = copy.deepcopy(panel)
             cap = max(512, min(200_000, int(max_diff_bytes or DEFAULT_MAX_DIFF_BYTES)))
             tsec = max(15.0, min(600.0, float(timeout_sec or DEFAULT_REVIEW_TIMEOUT_SEC)))
 
+        config.WORK_DIR.mkdir(parents=True, exist_ok=True)
+        primary_model = (panel_copy.get("agents", {}).get(reviewers[0], {}) or {}).get("model", "")
+        fallback_model = (
+            (panel_copy.get("agents", {}).get(reviewers[1], {}) or {}).get("model", "")
+            if len(reviewers) > 1
+            else ""
+        )
         job = ReviewJob(
             builder_aid=b_aid,
             repo_dir=target_dir,
             available_vendors=available,
-            invoker=default_cli_invoker(cfg_copy, self.runner, Path(target_dir).expanduser()),
+            invoker=default_cli_invoker(cfg_copy, self.runner, config.WORK_DIR, panel=panel_copy),
             task=str(task or ""),
             max_diff_bytes=cap,
             timeout_sec=tsec,
             cancel=self.runner.cancel,
             cache=self.diff_review_cache,
-            reviewer_model=(panel.get("agents", {}).get(reviewers[0], {}) or {}).get("model", ""),
+            reviewer_model=primary_model,
+            fallback_model=fallback_model,
             force=bool(force),
         )
 
-        def run():
-            try:
-                job.run()
-                with self.state_lock:
-                    if job.state == "completed" and job.verdict is not None:
-                        v = job.verdict
-                        vdict = v.to_dict()
-                        tm = job.timings
-                        timing_tag = (
-                            f"cached · {tm.get('total_ms', 0)}ms"
-                            if job.cache_hit
-                            else f"capture {tm.get('capture_ms', 0)}ms · review {tm.get('primary_ms', 0) + tm.get('fallback_ms', 0)}ms"
-                        )
-                        lines = [
-                            f"Cross-vendor diff review by **{config.AGENT_META.get(job.used_reviewer, {}).get('name', job.used_reviewer)}** "
-                            f"(builder: `{job.builder_aid}` · {timing_tag}): **{v.verdict.upper()}**",
-                        ]
-                        if job.primary_error:
-                            lines.append(f"_Primary reviewer ({job.primary_reviewer}) failed: {job.primary_error}; fell back to {job.used_reviewer}._")
-                        if job.snapshot and job.snapshot.truncated:
-                            lines.append(f"_Diff truncated to {job.snapshot.included_bytes} / {job.snapshot.total_bytes} bytes._")
-                        if v.findings:
-                            for f in v.findings:
-                                lines.append(f"- **[{f['severity']}]** `{f['location']}` — {f['issue']} (Fix: {f['fix']})")
-                        else:
-                            lines.append("No findings reported.")
-                        self._add_msg(
-                            chat,
-                            job.used_reviewer,
-                            "\n".join(lines),
-                            kind="msg",
-                            meta={
-                                "diff_review": job.to_dict(),
-                                "verification": {
-                                    "status": v.verdict,
-                                    "reviewer": job.used_reviewer,
-                                    "manifest_sha256": v.artifact_manifest_sha256,
-                                    "review": vdict,
-                                    "deterministic": {"passed": True, "summary": f"git diff snapshot ({job.snapshot.included_bytes if job.snapshot else 0} bytes)"},
-                                },
-                            },
-                        )
-                    elif job.state == "cancelled":
-                        self._add_msg(chat, "system", "Cross-vendor diff review cancelled.", kind="system", meta={"diff_review": job.to_dict()})
+        def run(target_chat):
+            job.run()
+            with self.state_lock:
+                if job.state == "completed" and job.verdict is not None:
+                    v = job.verdict
+                    vdict = v.to_dict()
+                    tm = job.timings
+                    timing_tag = (
+                        f"cached · {tm.get('total_ms', 0)}ms"
+                        if job.cache_hit
+                        else f"capture {tm.get('capture_ms', 0)}ms · review {tm.get('primary_ms', 0) + tm.get('fallback_ms', 0)}ms"
+                    )
+                    lines = [
+                        f"Cross-vendor diff review by **{config.AGENT_META.get(job.used_reviewer, {}).get('name', job.used_reviewer)}** "
+                        f"(builder: `{job.builder_aid}` · {timing_tag}): **{v.verdict.upper()}**",
+                    ]
+                    if job.primary_error:
+                        lines.append(f"_Primary reviewer ({job.primary_reviewer}) failed: {job.primary_error}; fell back to {job.used_reviewer}._")
+                    if job.snapshot and job.snapshot.truncated:
+                        lines.append(f"_Diff truncated to {job.snapshot.included_bytes} / {job.snapshot.total_bytes} bytes._")
+                    if v.findings:
+                        for f in v.findings:
+                            lines.append(f"- **[{f['severity']}]** `{f['location']}` — {f['issue']} (Fix: {f['fix']})")
                     else:
-                        self._add_msg(chat, "system", f"Cross-vendor diff review failed: {job.error}", kind="system", meta={"diff_review": job.to_dict()})
-            finally:
-                self._release_job()
+                        lines.append("No findings reported.")
+                    target_chat.add(
+                        job.used_reviewer,
+                        "\n".join(lines),
+                        kind="msg",
+                        meta={
+                            "diff_review": job.to_dict(),
+                            "verification": {
+                                "status": v.verdict,
+                                "reviewer": job.used_reviewer,
+                                "manifest_sha256": v.artifact_manifest_sha256,
+                                "review": vdict,
+                                "deterministic": {"passed": True, "summary": f"git diff snapshot ({job.snapshot.included_bytes if job.snapshot else 0} bytes)"},
+                            },
+                        },
+                    )
+                elif job.state == "cancelled":
+                    target_chat.add("system", "Cross-vendor diff review cancelled.", kind="system", meta={"diff_review": job.to_dict()})
+                else:
+                    target_chat.add("system", f"Cross-vendor diff review failed: {job.error}", kind="system", meta={"diff_review": job.to_dict()})
 
-        threading.Thread(target=run, daemon=True).start()
+        self._spawn(chat, run)
         return True, {"ok": True, "job_id": job.job_id, "primary_reviewer": reviewers[0], "fallback_reviewer": reviewers[1] if len(reviewers) > 1 else ""}
 
     def verify_message(self, seq: int, reviewer: Optional[str] = None) -> Tuple[bool, Any]:

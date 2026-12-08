@@ -265,6 +265,61 @@ class CrossVendorDiffReviewTests(unittest.TestCase):
             self.assertFalse(j5.cache_hit)
             self.assertEqual(len(calls), 4)
 
+    def test_job_to_dict_serializes_verdict_and_fallback_uses_own_cache_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_repo(Path(td))
+            cache = ReviewCache()
+            calls = []
+
+            def fake_invoker(aid, prompt, timeout):
+                calls.append(aid)
+                sha = prompt.split('"artifact_manifest_sha256":"')[1].split('"')[0]
+                if aid == "claude":
+                    return False, "", "claude temporary error"
+                return True, _verdict_json(sha, verdict="approve"), ""
+
+            j1 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check fallback cache", cache=cache,
+                reviewer_model="sonnet", fallback_model="gemini-pro",
+            ).run()
+            self.assertEqual(j1.state, "completed")
+            self.assertEqual(j1.used_reviewer, "gemini")
+            d1 = j1.to_dict()
+            self.assertIsInstance(d1["verdict"], dict)
+            self.assertEqual(d1["verdict"]["verdict"], "approve")
+            self.assertEqual(d1["verdict"]["reviewer"], "gemini")
+
+            # Primary key (claude) must NOT be poisoned with gemini's verdict
+            primary_key = ReviewCache.make_key(repo, j1.snapshot.sha256, "Check fallback cache", "claude", "sonnet")
+            fallback_key = ReviewCache.make_key(repo, j1.snapshot.sha256, "Check fallback cache", "gemini", "gemini-pro")
+            self.assertIsNone(cache.get(primary_key))
+            self.assertIsNotNone(cache.get(fallback_key))
+
+            # Second run retries primary (claude fails), then hits fallback cache without calling gemini again
+            j2 = ReviewJob(
+                builder_aid="gpt", repo_dir=repo, available_vendors=["gpt", "claude", "gemini"],
+                invoker=fake_invoker, task="Check fallback cache", cache=cache,
+                reviewer_model="sonnet", fallback_model="gemini-pro",
+            ).run()
+            self.assertEqual(j2.state, "completed")
+            self.assertTrue(j2.cache_hit)
+            self.assertEqual(j2.used_reviewer, "gemini")
+            self.assertEqual(calls, ["claude", "gemini", "claude"])
+
+    def test_cap_argv_prompt_bounds_size_and_preserves_fence(self):
+        from aigc.adapters.review_invoker import MAX_ARGV_PROMPT_BYTES, _cap_argv_prompt
+
+        big = "HEADER\nDIFF-abc\n" + ("x" * 150_000) + "\nEND-DIFF-abc\n"
+        capped = _cap_argv_prompt(big)
+        self.assertLessEqual(len(capped.encode("utf-8")), MAX_ARGV_PROMPT_BYTES)
+        self.assertIn("PROMPT TRUNCATED FOR CLI ARG LIMIT", capped)
+        self.assertTrue(capped.rstrip().endswith("END-DIFF-abc"))
+
+    def test_review_diff_ui_includes_force_checkbox(self):
+        html = (Path(__file__).resolve().parents[1] / "aigc/interfaces/web/index.html").read_text("utf-8")
+        self.assertIn('id="rdForce"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

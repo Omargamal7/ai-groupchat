@@ -237,6 +237,7 @@ class ReviewJob:
     cancel: Optional[threading.Event] = None
     cache: Optional[ReviewCache] = None
     reviewer_model: str = ""
+    fallback_model: str = ""
     force: bool = False
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     state: str = "queued"
@@ -361,6 +362,21 @@ class ReviewJob:
             return self._finish(t0)
 
         self._transition("running_fallback")
+        fb_cache_key = ReviewCache.make_key(
+            self.repo_dir,
+            self.snapshot.sha256,
+            self.task,
+            self.fallback_reviewer,
+            self.fallback_model,
+        )
+        if self.cache is not None and not self.force:
+            fb_hit = self.cache.get(fb_cache_key)
+            if fb_hit is not None:
+                self.verdict, self.used_reviewer = fb_hit
+                self.cache_key = fb_cache_key
+                self.cache_hit = True
+                self._transition("completed")
+                return self._finish(t0)
         tf = time.monotonic()
         verdict, fb_err = self._run_one(self.fallback_reviewer, prompt)
         self.timings["fallback_ms"] = int(round((time.monotonic() - tf) * 1000))
@@ -370,8 +386,9 @@ class ReviewJob:
         if verdict is not None:
             self.verdict = verdict
             self.used_reviewer = self.fallback_reviewer
+            self.cache_key = fb_cache_key
             if self.cache is not None:
-                self.cache.put(self.cache_key, verdict, self.used_reviewer)
+                self.cache.put(fb_cache_key, verdict, self.used_reviewer)
             self._transition("completed")
             return self._finish(t0)
 

@@ -143,6 +143,17 @@ class ReviewVerdict:
     reviewer: str = ""
     reviewer_model: str = ""
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "artifact_manifest_sha256": self.artifact_manifest_sha256,
+            "verdict": self.verdict,
+            "findings": [dict(f) for f in self.findings],
+            "checks": list(self.checks),
+            "reviewer": self.reviewer,
+            "reviewer_model": self.reviewer_model,
+        }
+
 
 @runtime_checkable
 class ReviewerContract(Protocol):
