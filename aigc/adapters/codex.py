@@ -2,11 +2,21 @@
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
 from aigc import config
 from aigc.adapters.runner import _json_line, gpt_instructions_file, tail
+
+_SAFE_CODEX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _extract_session_id(raw) -> str:
+    if isinstance(raw, dict):
+        raw = raw.get("id")
+    sid = str(raw or "").strip()
+    return sid if sid and _SAFE_CODEX_SESSION_RE.fullmatch(sid) else ""
 
 
 def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
@@ -18,12 +28,17 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         sfd, schema_path = tempfile.mkstemp(dir=str(config.TMP_DIR), prefix="codex-schema-", suffix=".json")
         with os.fdopen(sfd, "w", encoding="utf-8") as sf:
             json.dump(sel["output_schema"], sf)
+    cli_resume = bool(sel.get("cli_resume"))
+    resume_id = _extract_session_id(sel.get("cli_session")) if cli_resume else ""
     cmd = [binp, "exec"]
     for img in att["images"]:
         cmd += ["-i", img]          # each value is followed by a flag, so `-i`'s multi-value parsing stops there
-    cmd += ["--json", "--skip-git-repo-check", "--ephemeral"] + (
-        ["--dangerously-bypass-approvals-and-sandbox"] if sel.get("full") else ["--sandbox", "read-only"]) + [
-            "--color", "never", "-C", str(cwd), "-o", last_path]
+    cmd += ["--json", "--skip-git-repo-check"]
+    if not cli_resume:
+        cmd.append("--ephemeral")
+    cmd += (
+        ["--dangerously-bypass-approvals-and-sandbox"] if sel.get("full") else ["--sandbox", "read-only"]
+    ) + ["--color", "never", "-C", str(cwd), "-o", last_path]
     if schema_path:
         cmd += ["--output-schema", schema_path]
     if sel["model"]:
@@ -34,15 +49,24 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     if sel["mode"] == "normal" and not sel.get("full"):
         # replace Codex's built-in coding-agent instructions with a plain chat-assistant prompt
         cmd += ["-c", "model_instructions_file=" + json.dumps(gpt_instructions_file(sel["web"]))]
+    if cli_resume and resume_id:
+        cmd += ["resume", resume_id]
     cmd.append("-")  # prompt comes from stdin
     errors = []
     usage = {}
     model_info = {"model_version": ""}
+    session_info = {"session_id": ""}
 
     def on_line(line):
         ev = _json_line(line)
         if not ev:
             return None
+        raw_sid = ev.get("thread_id") or ev.get("session_id")
+        if not raw_sid and isinstance(ev.get("thread"), dict):
+            raw_sid = ev["thread"].get("id")
+        sid = _extract_session_id(raw_sid)
+        if sid:
+            session_info["session_id"] = sid
         t = ev.get("type", "")
         item = ev.get("item") or {}
         if ev.get("model") and not model_info["model_version"]:
@@ -96,6 +120,8 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     model_ver = model_info["model_version"] or sel.get("model") or ""
     if model_ver:
         meta["model_version"] = model_ver
+    if cli_resume and session_info["session_id"]:
+        meta["cli_session"] = {"cli": "codex", "id": session_info["session_id"]}
     if r["aborted"]:
         return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
     if r["rc"] == 0 and text:

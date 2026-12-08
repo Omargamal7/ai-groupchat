@@ -1,7 +1,18 @@
 """Anthropic Claude Code CLI adapter."""
 
+import re
+
 from aigc import config
 from aigc.adapters.runner import _json_line, tail
+
+_SAFE_CLAUDE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _extract_session_id(raw) -> str:
+    if isinstance(raw, dict):
+        raw = raw.get("id")
+    sid = str(raw or "").strip()
+    return sid if sid and _SAFE_CLAUDE_SESSION_RE.fullmatch(sid) else ""
 
 
 def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
@@ -9,11 +20,17 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     if att["dirs"] and "Read" not in tools:
         tools.append("Read")             # lets Claude open attached images/PDFs (Read shows images, reads PDFs)
     web = ["WebSearch", "WebFetch"] if sel["web"] else []
+    cli_resume = bool(sel.get("cli_resume"))
+    resume_id = _extract_session_id(sel.get("cli_session")) if cli_resume else ""
     cmd = [binp, "-p"]
     for d in att["dirs"]:
         cmd += ["--add-dir", d]          # variadic flag: always followed by another flag below
     cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages",
-            "--strict-mcp-config", "--no-session-persistence"]
+            "--strict-mcp-config"]
+    if not cli_resume:
+        cmd.append("--no-session-persistence")
+    elif resume_id:
+        cmd += ["--resume", resume_id]
     if sel.get("full"):
         cmd += ["--permission-mode", "bypassPermissions"]
         if not sel["web"]:
@@ -43,11 +60,15 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     if sel["effort"]:
         cmd += ["--effort", sel["effort"]]
     result = {}
+    session_info = {"session_id": ""}
 
     def on_line(line):
         ev = _json_line(line)
         if not ev:
             return None
+        sid = _extract_session_id(ev.get("session_id"))
+        if sid:
+            session_info["session_id"] = sid
         t = ev.get("type")
         if t == "stream_event":
             e = ev.get("event") or {}
@@ -77,6 +98,9 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     runner_aid = str(sel.get("aid") or "").strip() or "claude"
     r = runner.call(runner_aid, cmd, convo, timeout, cwd, on_line)
     meta = {"effort": sel["effort"]} if sel["effort"] else {}
+    captured_sid = _extract_session_id(result.get("session_id") or session_info["session_id"])
+    if cli_resume and captured_sid:
+        meta["cli_session"] = {"cli": "claude", "id": captured_sid}
     if r["aborted"]:
         return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
     if result:

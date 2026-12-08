@@ -73,6 +73,186 @@ class MentionBoundaryTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("unavailable or switched off", err)
 
+    def test_all_mention_puts_leader_first_preserving_remaining_order(self):
+        app = App()
+        app.chat.panel["conversation_mode"] = "direct"
+        app.chat.panel["order"] = ["gpt", "gemini", "claude"]
+        for aid in ("gpt", "gemini", "claude"):
+            app.chat.panel["agents"][aid]["enabled"] = True
+        app.chat.panel["leader"] = "claude"
+
+        captured = []
+        with patch.object(app, "_spawn", side_effect=lambda chat, fn, responders, *a: captured.append((list(responders), a))):
+            # @all moves leader to index 0 while preserving gpt -> gemini relative order
+            ok, err = app.start_turn("@all review this", "reply")
+            self.assertTrue(ok, err)
+            self.assertEqual(captured[-1][0], ["claude", "gpt", "gemini"])
+            app.busy = False
+
+            # @everyone also moves leader to index 0
+            ok, err = app.start_turn("@everyone weigh in", "reply")
+            self.assertTrue(ok, err)
+            self.assertEqual(captured[-1][0], ["claude", "gpt", "gemini"])
+            app.busy = False
+
+            # Explicit user mentions keep panel order (not leader-reordered)
+            ok, err = app.start_turn("@gpt @claude compare", "reply")
+            self.assertTrue(ok, err)
+            self.assertEqual(captured[-1][0], ["gpt", "claude"])
+            app.busy = False
+
+            # Custom seat as leader also moves to index 0 on @all
+            app.chat.panel["agents"]["seat-gemini-lead"] = {
+                "enabled": True, "model": "", "effort": "", "mode": "normal", "web": False, "full_web": False,
+            }
+            app.chat.panel["order"] = ["gpt", "gemini", "claude", "seat-gemini-lead"]
+            app.chat.panel["leader"] = "seat-gemini-lead"
+            ok, err = app.start_turn("@all kickoff", "reply")
+            self.assertTrue(ok, err)
+            self.assertEqual(captured[-1][0], ["seat-gemini-lead", "gpt", "gemini", "claude"])
+            app.busy = False
+
+
+class LeaderDirectedDispatchTests(unittest.TestCase):
+    def _make_app(self):
+        import importlib
+        app_mod = importlib.import_module("aigc.chat.app")
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+        app = app_mod.App()
+        app.new_chat()
+        app.update_cfg({"verify_policy": "manual", "memo_agent": "off"})
+        app.update_panel({
+            "order": ["gpt", "gemini", "claude"],
+            "agents": {
+                "gpt": {"enabled": True},
+                "gemini": {"enabled": True},
+                "claude": {"enabled": True},
+            },
+            "leader": "claude",
+            "dispatch_mode": "leader",
+        })
+        return app, app_mod, cat_mod
+
+    def test_leader_solo_answer_skips_idle_peers(self):
+        app, app_mod, cat_mod = self._make_app()
+        called = []
+
+        def fake_runner(name, text):
+            def _run(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+                called.append(sel.get("aid") or name)
+                return {"ok": True, "text": text, "meta": {}}
+            return _run
+
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {
+                 "claude": fake_runner("claude", "I can answer this completely myself (contact dev@openai.com)."),
+                 "gpt": fake_runner("gpt", "Should not be called"),
+                 "gemini": fake_runner("gemini", "Should not be called"),
+             }):
+            ok, err = app.start_turn("What is 2 + 2?", "reply")
+            self.assertTrue(ok, err)
+            for _ in range(200):
+                if not app.busy:
+                    break
+                import time
+                time.sleep(0.01)
+            self.assertFalse(app.busy)
+
+        self.assertEqual(called, ["claude"])
+        roles = [m["role"] for m in app.chat.messages if m["kind"] == "msg"]
+        self.assertEqual(roles, ["user", "claude"])
+
+    def test_leader_delegates_to_mentioned_peers_and_custom_seats_in_mention_order(self):
+        import time
+        app, app_mod, cat_mod = self._make_app()
+        res_seat = app.add_seat({
+            "base": "gpt",
+            "id": "seat-gpt-arch",
+            "name": "GPT Architect",
+            "role": "System design",
+        })
+        self.assertTrue(res_seat["ok"])
+        app.update_chat_settings({"leader": "claude", "dispatch_mode": "leader"})
+
+        called = []
+
+        def fake_claude(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            called.append(sel["aid"])
+            return {
+                "ok": True,
+                "text": "@claude self-note: hand off to @gemini first, then @GPT Architect please review.",
+                "meta": {},
+            }
+
+        def fake_gemini(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            called.append(sel["aid"])
+            return {"ok": True, "text": "Gemini delegated analysis.", "meta": {}}
+
+        def fake_gpt(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            called.append(sel["aid"])
+            return {"ok": True, "text": f"Reply from {sel['aid']}.", "meta": {}}
+
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {"claude": fake_claude, "gemini": fake_gemini, "gpt": fake_gpt}):
+            ok, err = app.start_turn("Design the new cache layer", "reply")
+            self.assertTrue(ok, err)
+            for _ in range(200):
+                if not app.busy:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(app.busy)
+
+        # Leader ran first, then ONLY gemini and seat-gpt-arch in mention order (base gpt was NOT called)
+        self.assertEqual(called, ["claude", "gemini", "seat-gpt-arch"])
+
+    def test_leader_delegate_directive_and_explicit_user_mentions_unaffected(self):
+        import time
+        app, app_mod, cat_mod = self._make_app()
+        called = []
+
+        def fake_claude(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            called.append(("turn", sel["aid"]))
+            return {"ok": True, "text": "I'll delegate this.\nDELEGATE: gpt", "meta": {}}
+
+        def fake_gpt(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            called.append(("turn", sel["aid"]))
+            return {"ok": True, "text": "GPT handled delegated work.", "meta": {}}
+
+        def fake_gemini(_runner, _binp, sel, _cwd, _rules, _convo, _timeout, _draft, _att):
+            called.append(("turn", sel["aid"]))
+            return {"ok": True, "text": "Gemini reply.", "meta": {}}
+
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {"claude": fake_claude, "gpt": fake_gpt, "gemini": fake_gemini}):
+            # 1) Unmentioned turn with DELEGATE: gpt runs claude -> gpt only
+            ok, err = app.start_turn("Solve X", "reply")
+            self.assertTrue(ok, err)
+            for _ in range(200):
+                if not app.busy:
+                    break
+                time.sleep(0.01)
+            self.assertEqual([c[1] for c in called], ["claude", "gpt"])
+
+            # 2) Explicit user @gemini runs gemini directly (unaffected by dispatch_mode="leader")
+            called.clear()
+            ok, err = app.start_turn("@gemini quick check", "reply")
+            self.assertTrue(ok, err)
+            for _ in range(200):
+                if not app.busy:
+                    break
+                time.sleep(0.01)
+            self.assertEqual([c[1] for c in called], ["gemini"])
+
+            # 3) Explicit @all runs everyone with leader first (unaffected by dispatch_mode="leader")
+            called.clear()
+            ok, err = app.start_turn("@all chime in", "reply")
+            self.assertTrue(ok, err)
+            for _ in range(200):
+                if not app.busy:
+                    break
+                time.sleep(0.01)
+            self.assertEqual([c[1] for c in called], ["claude", "gpt", "gemini"])
+
 
 class MentionPickerUiTests(unittest.TestCase):
     def test_avatar_css_vars_and_mention_picker_hooks(self):

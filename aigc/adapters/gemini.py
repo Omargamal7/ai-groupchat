@@ -45,11 +45,22 @@ def delete_agy_conversations(session_ids, binp=None, timeout=30):
     }
 
 
+def _extract_agy_session_id(raw) -> str:
+    if isinstance(raw, dict):
+        raw = raw.get("id")
+    sid = str(raw or "").strip()
+    return sid if sid and _SAFE_AGY_ID_RE.fullmatch(sid) else ""
+
+
 def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     agent, allowed = config.GEMINI_AGENTS[sel["mode"]]
     ok_tools = set(allowed) | config.GEMINI_BENIGN_TOOLS
     full = sel.get("full")
+    cli_resume = bool(sel.get("cli_resume"))
+    resume_id = _extract_agy_session_id(sel.get("cli_session")) if cli_resume else ""
     cmd = [binp, "--output-format", "stream-json"] + (["--dangerously-skip-permissions"] if full else ["--agent", agent])
+    if resume_id:
+        cmd += ["--resume", resume_id]
     for d in att["dirs"]:
         cmd += ["--add-dir", d]
     if sel["model"]:

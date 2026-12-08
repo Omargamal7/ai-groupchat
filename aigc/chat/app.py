@@ -25,6 +25,148 @@ from aigc.storage.blindtests import setting_label
 from aigc.storage.chats import Chat, delete_chat, extract_chat_artifacts, list_chats
 from aigc.storage.uploads import chat_upload_dir, extract_pdf_text, sniff
 
+_DISPATCH_MODES = ("all", "leader")
+_OPT_MENTION_RE = re.compile(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", re.I)
+_DELEGATE_LINE_RE = re.compile(r"(?:^|\[\s*)delegate(?:\s+to)?\s*:\s*([^\n\]]+)", re.I | re.M)
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_STALE_SESSION_RE = re.compile(
+    r"(?:"
+    r"(?:session|conversation|thread)[^.\n]{0,60}(?:not found|does not exist|doesn't exist|expired|invalid|stale|unknown|missing|closed|deleted)"
+    r"|(?:not found|no such|invalid|unknown|stale|expired|missing|could not find|cannot find|no conversation found)[^.\n]{0,60}(?:session|conversation|thread)"
+    r"|(?:cannot|can't|unable to|failed to)\s+resume"
+    r"|resume\s+(?:failed|error|invalid)"
+    r")",
+    re.I,
+)
+
+
+def _extract_session_id(raw) -> str:
+    if isinstance(raw, dict):
+        raw = raw.get("id")
+    sid = str(raw or "").strip()
+    return sid if sid and _SAFE_SESSION_ID_RE.fullmatch(sid) else ""
+
+
+def _is_stale_session_error(err: str) -> bool:
+    return bool(err and _STALE_SESSION_RE.search(str(err)))
+
+
+def _spans_overlap(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _parse_leader_delegations(text: str, eligible: List[str], agent_meta: Dict[str, Any]) -> List[str]:
+    """Extract delegated peer agent IDs from a leader's reply in mention order.
+
+    Supports explicit `@<agent>` mentions (native aliases, `@all`/`@everyone`,
+    custom `seat-*`/`acp-*`/`rpc-*` IDs, and custom seat display names) as well as
+    explicit `DELEGATE: ...` directives. Ignores emails, self-mentions, and disabled peers.
+    """
+    if not text or not eligible:
+        return []
+    eligible_set = set(eligible)
+    hits: List[Tuple[int, str]] = []
+    occupied: List[Tuple[int, int]] = []
+
+    # Build display-name / ID match candidates (longest first so "@GPT Architect" beats "@GPT").
+    name_variants: List[Tuple[str, str]] = []
+    name_lookup: Dict[str, str] = {}
+    for aid in eligible:
+        name_lookup[aid.lower()] = aid
+        if config.is_seat_agent(aid) or config.is_optional_agent(aid):
+            name_variants.append((aid, aid))
+        raw_name = str((agent_meta.get(aid) or {}).get("name") or "").strip()
+        if raw_name:
+            forms = {raw_name}
+            if re.search(r"\s", raw_name):
+                forms.add(re.sub(r"\s+", "-", raw_name))
+                forms.add(re.sub(r"\s+", "_", raw_name))
+            for form in forms:
+                low = form.lower()
+                if low not in name_lookup:
+                    name_lookup[low] = aid
+                # Avoid matching plain native aliases here before checking longer names;
+                # native aliases are also handled below, while longer custom names win first.
+                if low not in config.MENTION_ALIASES or low != aid.lower():
+                    name_variants.append((form, aid))
+    name_variants.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    for variant, aid in name_variants:
+        pat = re.compile(r"(?<![\w@])@" + re.escape(variant) + r"(?![\w-])", re.I)
+        for m in pat.finditer(text):
+            sp = m.span()
+            if any(_spans_overlap(sp, occ) for occ in occupied):
+                continue
+            occupied.append(sp)
+            hits.append((sp[0], aid))
+
+    for m in config.MENTION_RE.finditer(text):
+        sp = m.span()
+        if any(_spans_overlap(sp, occ) for occ in occupied):
+            continue
+        target = config.MENTION_ALIASES[m.group(1).lower()]
+        if target == "all":
+            occupied.append(sp)
+            hits.append((sp[0], "__all__"))
+        elif target in eligible_set:
+            occupied.append(sp)
+            hits.append((sp[0], target))
+
+    for m in _OPT_MENTION_RE.finditer(text):
+        sp = m.span()
+        if any(_spans_overlap(sp, occ) for occ in occupied):
+            continue
+        aid = m.group(1).lower()
+        if aid in eligible_set:
+            occupied.append(sp)
+            hits.append((sp[0], aid))
+
+    def _resolve_delegate_token(raw_tok: str) -> Optional[str]:
+        tok = re.sub(r"^@+", "", raw_tok.strip()).strip(" .!?:;()[]{}\"'`").lower()
+        if not tok:
+            return None
+        if tok in ("all", "everyone"):
+            return "__all__"
+        if tok in eligible_set:
+            return tok
+        if tok in name_lookup:
+            return name_lookup[tok]
+        alias = config.MENTION_ALIASES.get(tok)
+        if alias == "all":
+            return "__all__"
+        if alias and alias in eligible_set:
+            return alias
+        return None
+
+    for m in _DELEGATE_LINE_RE.finditer(text):
+        rhs = m.group(1)
+        base_pos = m.start(1)
+        cursor = 0
+        for part in re.split(r"[,;|]+|\band\b", rhs, flags=re.I):
+            idx = rhs.find(part, cursor)
+            if idx < 0:
+                idx = cursor
+            cursor = idx + len(part)
+            resolved = _resolve_delegate_token(part)
+            if resolved:
+                hits.append((base_pos + idx, resolved))
+                continue
+            for wm in re.finditer(r"@?[\w.-]+", part):
+                w_res = _resolve_delegate_token(wm.group(0))
+                if w_res:
+                    hits.append((base_pos + idx + wm.start(), w_res))
+
+    hits.sort(key=lambda item: item[0])
+    out: List[str] = []
+    for _pos, target in hits:
+        if target == "__all__":
+            for a in eligible:
+                if a not in out:
+                    out.append(a)
+        elif target in eligible_set and target not in out:
+            out.append(target)
+    return out
+
 
 class Draft:
     """Live text/status/thinking/steps of one AI's reply while it streams."""
@@ -73,11 +215,85 @@ class Draft:
 
 
 class App:
+    @staticmethod
+    def _peek_extra_cfg() -> Dict[str, Any]:
+        """Read app-level opt-in settings persisted in config.json outside DEFAULT_CONFIG."""
+        if not config.CONFIG_PATH.exists():
+            return {}
+        try:
+            saved = json.loads(config.CONFIG_PATH.read_bytes())
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return {}
+        if not isinstance(saved, dict):
+            return {}
+        out: Dict[str, Any] = {}
+        if saved.get("dispatch_mode") in _DISPATCH_MODES:
+            out["dispatch_mode"] = saved["dispatch_mode"]
+        if "cli_resume" in saved:
+            out["cli_resume"] = bool(saved["cli_resume"])
+        return out
+
+    @staticmethod
+    def _peek_chat_panel_extras(chat) -> None:
+        """Restore per-chat panel settings (dispatch_mode, cli_resume) stripped by config.clean_panel on Chat.load."""
+        if not isinstance(getattr(chat, "panel", None), dict):
+            return
+        if "dispatch_mode" in chat.panel and "cli_resume" in chat.panel:
+            return
+        try:
+            if not chat.path.exists():
+                return
+            saved = json.loads(chat.path.read_bytes())
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return
+        raw_panel = saved.get("panel") if isinstance(saved, dict) else None
+        if not isinstance(raw_panel, dict):
+            return
+        if "dispatch_mode" not in chat.panel and raw_panel.get("dispatch_mode") in _DISPATCH_MODES:
+            chat.panel["dispatch_mode"] = raw_panel["dispatch_mode"]
+        if "cli_resume" not in chat.panel and "cli_resume" in raw_panel and raw_panel["cli_resume"] is not None:
+            chat.panel["cli_resume"] = bool(raw_panel["cli_resume"])
+
+    @staticmethod
+    def _ensure_cli_sessions(chat) -> Dict[str, str]:
+        """Ensure chat.cli_sessions exists, hydrated by exact aid from persisted message metadata."""
+        sessions = getattr(chat, "cli_sessions", None)
+        if isinstance(sessions, dict):
+            return sessions
+        hydrated: Dict[str, str] = {}
+        for m in getattr(chat, "messages", None) or ():
+            if not isinstance(m, dict) or m.get("kind") not in ("msg", "summary"):
+                continue
+            role = str(m.get("role") or "").strip()
+            if not role:
+                continue
+            sid = _extract_session_id((m.get("meta") or {}).get("cli_session"))
+            if sid:
+                hydrated[role] = sid
+        chat.cli_sessions = hydrated
+        return hydrated
+
+    def _effective_dispatch_mode(self, chat) -> str:
+        panel_dm = (getattr(chat, "panel", None) or {}).get("dispatch_mode")
+        if panel_dm in _DISPATCH_MODES:
+            return panel_dm
+        cfg_dm = self.cfg.get("dispatch_mode", "all")
+        return cfg_dm if cfg_dm in _DISPATCH_MODES else "all"
+
+    def _effective_cli_resume(self, chat) -> bool:
+        panel = getattr(chat, "panel", None) or {}
+        if "cli_resume" in panel and panel["cli_resume"] is not None:
+            return bool(panel["cli_resume"])
+        return bool(self.cfg.get("cli_resume", False))
+
     def __init__(self):
         for d in (config.APP_DIR, config.CHATS_DIR, config.WORK_DIR, config.TMP_DIR, config.UPLOADS_DIR):
             d.mkdir(parents=True, exist_ok=True)
         write_support_files()
+        extra_cfg = self._peek_extra_cfg()
         self.cfg = config.load_config()
+        self.cfg["dispatch_mode"] = extra_cfg.get("dispatch_mode", "all")
+        self.cfg["cli_resume"] = bool(extra_cfg.get("cli_resume", False))
         self.agent_registry = AgentRegistry(config.APP_DIR / "agents.json")
         from aigc.core.budget import UsageStore
         from aigc.core.router import CooldownState
@@ -206,6 +422,11 @@ class App:
 
     def _normalize_panel(self, panel):
         p = config.clean_panel(panel)
+        if isinstance(panel, dict):
+            if panel.get("dispatch_mode") in _DISPATCH_MODES:
+                p["dispatch_mode"] = panel["dispatch_mode"]
+            if "cli_resume" in panel and panel["cli_resume"] is not None:
+                p["cli_resume"] = bool(panel["cli_resume"])
         seats = self.cfg.get("seats") or {}
         ids = config.AGENT_IDS + list(seats.keys()) + self.agent_registry.chat_ids()
         p["order"] = [a for a in p["order"] if a in ids] + [a for a in ids if a not in p["order"]]
@@ -259,6 +480,19 @@ class App:
                 raise RuntimeError("Selected leader must be one of the enabled participants.")
         if p.get("leader") not in chosen:
             p.pop("leader", None)
+        if "dispatch_mode" in body:
+            dm = str(body.get("dispatch_mode") or "").strip().lower()
+            if not dm:
+                p.pop("dispatch_mode", None)
+            elif dm in _DISPATCH_MODES:
+                p["dispatch_mode"] = dm
+            else:
+                raise RuntimeError("dispatch_mode must be 'all' or 'leader'.")
+        if "cli_resume" in body:
+            if body.get("cli_resume") is None:
+                p.pop("cli_resume", None)
+            else:
+                p["cli_resume"] = bool(body.get("cli_resume"))
         if mode == "team":
             try:
                 validate_team(p["team"], chosen, self._team_family)
@@ -287,7 +521,9 @@ class App:
         return config.base_cli(aid) or self.agent_registry.reviewer_family(aid) or aid
 
     def set_current(self, chat):
+        self._peek_chat_panel_extras(chat)
         chat.panel = self._normalize_panel(chat.panel)
+        self._ensure_cli_sessions(chat)
         self.chat = chat
         self.cfg["current_chat"] = chat.id
         config.atomic_write_json(config.CONFIG_PATH, self.cfg)
@@ -454,9 +690,9 @@ class App:
             if not enabled:
                 return False, "Turn on at least one AI in this thread's lineup."
             mentioned = []
+            broadcast = False
             if kind == "reply":
                 explicit_native = []
-                broadcast = False
                 for m in config.MENTION_RE.finditer(text or ""):
                     t = config.MENTION_ALIASES[m.group(1).lower()]
                     if t == "all":
@@ -465,22 +701,31 @@ class App:
                         explicit_native.append(t)
                 explicit_opt = [
                     a.lower()
-                    for a in re.findall(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", text or "", re.I)
+                    for a in _OPT_MENTION_RE.findall(text or "")
                 ]
                 if any(a not in enabled for a in explicit_opt):
                     return False, "The mentioned agent is unavailable or switched off."
                 if any(a not in enabled for a in explicit_native):
                     return False, "The AI you mentioned is switched off in this thread."
                 mentioned = list(enabled) if broadcast else (explicit_native + explicit_opt)
+            leader = panel.get("leader")
             if mentioned:
                 responders = [a for a in panel["order"] if a in mentioned and panel["agents"][a]["enabled"]]
                 if not responders:
                     return False, "The AI you mentioned is switched off in this thread."
+                if broadcast and leader and leader in responders:
+                    responders = [leader] + [a for a in responders if a != leader]
             else:
                 responders = list(enabled)
-                leader = panel.get("leader")
                 if leader and leader in responders:
                     responders = [leader] + [a for a in responders if a != leader]
+            use_leader_dispatch = (
+                kind == "reply"
+                and not mentioned
+                and len(responders) > 1
+                and bool(leader and leader in responders)
+                and self._effective_dispatch_mode(self.chat) == "leader"
+            )
             acp_turn = any(config.is_optional_agent(a) for a in responders)
             if acp_turn and (remote or panel.get("full") or attachment_ids):
                 return False, "ACP chat preview requires local text-only, restricted-mode turns (no new attachments)."
@@ -499,7 +744,7 @@ class App:
                     return False, "Could not save the message. Check available storage and retry."
             self._claim()
             chat = self.chat
-        self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1)
+        self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1, use_leader_dispatch)
         return True, ""
 
     def _start_team(self, text, kind, attachment_ids, remote):
@@ -648,7 +893,7 @@ class App:
                          meta={"team_run":True,"team_activity":activity,"team_calls":len(activity),
                                "team_verified":False,"stopped":stopped})
 
-    def _run_agent(self, chat, aid, history, kind, over=None):
+    def _run_agent(self, chat, aid, history, kind, over=None, allow_resume=True):
         """Run one AI on `history`, streaming into its draft. `over` overrides its thread settings
         (model, effort, mode, web, full). Returns (result, meta, partial text)."""
         with self.state_lock:
@@ -658,6 +903,9 @@ class App:
             panel = copy.deepcopy(chat.panel)
             memo = dict(chat.memo or {})
             goal, steering = chat.goal, chat.steering
+            use_cli_resume = bool(allow_resume and kind in ("reply", "discuss") and self._effective_cli_resume(chat))
+            sessions = self._ensure_cli_sessions(chat)
+            prev_session = str(sessions.get(aid) or "").strip() if use_cli_resume else ""
         over = dict(over or {})
         if "full" in over:
             panel["full"] = bool(over.pop("full"))
@@ -668,7 +916,13 @@ class App:
         base = config.base_cli(aid)
         binp = resolve_bin(base, cfg)
         t0 = time.time()
-        sel = dict(panel["agents"][aid], aid=aid, full=bool(panel.get("full")))
+        sel = dict(
+            panel["agents"][aid],
+            aid=aid,
+            full=bool(panel.get("full")),
+            cli_resume=use_cli_resume,
+            cli_session=prev_session,
+        )
         if sel["full"]:
             sel["web"] = bool(sel.get("full_web", False))
         cwd = config.WORK_DIR
@@ -695,13 +949,45 @@ class App:
             if self.runner.cancel.is_set():
                 res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
             else:
+                timeout_sec = int(cfg.get("timeout_sec") or 300)
                 t_call = time.monotonic()
                 res = catalog.RUNNERS[base](
-                    self.runner, binp, sel, cwd, rules, convo, int(cfg.get("timeout_sec") or 300),
+                    self.runner, binp, sel, cwd, rules, convo, timeout_sec,
                     Draft(self, aid), att,
                 )
+                if (
+                    use_cli_resume
+                    and prev_session
+                    and not res.get("ok")
+                    and not res.get("aborted")
+                    and not self.runner.cancel.is_set()
+                    and _is_stale_session_error(res.get("error") or "")
+                ):
+                    used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
+                    self._record_usage(
+                        aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
+                        duration_ms=(time.monotonic() - t_call) * 1000.0,
+                        prompt_chars=len(rules or "") + len(convo or ""),
+                        response_chars=len(res.get("text") or ""),
+                        ok=False,
+                        error=str(res.get("error") or ""),
+                    )
+                    with self.state_lock:
+                        self._ensure_cli_sessions(chat).pop(aid, None)
+                        self.drafts[aid] = {"text": "", "status": "retrying fresh session", "since": time.time()}
+                    fresh_sel = dict(sel, cli_session="")
+                    t_call = time.monotonic()
+                    res = catalog.RUNNERS[base](
+                        self.runner, binp, fresh_sel, cwd, rules, convo, timeout_sec,
+                        Draft(self, aid), att,
+                    )
                 if self.runner.cancel.is_set():
                     res = dict(res, ok=False, error="cancelled", aborted="cancelled")
+                if use_cli_resume and res.get("ok"):
+                    returned_sid = _extract_session_id((res.get("meta") or {}).get("cli_session"))
+                    if returned_sid:
+                        with self.state_lock:
+                            self._ensure_cli_sessions(chat)[aid] = returned_sid
                 used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
                 self._record_usage(
                     aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
@@ -864,10 +1150,38 @@ class App:
                 self._drain_queued(chat)
         return outs
 
-    def _turn(self, chat, responders, kind, rounds):
+    def _leader_directed_round(self, chat, responders, kind):
+        """Run the leader first; run only explicitly delegated peer(s) in mention order, or stop solo."""
+        leader = responders[0]
+        peers = responders[1:]
+        if self.runner.cancel.is_set():
+            return []
+        with self.state_lock:
+            before_seq = chat.seq
+        leader_outcome = self._one(chat, leader, list(chat.messages), kind)
+        if self.runner.cancel.is_set() or leader_outcome != "ok":
+            return [leader_outcome]
+        with self.state_lock:
+            leader_msg = next(
+                (m for m in reversed(chat.messages) if m["seq"] > before_seq and m["role"] == leader and m["kind"] == "msg"),
+                None,
+            )
+            leader_text = (leader_msg or {}).get("text") or ""
+            agent_meta = self._agent_meta()
+        delegated = _parse_leader_delegations(leader_text, peers, agent_meta)
+        if not delegated:
+            return [leader_outcome]
+        if not self.runner.cancel.is_set():
+            self._drain_queued(chat)
+        return [leader_outcome] + self._round_once(chat, delegated, kind)
+
+    def _turn(self, chat, responders, kind, rounds, leader_dispatch=False):
         """A reply round, or `rounds` rounds of discussion (0 = until Stop or until nobody has anything new)."""
         if kind != "discuss":
-            self._round_once(chat, responders, kind)
+            if leader_dispatch and len(responders) > 1:
+                self._leader_directed_round(chat, responders, kind)
+            else:
+                self._round_once(chat, responders, kind)
             return
         n = 0
         while not self.runner.cancel.is_set() and (rounds == 0 or n < rounds):
@@ -876,7 +1190,10 @@ class App:
             outs = self._round_once(chat, responders, "discuss")
             if self.runner.cancel.is_set():
                 break
+            has_next = (rounds == 0 or n < rounds)
             if not any(o == "ok" for o in outs):
+                if has_next and self._drain_queued(chat) > 0:
+                    continue
                 if outs and all(o == "pass" for o in outs):
                     why = "everyone passed"
                 elif outs and all(o == "error" for o in outs):
@@ -885,6 +1202,8 @@ class App:
                     why = "nobody had anything new"
                 self._note(chat, f"Discussion ended after round {n}: {why}.")
                 break
+            if has_next:
+                self._drain_queued(chat)
 
     # Sum up
     def start_summary(self, aid):
@@ -910,7 +1229,7 @@ class App:
 
     def _summary(self, chat, aid):
         self._set_job(f"Summing up · {config.AGENT_META[aid]['name']}")
-        res, meta, partial = self._run_agent(chat, aid, list(chat.messages), "summary", config.SUMMARY_SETTINGS)
+        res, meta, partial = self._run_agent(chat, aid, list(chat.messages), "summary", config.SUMMARY_SETTINGS, allow_resume=False)
         meta["turn"] = "summary"
         with self.state_lock:
             if self.runner.cancel.is_set() and not res.get("ok"):
@@ -965,7 +1284,7 @@ class App:
         history = [x for x in chat.messages if x["seq"] < seq]
         self._set_job(f"Retrying {self._agent_meta().get(aid, {}).get('name', aid)}")
         try:
-            res, meta, _partial = self._run_agent(chat, aid, history, kind, over)
+            res, meta, _partial = self._run_agent(chat, aid, history, kind, over, allow_resume=False)
         except Exception:
             with self.state_lock:
                 m.setdefault("meta", {}).pop("retrying", None)
@@ -1035,7 +1354,7 @@ class App:
                 break
             self._set_job(f"Blind test · {name} · answer {i + 1} of 2")
             # read-only on purpose: running the same request twice with Full access could do things twice
-            res, meta, partial = self._run_agent(chat, aid, history, "reply", dict(v, full=False))
+            res, meta, partial = self._run_agent(chat, aid, history, "reply", dict(v, full=False), allow_resume=False)
             ok = bool(res.get("ok"))
             results.append({"label": "AB"[i], "model": v["model"], "effort": v["effort"], "ok": ok,
                             "text": (res.get("text") if ok else (partial or res.get("error") or "Unknown error")) or "",
@@ -1217,6 +1536,19 @@ class App:
                         p["team"]["orchestrator"] = leader
                 else:
                     raise RuntimeError("Selected leader is not in this thread's lineup.")
+            if "dispatch_mode" in body:
+                dm = str(body.get("dispatch_mode") or "").strip().lower()
+                if not dm:
+                    p.pop("dispatch_mode", None)
+                elif dm in _DISPATCH_MODES:
+                    p["dispatch_mode"] = dm
+                else:
+                    raise RuntimeError("dispatch_mode must be 'all' or 'leader'.")
+            if "cli_resume" in body:
+                if body.get("cli_resume") is None:
+                    p.pop("cli_resume", None)
+                else:
+                    p["cli_resume"] = bool(body.get("cli_resume"))
             if "workdir" in body:
                 p["workdir"] = body["workdir"]
             if "full" in body:
@@ -1244,6 +1576,12 @@ class App:
                 self.chat.panel = old_panel
                 raise
             return self.chat.panel
+
+    def update_chat_settings(self, body):
+        """Persist per-chat settings (dispatch_mode, cli_resume, leader, etc.) on the current thread."""
+        if not isinstance(body, dict):
+            raise RuntimeError("Settings payload must be an object.")
+        return self.update_panel(body)
 
     def _execute_auto_compose(self, leader, base, binp, sel, task, conv_mode, source_chat_id):
         rules = (
@@ -1680,6 +2018,8 @@ class App:
             version=config.VERSION,
             orchestration_enabled=config.is_orchestration_enabled(self.cfg),
             verify_policy=self.cfg.get("verify_policy", "manual"),
+            dispatch_mode=self.cfg.get("dispatch_mode", "all"),
+            cli_resume=bool(self.cfg.get("cli_resume", False)),
             presets=self.list_presets(),
         )
         return c
@@ -1691,6 +2031,10 @@ class App:
                 candidate["user_name"] = str(body["user_name"])[:40].strip() or "Me"
             if body.get("mode") in ("sequential", "parallel"):
                 candidate["mode"] = body["mode"]
+            if body.get("dispatch_mode") in _DISPATCH_MODES:
+                candidate["dispatch_mode"] = body["dispatch_mode"]
+            if "cli_resume" in body:
+                candidate["cli_resume"] = bool(body["cli_resume"])
             if body.get("style") in config.STYLES:
                 candidate["style"] = body["style"]
             if "timeout_sec" in body:
@@ -2184,6 +2528,11 @@ class App:
             if previous.messages:
                 previous.save()
             new = Chat(panel=panel)
+            if isinstance(panel, dict):
+                if panel.get("dispatch_mode") in _DISPATCH_MODES:
+                    new.panel["dispatch_mode"] = panel["dispatch_mode"]
+                if "cli_resume" in panel and panel["cli_resume"] is not None:
+                    new.panel["cli_resume"] = bool(panel["cli_resume"])
             if not setup:
                 self._apply_global_full_defaults(new.panel, explicit=False)
             if setup or self.cfg.get("default_full") or self.cfg.get("default_full_web"):
