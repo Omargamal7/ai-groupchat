@@ -23,8 +23,21 @@ Keep the chat canvas quiet; group models by provider, keep Free tags and a free-
 - Bound calls, execution time, concurrency, retries and delegation. Stop must cancel actual subprocess trees, including during setup and verification. Keep explicit choices and failures visible.
 - Preserve user history, data and working-tree modifications. Do not overwrite device-specific configuration or local auth stores. Keep logins and API keys in secrets/environment variables, never committed to Git.
 - Native adapters and legacy threads must remain compatible. Use deterministic tests with fake CLIs/ACP and isolated HOME/data; no real inference by default. Real smoke tests require explicitly agreed route/budget. Discovery is not proof of login, paid entitlement or successful inference.
-- Make small coherent commits and update documentation when behavior changes. Report tests, limitations, commit and deployment state separately. Never force-push. Push/merge/restart only within the user's authorized scope; check that the live server is idle before restarting. Avoid stale claims about GitHub CI or APK deployment.
+- Make small coherent commits and update documentation when behavior changes. Report tests, limitations, commit and deployment state separately. Never force-push. Push/merge/restart only within the user's authorized scope; check that the live server is idle and trusted before restarting. Avoid stale claims about GitHub CI or APK deployment.
 - On pong, use Termux-local paths, ARM64 packages or the existing glibc runner as appropriate; use the established ui command for routine phone UI control. Do not casually modify global shell/auth configuration.
+
+## Non-Negotiable Invariants (Billing, Runtime & Quota)
+
+1. **Zero API-Key Leakage:** Every subprocess spawned by `Runner`, `AcpExecutionBackend`, `CodexRpcExecutionBackend`, `PiRpcExecutionBackend`, or `review_invoker.py` MUST sanitize `env` via `child_env()` and strip `*_API_KEY`, `*_AUTH_TOKEN`, and `*_ACCESS_TOKEN` unless an explicit opt-in free/BYOK route requires a single scoped key.
+2. **Kernel Purity:** `aigc/core/` and `aigc/verification/` MUST NOT import `aigc.adapters`, `aigc.config`, `aigc.chat`, or `aigc.interfaces`. Put CLI invokers in `aigc/adapters/`.
+3. **Custom Seat (`seat-*`) Safety:** Map through `config.base_cli(aid)` only for binary/runner lookup. Key `Runner` process metadata, `skip()`, agent modes, and UI model pickers by exact `aid`.
+4. **Subprocess I/O & Locks:** Never use 1-byte `os.read(fd, 1)` loops (use 4096-byte buffered reads or a reader thread + queue). Never drop `stderr` silently to `DEVNULL` (retain a bounded `deque(maxlen=20)`). Always hold `self.state_lock` when calling `self._release_job()`.
+5. **Quota Conservation:**
+   - Never add random nonces or volatile timestamps to the head of prompts (breaks KV/prefix caching); place dynamic turn state at the tail.
+   - Never duplicate the latest user message in both `Prior conversation` and `Actual latest user request`.
+   - Short-circuit before any paid AI reviewer call when deterministic checks fail.
+   - Force `effort="low"` for JSON routing, planning, and auto-compose calls.
+   - Keep `-p` CLI arguments strictly below 120 KiB (`MAX_ARG_STRLEN` safety on Linux/Android).
 
 ## Regression command
 
