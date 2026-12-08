@@ -78,6 +78,8 @@ class App:
         write_support_files()
         self.cfg = config.load_config()
         self.agent_registry = AgentRegistry(config.APP_DIR / "agents.json")
+        from aigc.core.router import CooldownState
+        self.cooldowns = CooldownState(path=config.COOLDOWNS_PATH)
         self.runner = Runner()
         self.bg_runner = Runner()
         self.diff_review_cache = None   # background jobs (thread summaries); Stop doesn't touch them
@@ -973,7 +975,10 @@ class App:
                 panel = copy.deepcopy(src.panel)
                 old = (src.memo or {}).get("text") or ""
             rules, convo = memo_prompt(user, old, "\n\n".join(b for _, b in take))
+            memo_model = str(self.cfg.get("memo_model") or "").strip()[:120]
             sel = dict(panel["agents"][aid], aid=aid, mode="normal", web=False, full=False, effort="low")
+            if memo_model:
+                sel["model"] = memo_model
             timeout = int(self.cfg.get("timeout_sec") or 300)
             nothing = {"images": [], "dirs": []}
             r = catalog.RUNNERS[aid](self.bg_runner, binp, sel, config.WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
@@ -1467,7 +1472,7 @@ class App:
             agent_registry_error=self.agent_registry.error,
             version=config.VERSION,
             orchestration_enabled=config.is_orchestration_enabled(self.cfg),
-            verify_policy=self.cfg.get("verify_policy", "auto"),
+            verify_policy=self.cfg.get("verify_policy", "manual"),
             presets=self.list_presets(),
         )
         return c
@@ -1493,6 +1498,8 @@ class App:
                 candidate["summary_agent"] = body["summary_agent"]
             if body.get("memo_agent") in config.AGENT_IDS + ["off"]:
                 candidate["memo_agent"] = body["memo_agent"]
+            if "memo_model" in body:
+                candidate["memo_model"] = str(body["memo_model"] or "").strip()[:120]
             if body.get("verify_policy") in config.VERIFY_POLICIES:
                 candidate["verify_policy"] = body["verify_policy"]
             if "default_full" in body:
@@ -1530,6 +1537,8 @@ class App:
         r_kwargs = {}
         if "experience" in r_params:
             r_kwargs["experience"] = exp
+        if "cooldowns" in r_params:
+            r_kwargs["cooldowns"] = self.cooldowns
         router = Router(**r_kwargs)
 
         b_params = inspect.signature(AdapterExecutionBackend.__init__).parameters
@@ -1581,7 +1590,7 @@ class App:
         }
 
     def _should_auto_verify(self, msg, history):
-        policy = self.cfg.get("verify_policy", "auto")
+        policy = self.cfg.get("verify_policy", "manual")
         if policy == "always":
             return True
         if policy != "auto":
@@ -1604,6 +1613,12 @@ class App:
             enabled = [a for a in panel["order"] if a in config.AGENT_IDS and panel["agents"][a]["enabled"]]
             if worker not in enabled:
                 enabled.append(worker)
+            distinct_reviewers = [
+                a for a in enabled
+                if a != worker and self._family(a) != self._family(worker)
+            ]
+            policy = self.cfg.get("verify_policy", "manual")
+            explicit = bool(distinct_reviewers) and policy == "always"
             task = next(
                 (x.get("text") or "" for x in reversed(history) if x.get("role") == "user" and x.get("text")),
                 "",
@@ -1625,7 +1640,7 @@ class App:
                 res = orch.run(
                     task=task,
                     enabled=enabled,
-                    explicit_verify=True,
+                    explicit_verify=explicit,
                     draft=draft,
                     criteria=criteria,
                     preferred_worker=worker,
@@ -1633,8 +1648,8 @@ class App:
                     context={
                         "chat_id": chat.id,
                         "seq": seq,
-                        "explicit_verify": True,
-                        "verify_policy": self.cfg.get("verify_policy", "auto"),
+                        "explicit_verify": explicit,
+                        "verify_policy": policy,
                         "worker_model": worker_model,
                     },
                 )
@@ -1840,7 +1855,7 @@ class App:
                     "chat_id": chat.id,
                     "seq": seq,
                     "explicit_verify": True,
-                    "verify_policy": self.cfg.get("verify_policy", "auto"),
+                    "verify_policy": self.cfg.get("verify_policy", "manual"),
                     "worker_model": worker_model,
                 },
             )
@@ -1863,10 +1878,7 @@ class App:
             return False, {"code": 500, "error": f"Verification failed: {e}"}
         finally:
             with self.state_lock:
-                self.typing = []
-                self.drafts = {}
-                self.busy = False
-                self.job = ""
+                self._release_job()
 
         return True, {
             "ok": status != "blocked",

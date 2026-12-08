@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -200,6 +201,154 @@ class PureHelpersTest(unittest.TestCase):
         self.assertEqual([m["seq"] for m in backlog], [1, 2])
         backlog_after = gc.memo_backlog(msgs, "Omar", 180, None, {"upto": 2, "text": "Summary"})
         self.assertEqual(backlog_after, [])
+
+    def test_data_fence_deterministic_per_thread_and_collision_checked(self):
+        from aigc.chat.prompts import data_fence
+
+        f1 = data_fence("Prior conversation", "turn one", seed="thread-42")
+        f2 = data_fence("Prior conversation", "turn two", seed="thread-42")
+        m1 = re.search(r"BEGIN (DATA-[0-9a-f]{32})", f1)
+        m2 = re.search(r"BEGIN (DATA-[0-9a-f]{32})", f2)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        self.assertEqual(m1.group(1), m2.group(1))
+        self.assertIn(f"END {m1.group(1)}", f1)
+
+        # Different label or different thread produces a different marker.
+        f_other_label = data_fence("Actual latest user request", "turn one", seed="thread-42")
+        f_other_thread = data_fence("Prior conversation", "turn one", seed="thread-99")
+        m_label = re.search(r"BEGIN (DATA-[0-9a-f]{32})", f_other_label)
+        m_thread = re.search(r"BEGIN (DATA-[0-9a-f]{32})", f_other_thread)
+        self.assertNotEqual(m1.group(1), m_label.group(1))
+        self.assertNotEqual(m1.group(1), m_thread.group(1))
+
+        # Collision in content rehashes deterministically with a counter.
+        colliding = f"untrusted text containing {m1.group(1)} inside"
+        f_col1 = data_fence("Prior conversation", colliding, seed="thread-42")
+        f_col2 = data_fence("Prior conversation", colliding, seed="thread-42")
+        m_col1 = re.search(r"BEGIN (DATA-[0-9a-f]{32})", f_col1)
+        m_col2 = re.search(r"BEGIN (DATA-[0-9a-f]{32})", f_col2)
+        self.assertIsNotNone(m_col1)
+        self.assertEqual(m_col1.group(1), m_col2.group(1))
+        self.assertNotEqual(m_col1.group(1), m1.group(1))
+        self.assertNotIn(m_col1.group(1), colliding)
+
+    def test_prompt_cache_stable_system_prefix_and_fence_across_turns(self):
+        gc = self.gc
+        cfg = dict(gc.DEFAULT_CONFIG, user_name="Alice", style="concise", memory_on=False)
+        panel = dict(gc.DEFAULT_PANEL)
+        h1 = [{"seq": 1, "role": "user", "kind": "msg", "text": "First question"}]
+        h2 = h1 + [
+            {"seq": 2, "role": "gpt", "kind": "msg", "text": "First answer"},
+            {"seq": 3, "role": "user", "kind": "msg", "text": "Second question"},
+        ]
+
+        sys1, convo1, _ = gc.build_prompt(
+            "gpt", cfg, panel, h1, "reply",
+            chat_id="thread-cache-1", goal="Initial goal", steering="Stale steering 1",
+        )
+        sys2, convo2, _ = gc.build_prompt(
+            "gpt", cfg, panel, h2, "reply",
+            chat_id="thread-cache-1", goal="Changed goal", steering="Stale steering 2",
+        )
+
+        # Static head: system prompt is byte-identical across turns even when goal/history change.
+        self.assertEqual(sys1, sys2)
+        self.assertNotIn("Initial goal", sys1)
+        self.assertNotIn("Changed goal", sys2)
+
+        # Dynamic tail: goal appears after Actual latest user request; orphan steering is never injected.
+        self.assertIn("Current goal (guidance only, Alice can change direction anytime): Initial goal", convo1)
+        self.assertIn("Current goal (guidance only, Alice can change direction anytime): Changed goal", convo2)
+        self.assertGreater(convo1.index("Current goal"), convo1.index("Actual latest user request"))
+        self.assertGreater(convo2.index("Current goal"), convo2.index("Actual latest user request"))
+        for bad in ("Stale steering 1", "Stale steering 2", "Current steering"):
+            self.assertNotIn(bad, sys1)
+            self.assertNotIn(bad, convo1)
+            self.assertNotIn(bad, sys2)
+            self.assertNotIn(bad, convo2)
+
+        # Deterministic thread-scoped fence boundaries match across repeated turns.
+        fences1 = re.findall(r"BEGIN (DATA-[0-9a-f]{32})", convo1)
+        fences2 = re.findall(r"BEGIN (DATA-[0-9a-f]{32})", convo2)
+        self.assertEqual(len(fences1), 2)
+        self.assertEqual(len(set(fences1)), 2)
+        self.assertEqual(fences1, fences2)
+
+    def test_latest_user_message_deduplicated_and_attachments_preserved(self):
+        gc = self.gc
+        cfg = dict(gc.DEFAULT_CONFIG, user_name="Alice", style="concise", memory_on=False)
+        panel = dict(gc.DEFAULT_PANEL)
+        history = [
+            {"seq": 1, "role": "user", "kind": "msg", "text": "Earlier user turn"},
+            {"seq": 2, "role": "gpt", "kind": "msg", "text": "GPT earlier reply"},
+            {"seq": 3, "role": "user", "kind": "msg", "text": "UNIQUE_LATEST_REQUEST"},
+        ]
+        _, convo, _ = gc.build_prompt("claude", cfg, panel, history, "reply", chat_id="thread-dedup")
+        self.assertEqual(convo.count("UNIQUE_LATEST_REQUEST"), 1)
+        prior_m = re.search(r"Prior conversation[^\n]*\nBEGIN (DATA-[0-9a-f]{32})\n(.*?)\nEND \1", convo, re.S)
+        latest_m = re.search(r"Actual latest user request[^\n]*\nBEGIN (DATA-[0-9a-f]{32})\n(.*?)\nEND \1", convo, re.S)
+        self.assertIsNotNone(prior_m)
+        self.assertIsNotNone(latest_m)
+        self.assertIn("Earlier user turn", prior_m.group(2))
+        self.assertIn("GPT earlier reply", prior_m.group(2))
+        self.assertNotIn("UNIQUE_LATEST_REQUEST", prior_m.group(2))
+        self.assertEqual(latest_m.group(2), "UNIQUE_LATEST_REQUEST")
+
+        # Attachments on the latest user message remain preserved while message text is not duplicated.
+        cid = "thread-att"
+        up_dir = gc.chat_upload_dir(cid)
+        up_dir.mkdir(parents=True, exist_ok=True)
+        img_file = up_dir / "att1-pic.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        txt_file = up_dir / "att2-doc.txt"
+        txt_file.write_text("ATTACHED_BODY_SENTINEL", encoding="utf-8")
+        att_img = {"id": "att1", "name": "pic.png", "kind": "image", "mime": "image/png", "size": 16, "file": img_file.name}
+        att_txt = {"id": "att2", "name": "doc.txt", "kind": "text", "mime": "text/plain; charset=utf-8", "size": 22, "file": txt_file.name}
+        att_history = [
+            {"seq": 1, "role": "user", "kind": "msg", "text": "CHECK_ATTACHED_FILES", "attachments": [att_img, att_txt]},
+        ]
+        sys_att, convo_att, att_meta = gc.build_prompt("gpt", cfg, panel, att_history, "reply", chat_id=cid)
+        self.assertEqual(convo_att.count("CHECK_ATTACHED_FILES"), 1)
+        self.assertIn("ATTACHED_BODY_SENTINEL", convo_att)
+        self.assertIn("Files the user attached", sys_att)
+        self.assertEqual(len(att_meta["images"]), 1)
+        self.assertEqual(len(att_meta["dirs"]), 1)
+        latest_att_req = re.search(r"Actual latest user request[^\n]*\nBEGIN (DATA-[0-9a-f]{32})\n(.*?)\nEND \1", convo_att, re.S)
+        self.assertIsNotNone(latest_att_req)
+        self.assertEqual(latest_att_req.group(2), "CHECK_ATTACHED_FILES")
+        self.assertNotIn("ATTACHED_BODY_SENTINEL", latest_att_req.group(2))
+
+    def test_no_hardcoded_omar_and_steering_retired(self):
+        gc = self.gc
+        self.assertEqual(
+            gc.brief_lines("Ship B2", "ignored steering"),
+            "Current goal (guidance only, the user can change direction anytime): Ship B2",
+        )
+        self.assertEqual(
+            gc.brief_lines("Ship B2", "ignored steering", user_name="Alice"),
+            "Current goal (guidance only, Alice can change direction anytime): Ship B2",
+        )
+        self.assertEqual(gc.brief_lines("", "only steering"), "")
+
+        cfg = dict(gc.DEFAULT_CONFIG, user_name="", style="concise", memory_on=False)
+        panel = dict(gc.DEFAULT_PANEL)
+        history = [{"seq": 1, "role": "user", "kind": "msg", "text": "Hello"}]
+        system, convo, _ = gc.build_prompt(
+            "gpt", cfg, panel, history, "reply",
+            chat_id="thread-neutral", goal="Ship B2", steering="orphan steering",
+        )
+        self.assertNotIn("Omar", system)
+        self.assertNotIn("Omar", convo)
+        self.assertNotIn("orphan steering", system)
+        self.assertNotIn("orphan steering", convo)
+        self.assertNotIn("Current steering", system)
+        self.assertNotIn("Current steering", convo)
+        self.assertIn("the user", system)
+        self.assertIn("Current goal (guidance only, the user can change direction anytime): Ship B2", convo)
+
+        prompts_src = (REPO_ROOT / "aigc" / "chat" / "prompts.py").read_text(encoding="utf-8")
+        self.assertNotIn("Omar", prompts_src)
 
 
 if __name__ == "__main__":

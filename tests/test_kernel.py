@@ -722,5 +722,196 @@ class UpstreamLockTests(unittest.TestCase):
             self.assertIn("license", sub)
 
 
+class PhaseA5AndB1CoreTests(unittest.TestCase):
+    def test_cooldown_state_thread_safe_and_persistent_0600(self):
+        import threading
+        from aigc.core import router as router_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cd_path = Path(tmp) / "cooldowns.json"
+            state = router_mod.CooldownState(path=cd_path)
+            errors = []
+
+            def worker(idx):
+                try:
+                    aid = f"agent-{idx}"
+                    for step in range(10):
+                        router_mod.mark_unhealthy(aid, f"429 rate limit step {step}", state=state, now=1000.0 + step)
+                        _ = router_mod.healthy(aid, state=state, now=1000.0 + step)
+                        _ = state.snapshot()
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            self.assertTrue(cd_path.is_file())
+            self.assertEqual(stat.S_IMODE(cd_path.stat().st_mode), 0o600)
+
+            # Shared instance across separate Routers + reload from disk across restarts
+            r1 = router_mod.Router(cooldowns=state)
+            r2 = router_mod.Router(cooldowns=state)
+            r1.mark_unhealthy("claude", "RESOURCE_EXHAUSTED quota", now=5000.0)
+            self.assertFalse(r2.healthy("claude", now=5001.0))
+
+            reloaded = router_mod.CooldownState(path=cd_path)
+            self.assertFalse(router_mod.healthy("claude", state=reloaded, now=5001.0))
+            for i in range(6):
+                self.assertFalse(router_mod.healthy(f"agent-{i}", state=reloaded, now=1010.0))
+
+    def test_orchestrator_single_ai_non_escalation_and_det_short_circuit(self):
+        from aigc.core import contracts as c_mod
+        from aigc.core.experience import Experience as ExpCls
+        from aigc.core.orchestrator import Orchestrator as OrchCls
+        from aigc.core.router import Router as RouterCls
+        from aigc.core.trace import TraceStore as TraceCls
+
+        caps = {
+            "gemini": c_mod.ProviderCapabilities("gemini", True, True, "agy-agent-frontmatter-stream-guard"),
+            "claude": c_mod.ProviderCapabilities("claude", True, True, "claude-dontask-tools-whitelist"),
+            "gpt": c_mod.ProviderCapabilities("gpt", True, True, "codex-sandbox-read-only", supports_schema=True),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            reviewer_calls = []
+
+            def handler(req):
+                if req.role == "reviewer":
+                    reviewer_calls.append(req)
+                    raise AssertionError("Reviewer should not have been called")
+                return c_mod.ProviderCallResult(ok=True, text="Safe answer body.", model_version="gpt-6")
+
+            backend = _OrchestratorStubBackend(caps, handler)
+            exp = ExpCls(Path(tmp) / "exp.jsonl")
+            traces = TraceCls(Path(tmp) / "traces")
+            router = RouterCls(experience=exp)
+            orch = OrchCls(backend, router, exp, traces)
+
+            # 1. Single-AI auto review (explicit_verify=False) delivers unreviewed instead of escalating
+            res_auto = orch.run(
+                "Explain the security implications of deleting a database.",
+                enabled=["gpt"],
+                explicit_verify=False,
+            )
+            self.assertEqual(res_auto["status"], "delivered_unreviewed")
+            self.assertEqual(res_auto["calls"], 1)
+            self.assertEqual(reviewer_calls, [])
+
+            # 2. Explicit verify (explicit_verify=True) with only 1 AI still escalates fail-closed
+            res_exp = orch.run(
+                "Explain the security implications of deleting a database.",
+                enabled=["gpt"],
+                explicit_verify=True,
+                draft="Safe answer body.",
+                preferred_worker="gpt",
+            )
+            self.assertEqual(res_exp["status"], "escalated")
+            self.assertIn("no eligible independent reviewer available", res_exp["escalation_reasons"])
+
+            # 3. Deterministic failure short-circuits BEFORE any AI reviewer call (even with 2 AIs + explicit_verify)
+            res_det = orch.run(
+                "Explain the security implications of deleting a database.",
+                enabled=["gpt", "claude"],
+                explicit_verify=True,
+                draft="PASS",
+                preferred_worker="gpt",
+            )
+            self.assertEqual(res_det["status"], "escalated")
+            self.assertFalse(res_det["deterministic_report"]["passed"])
+            self.assertEqual(res_det["calls"], 0)
+            self.assertEqual(reviewer_calls, [])
+
+    def test_child_env_scrubs_generic_secret_suffixes_and_allows_scoped_extra_env(self):
+        from aigc.adapters.runner import child_env
+
+        injected = {
+            "OPENAI_API_KEY": "sk-openai-secret",
+            "CUSTOM_VENDOR_API_KEY": "sk-custom-secret",
+            "lower_case_api_key": "sk-lower-secret",
+            "MY_SERVICE_AUTH_TOKEN": "tok-auth-secret",
+            "GITHUB_ACCESS_TOKEN": "tok-access-secret",
+            "SAFE_NON_SECRET_VAR": "keep-me",
+        }
+        with patch.dict(os.environ, injected, clear=False):
+            cleaned = child_env("gpt")
+            for k in (
+                "OPENAI_API_KEY",
+                "CUSTOM_VENDOR_API_KEY",
+                "lower_case_api_key",
+                "MY_SERVICE_AUTH_TOKEN",
+                "GITHUB_ACCESS_TOKEN",
+            ):
+                self.assertNotIn(k, cleaned)
+            self.assertEqual(cleaned.get("SAFE_NON_SECRET_VAR"), "keep-me")
+
+            scoped = child_env("acp-free", extra_env={"OPENROUTER_API_KEY": "or-free-only-key"})
+            self.assertEqual(scoped.get("OPENROUTER_API_KEY"), "or-free-only-key")
+            self.assertNotIn("CUSTOM_VENDOR_API_KEY", scoped)
+            self.assertNotIn("MY_SERVICE_AUTH_TOKEN", scoped)
+
+    def test_config_paths_team_rules_and_memo_model_wiring(self):
+        from aigc import config as cfg_mod
+        from aigc.adapters import catalog
+        from aigc.chat.app import App
+
+        self.assertEqual(cfg_mod.COOLDOWNS_PATH, cfg_mod.APP_DIR / "cooldowns.json")
+        self.assertEqual(cfg_mod.USAGE_PATH, cfg_mod.APP_DIR / "usage.json")
+        self.assertNotIn("Omar", cfg_mod.TEAM_RULES)
+        self.assertIn("the user", cfg_mod.TEAM_RULES)
+        self.assertEqual(cfg_mod.DEFAULT_CONFIG["verify_policy"], "manual")
+        self.assertEqual(cfg_mod.DEFAULT_CONFIG["memo_model"], "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_claude = root / "claude"
+            fake_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_claude.chmod(0o700)
+
+            captured = []
+
+            def fake_runner(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
+                captured.append(dict(sel))
+                return {"ok": True, "text": "Compact thread memo.", "meta": {}}
+
+            with (
+                patch.object(cfg_mod, "APP_DIR", root),
+                patch.object(cfg_mod, "CHATS_DIR", root / "chats"),
+                patch.object(cfg_mod, "WORK_DIR", root / "workdir"),
+                patch.object(cfg_mod, "TMP_DIR", root / "tmp"),
+                patch.object(cfg_mod, "UPLOADS_DIR", root / "uploads"),
+                patch.object(cfg_mod, "CONFIG_PATH", root / "config.json"),
+                patch.object(cfg_mod, "COOLDOWNS_PATH", root / "cooldowns.json"),
+                patch.object(cfg_mod, "AGY_AGENTS_DIR", root / "agy"),
+                patch.dict(catalog.RUNNERS, {"claude": fake_runner}),
+            ):
+                app = App()
+                self.assertEqual(app.cooldowns.path, root / "cooldowns.json")
+                orch1 = app._build_orchestrator(app.chat.panel, root / "workdir")
+                orch2 = app._build_orchestrator(app.chat.panel, root / "workdir")
+                self.assertIs(orch1.router.cooldowns, app.cooldowns)
+                self.assertIs(orch2.router.cooldowns, app.cooldowns)
+
+                app.update_cfg({"bins": {"claude": str(fake_claude)}, "memo_model": "haiku"})
+                self.assertEqual(app.cfg["memo_model"], "haiku")
+                app.chat.panel["agents"]["claude"]["model"] = "opus"
+                app.chat.save()
+
+                app._memo(app.chat.id, "claude", [(1, "[User]\nOld context")])
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0]["model"], "haiku")
+                self.assertEqual(captured[0]["effort"], "low")
+                self.assertEqual((app.chat.memo or {}).get("text"), "Compact thread memo.")
+
+                # Clearing memo_model falls back to thread's configured model with effort="low"
+                app.update_cfg({"memo_model": ""})
+                app._memo(app.chat.id, "claude", [(2, "[User]\nMore context")])
+                self.assertEqual(len(captured), 2)
+                self.assertEqual(captured[1]["model"], "opus")
+                self.assertEqual(captured[1]["effort"], "low")
+
+
 if __name__ == "__main__":
     unittest.main()

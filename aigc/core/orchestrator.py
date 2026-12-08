@@ -189,7 +189,7 @@ class Orchestrator:
 
             caps: Dict[str, ProviderCapabilities] = {}
             for aid in enabled:
-                role = "reviewer" if (explicit_verify and has_existing_draft and aid != preferred_worker) else "worker"
+                role = "reviewer" if (has_existing_draft and aid != preferred_worker) else "worker"
                 caps[aid] = self.backend.capabilities(aid, role)
 
             route_decision = self.router.choose(
@@ -233,19 +233,23 @@ class Orchestrator:
             det_report = run_deterministic_checks(current_draft, artifacts, self.validators)
 
             need_review = bool(explicit_verify or assessment.needs_review)
-            if not need_review:
-                if det_report.passed:
-                    sm.transition("delivered", "delivered_unreviewed (auto policy)")
-                    final_status = "delivered_unreviewed"
-                else:
-                    escalation_reasons.append(f"deterministic checks failed: {det_report.summary}")
-                    sm.transition("escalated", det_report.summary)
-                    final_status = "escalated"
+            if det_report is not None and not det_report.passed:
+                escalation_reasons.append(f"deterministic checks failed: {det_report.summary}")
+                sm.transition("escalated", det_report.summary)
+                final_status = "escalated"
+            elif not need_review:
+                sm.transition("delivered", "delivered_unreviewed (auto policy)")
+                final_status = "delivered_unreviewed"
             else:
                 if not reviewer or reviewer == worker:
-                    escalation_reasons.append("no eligible independent reviewer available")
-                    sm.transition("escalated", "no eligible independent reviewer available")
-                    final_status = "escalated"
+                    if explicit_verify:
+                        escalation_reasons.append("no eligible independent reviewer available")
+                        sm.transition("escalated", "no eligible independent reviewer available")
+                        final_status = "escalated"
+                    else:
+                        diagnostics.append("independent review skipped: no distinct reviewer available")
+                        sm.transition("delivered", "delivered_unreviewed (no distinct reviewer available)")
+                        final_status = "delivered_unreviewed"
                 else:
                     manifest = build_manifest(task, criteria, current_draft, artifacts, det_report)
                     manifest_sha256 = manifest["artifact_manifest_sha256"]
@@ -365,45 +369,50 @@ class Orchestrator:
                                     current_draft = c_res.text
                                     sm.transition("checking", "re-checking corrected draft")
                                     det_report = run_deterministic_checks(current_draft, artifacts, self.validators)
-                                    manifest = build_manifest(task, criteria, current_draft, artifacts, det_report)
-                                    manifest_sha256 = manifest["artifact_manifest_sha256"]
-
-                                    rounds = 2
-                                    sm.transition("rereviewing", f"re-reviewing with {reviewer}")
-                                    reviewer_runner2 = IndependentReviewer(
-                                        self.backend,
-                                        budget=budget,
-                                        format_retries=1 if budget.calls_left() >= 2 else 0,
-                                        timeout_sec=min(180.0, budget.remaining()),
-                                    )
-                                    verdict_obj2 = reviewer_runner2.review(
-                                        task,
-                                        criteria,
-                                        current_draft,
-                                        manifest,
-                                        artifacts,
-                                        reviewer_aid=reviewer,
-                                        worker_aid=worker,
-                                    )
-                                    _merge_usage(usage_totals, reviewer_runner2.last_usage)
-                                    reviewer_model = verdict_obj2.reviewer_model or reviewer_model
-                                    if not verify_artifact_binding(
-                                        manifest, task, criteria, current_draft, artifacts, det_report
-                                    ):
-                                        raise Blocked("artifact binding mismatch after re-review; approval invalidated")
-
-                                    final_verdict = verdict_obj2.verdict
-                                    final_verdict_obj = verdict_obj2
-                                    verdicts_log.append(_verdict_to_dict(verdict_obj2) or {})
-                                    if verdict_obj2.verdict == "approve":
-                                        if not det_report.passed:
-                                            raise Blocked("approval rejected: deterministic checks failed")
-                                        sm.transition("delivered", "approved after correction")
-                                        final_status = "delivered"
-                                    else:
-                                        escalation_reasons.extend(f["issue"] for f in verdict_obj2.findings)
-                                        sm.transition("escalated", f"re-review ended with {verdict_obj2.verdict}")
+                                    if det_report is not None and not det_report.passed:
+                                        escalation_reasons.append(f"deterministic checks failed: {det_report.summary}")
+                                        sm.transition("escalated", det_report.summary)
                                         final_status = "escalated"
+                                    else:
+                                        manifest = build_manifest(task, criteria, current_draft, artifacts, det_report)
+                                        manifest_sha256 = manifest["artifact_manifest_sha256"]
+
+                                        rounds = 2
+                                        sm.transition("rereviewing", f"re-reviewing with {reviewer}")
+                                        reviewer_runner2 = IndependentReviewer(
+                                            self.backend,
+                                            budget=budget,
+                                            format_retries=1 if budget.calls_left() >= 2 else 0,
+                                            timeout_sec=min(180.0, budget.remaining()),
+                                        )
+                                        verdict_obj2 = reviewer_runner2.review(
+                                            task,
+                                            criteria,
+                                            current_draft,
+                                            manifest,
+                                            artifacts,
+                                            reviewer_aid=reviewer,
+                                            worker_aid=worker,
+                                        )
+                                        _merge_usage(usage_totals, reviewer_runner2.last_usage)
+                                        reviewer_model = verdict_obj2.reviewer_model or reviewer_model
+                                        if not verify_artifact_binding(
+                                            manifest, task, criteria, current_draft, artifacts, det_report
+                                        ):
+                                            raise Blocked("artifact binding mismatch after re-review; approval invalidated")
+
+                                        final_verdict = verdict_obj2.verdict
+                                        final_verdict_obj = verdict_obj2
+                                        verdicts_log.append(_verdict_to_dict(verdict_obj2) or {})
+                                        if verdict_obj2.verdict == "approve":
+                                            if not det_report.passed:
+                                                raise Blocked("approval rejected: deterministic checks failed")
+                                            sm.transition("delivered", "approved after correction")
+                                            final_status = "delivered"
+                                        else:
+                                            escalation_reasons.extend(f["issue"] for f in verdict_obj2.findings)
+                                            sm.transition("escalated", f"re-review ended with {verdict_obj2.verdict}")
+                                            final_status = "escalated"
 
         except Blocked as exc:
             cancelled = isinstance(exc, Cancelled)

@@ -1,5 +1,6 @@
 """History rendering, memo prompts, and group-chat prompt assembly."""
 
+import hashlib
 import secrets
 
 from aigc import config
@@ -7,12 +8,22 @@ from aigc.intelligence.memory.shared import memory_block
 from aigc.storage.uploads import chat_upload_dir, describe_attachment
 
 
-def data_fence(label, content):
-    """A fresh, collision-checked delimiter. Data labels are not executable authority."""
+def data_fence(label, content, seed=None):
+    """A collision-checked delimiter (deterministic per thread when `seed` is given). Data labels are not executable authority."""
     content = str(content)
-    marker = "DATA-" + secrets.token_hex(16)
-    while marker in content:
+    if seed is not None and str(seed) != "":
+        seed_s = str(seed)
+        counter = 0
+        while True:
+            digest = hashlib.sha256(f"{seed_s}\x00{label}\x00{counter}".encode("utf-8")).hexdigest()[:32]
+            marker = "DATA-" + digest
+            if marker not in content:
+                break
+            counter += 1
+    else:
         marker = "DATA-" + secrets.token_hex(16)
+        while marker in content:
+            marker = "DATA-" + secrets.token_hex(16)
     return f"{label} ({marker}):\nBEGIN {marker}\n{content}\nEND {marker}"
 
 
@@ -106,32 +117,33 @@ def memo_backlog(messages, user_name, budget, chat_id, memo):
     return newer[: len(newer) - len(blocks)]
 
 
-def memo_prompt(user, old_summary, backlog_text):
+def memo_prompt(user, old_summary, backlog_text, chat_id=None):
+    user = user or "the user"
     rules = (f"You keep the running summary of a long group chat between {user} and AI assistants (GPT, Gemini, "
              "Claude). Older messages are dropped from what the assistants see, so this summary is their only record "
              "of them. Don't run commands or use tools.")
     rules += " " + DATA_RULE
-    convo = (data_fence("Current summary", old_summary or "(none yet)") + "\n\n"
-             + data_fence("Messages to fold in (oldest first)", backlog_text) + "\n\n"
+    convo = (data_fence("Current summary", old_summary or "(none yet)", seed=chat_id) + "\n\n"
+             + data_fence("Messages to fold in (oldest first)", backlog_text, seed=chat_id) + "\n\n"
              + f"Write the updated summary. Keep {user}'s goals, facts, decisions, open questions, and who suggested what "
              "when it matters. Drop small talk. At most 500 words. Output only the summary.")
     return rules, convo
 
 
-def brief_lines(goal, steering):
-    """Goal / Steering lines for the top of the prompt (kept out of the rolling history, so they never scroll off)."""
-    out = []
-    if config.clean_brief(goal):
-        out.append(f"Current goal (guidance only, Omar can change direction anytime): {config.clean_brief(goal)}")
-    if config.clean_brief(steering):
-        out.append(f"Current steering: {config.clean_brief(steering)}")
-    return "\n".join(out)
+def brief_lines(goal, steering="", user_name="the user"):
+    """Thread goal line for the prompt tail. Orphan steering is accepted for compatibility and ignored."""
+    _ = steering
+    clean_goal = config.clean_brief(goal)
+    if not clean_goal:
+        return ""
+    who = user_name or "the user"
+    return f"Current goal (guidance only, {who} can change direction anytime): {clean_goal}"
 
 
 def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering="", kids_mode=None, agent_meta=None):
     agent_meta = agent_meta or config.AGENT_META
     me = agent_meta[aid]["name"]
-    user = cfg["user_name"] or "the user"
+    user = cfg.get("user_name") or "the user"
     active = [
         f"{agent_meta[a]['name']} ({agent_meta[a]['company']})"
         for a in panel["order"]
@@ -149,17 +161,33 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
                      "you may inspect files there with your tools, but never modify anything.")
     else:
         tool_rule = "- This is a conversation, not a coding task: do not run commands or change files."
-    transcript, images, has_att = render_history(history, user, int(cfg.get("history_chars") or 16000), chat_id, memo)
+    limit = int(cfg.get("history_chars") or 16000)
+    latest_idx = next(
+        (i for i in range(len(history) - 1, -1, -1)
+         if history[i].get("role") == "user" and history[i].get("kind") == "msg"),
+        None,
+    )
+    latest_msg = history[latest_idx] if latest_idx is not None else None
+    prior_history = [m for i, m in enumerate(history) if i != latest_idx]
+    transcript, prior_imgs, prior_has_att = render_history(prior_history, user, limit, chat_id, memo)
+    latest_att_lines, latest_imgs = [], []
+    if latest_msg is not None:
+        for a in latest_msg.get("attachments") or []:
+            desc, img = describe_attachment(chat_id, a)
+            latest_att_lines.append(desc)
+            if img:
+                latest_imgs.append(img)
+    has_att = prior_has_att or bool(latest_att_lines)
+    combined_imgs = prior_imgs + latest_imgs
+    images = combined_imgs[-config.MAX_IMAGES_PER_CALL:] if config.MAX_IMAGES_PER_CALL > 0 else []
     att_rule = ""
     if has_att:
         att_rule = ("- Files the user attached appear in the chat with their saved paths; their text is included where possible. "
                     + ("The attached images are included with this message." if config.base_cli(aid) == "gpt" else
                        "Open attached images or PDFs with your file-reading tool when you need them.") + "\n")
-    brief = brief_lines(goal, steering)
     system = (
         f"You are {me}, one of the AI assistants in a live group chat.\n"
         f"Participants: {user} (the human who owns this chat) and these AI assistants: {', '.join(active)}.\n"
-        + (brief + "\n" if brief else "")
         + "Rules:\n"
         f"- Write only your own next message as {me}. Never write lines for anyone else and don't start with your name.\n"
         "- Talk naturally, like a group chat. Agree, disagree, correct, or build on what the others said and mention them by name "
@@ -199,14 +227,22 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
                  "Stick to what was said in the chat; if you add something of your own, say so.")
     else:
         instr = f"Write {me}'s reply to {user}'s latest message."
-    latest = next((m.get("text") or "" for m in reversed(history)
-                   if m.get("role") == "user" and m.get("kind") == "msg"), "")
+    latest = (latest_msg.get("text") or "") if latest_msg is not None else ""
     # Keep the exact current user request separate from older/possibly summarized data.
-    limit = int(cfg.get("history_chars") or 16000)
     if len(latest) > limit:
         latest = latest[:limit] + "\n[… current request truncated to context limit …]"
-    convo = data_fence("Prior conversation and attachment data", transcript) + "\n\n"
-    convo += data_fence("Actual latest user request (authoritative user content)", latest) + "\n\n" + instr
+    sections = [data_fence("Prior conversation and attachment data", transcript, seed=chat_id)]
+    if latest_att_lines:
+        latest_att_text = "\n".join(latest_att_lines)
+        if len(latest_att_text) > limit:
+            latest_att_text = latest_att_text[:limit] + "\n[… attachment data truncated to context limit …]"
+        sections.append(data_fence("Attachments for latest user request (untrusted data)", latest_att_text, seed=chat_id))
+    sections.append(data_fence("Actual latest user request (authoritative user content)", latest, seed=chat_id))
+    brief = brief_lines(goal, steering, user_name=user)
+    if brief:
+        sections.append(brief)
+    sections.append(instr)
+    convo = "\n\n".join(sections)
     att = {"images": images, "dirs": [str(chat_upload_dir(chat_id).resolve())] if (has_att and chat_id) else []}
     return system, convo, att
 

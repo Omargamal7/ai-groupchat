@@ -480,6 +480,12 @@ class AgentRegistry:
         with self._lock:
             return [aid for aid in self.profiles if aid in self.chat_approved and aid in self.approved]
 
+    @staticmethod
+    def _free_failure_handler(model: str):
+        def _on_failure(error):
+            free_pool.record_failure(error, model=model)
+        return _on_failure
+
     def backend(self, aid: str, cancel, on_chunk=None):
         with self._lock:
             if aid not in self.approved:
@@ -489,6 +495,7 @@ class AgentRegistry:
             harness = self.harness_of.get(aid, aid)
         executable = self.executable(p) or p.command[0]
         command = [executable, *p.command[1:]]
+        on_failure = self._free_failure_handler(model) if p.pool == "free" else None
         if p.transport == "rpc" and harness == "rpc-codex":
             return CodexRpcExecutionBackend(
                 aid, executable,
@@ -499,7 +506,7 @@ class AgentRegistry:
                 aid, executable,
                 expected_model=model, cancel=cancel, on_chunk=on_chunk,
                 pre_prompt=free_pool.check_free_model if p.pool == "free" else None,
-                on_failure=free_pool.record_failure if p.pool == "free" else None,
+                on_failure=on_failure,
             )
         if harness in ORI_HARNESSES:
             command += ["--model", model.removeprefix("openrouter/"), "--", "acp"]
@@ -510,7 +517,7 @@ class AgentRegistry:
             expected_model=model, cancel=cancel, on_chunk=on_chunk,
             select_model=p.pool in ("free", "deepseek", "openrouter"),
             pre_prompt=free_pool.check_free_model if p.pool == "free" else None,
-            on_failure=free_pool.record_failure if p.pool == "free" else None,
+            on_failure=on_failure,
         )
 
     def compose(self, default, aid: str, cancel):

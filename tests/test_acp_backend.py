@@ -184,6 +184,42 @@ class CapabilityTests(AcpBackendCase):
         _caps, info = self.backend(provider="p1").probe()
         self.assertEqual(info, {"agent": "fake-acp 9.9", "modes": ["auto", "chat"], "provider": "p1"})
 
+    def test_invoke_spawns_single_subprocess(self):
+        acp.clear_probe_cache()
+        b = self.backend()
+        res = b.invoke(self.request(prompt="Single spawn check"))
+        self.assertTrue(res.ok, res.error)
+        spawns = [r for r in self.records() if r.get("hello")]
+        self.assertEqual(len(spawns), 1, f"expected 1 subprocess spawn, got {len(spawns)}")
+        # Subsequent capabilities() call reuses the live session's cached probe with 0 extra spawns.
+        caps = b.capabilities("fake", "worker")
+        self.assertTrue(caps.read_only_enforced)
+        self.assertEqual(len([r for r in self.records() if r.get("hello")]), 1)
+
+    def test_shared_probe_cache_across_instances(self):
+        acp.clear_probe_cache()
+        scenario = self.tmp / "shared-scenario.json"
+        scenario.write_text(json.dumps({"log": str(self.log)}), encoding="utf-8")
+        cmd = [sys.executable, FAKE_AGENT, str(scenario)]
+        b1 = AcpExecutionBackend(aid="fake", command=cmd, trusted_providers=(ANY_PROVIDER,), probe_timeout_sec=10)
+        b2 = AcpExecutionBackend(aid="fake", command=cmd, trusted_providers=(ANY_PROVIDER,), probe_timeout_sec=10)
+        b3 = AcpExecutionBackend(
+            aid="fake", command=cmd, trusted_providers=(ANY_PROVIDER,), probe_timeout_sec=10, cwd=str(self.tmp)
+        )
+
+        self.assertTrue(b1.capabilities("fake", "worker").read_only_enforced)
+        self.assertEqual(len([r for r in self.records() if r.get("hello")]), 1)
+        # Fresh instance with identical config reuses the module-level shared probe cache.
+        self.assertTrue(b2.capabilities("fake", "worker").read_only_enforced)
+        self.assertEqual(len([r for r in self.records() if r.get("hello")]), 1)
+        # Invoking b2 spawns exactly 1 live session (no extra pre-probe).
+        res = b2.invoke(self.request())
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(len([r for r in self.records() if r.get("hello")]), 2)
+        # Different cwd has a distinct cache key and probes independently.
+        self.assertTrue(b3.capabilities("fake", "worker").read_only_enforced)
+        self.assertEqual(len([r for r in self.records() if r.get("hello")]), 3)
+
 
 class ReadOnlyGuardTests(AcpBackendCase):
     def test_blocked_when_read_only_required_but_not_enforced(self):

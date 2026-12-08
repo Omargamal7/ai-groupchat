@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -158,9 +159,10 @@ def assess(task: str, context: Optional[Mapping[str, Any]] = None) -> TaskAssess
 
 
 class CooldownState:
-    """In-memory cooldown map with optional private 0o600 JSON persistence."""
+    """Thread-safe in-memory cooldown map with optional private 0o600 JSON persistence."""
 
     def __init__(self, initial: Optional[Mapping[str, Any]] = None, path: Optional[Union[str, Path]] = None) -> None:
+        self._lock = threading.Lock()
         self.path = Path(path) if path else None
         self.data: Dict[str, Dict[str, Any]] = {}
         if initial:
@@ -175,7 +177,7 @@ class CooldownState:
             except (OSError, ValueError):
                 self.data = {}
 
-    def save(self) -> None:
+    def _save_locked(self) -> None:
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +187,7 @@ class CooldownState:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, indent=2, ensure_ascii=False)
                 f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
             os.chmod(self.path, 0o600)
         except Exception:
@@ -193,6 +196,29 @@ class CooldownState:
             except OSError:
                 pass
             raise
+
+    def save(self) -> None:
+        with self._lock:
+            self._save_locked()
+
+    def is_healthy(self, aid: str, now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            entry = self.data.get(aid)
+            if not isinstance(entry, Mapping):
+                return True
+            return float(entry.get("until", 0.0)) <= current
+
+    def set(self, aid: str, entry: Mapping[str, Any], persist: bool = True) -> Dict[str, Any]:
+        with self._lock:
+            self.data[aid] = dict(entry)
+            if persist:
+                self._save_locked()
+            return self.data
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self.data.items()}
 
 
 def _unwrap_state(state: Optional[Union[CooldownState, Dict[str, Any]]]) -> Dict[str, Any]:
@@ -208,8 +234,10 @@ def healthy(
     state: Optional[Union[CooldownState, Mapping[str, Any]]] = None,
     now: Optional[float] = None,
 ) -> bool:
+    if isinstance(state, CooldownState):
+        return state.is_healthy(aid, now=now)
     current = time.time() if now is None else float(now)
-    mapping = state.data if isinstance(state, CooldownState) else (state or {})
+    mapping = state or {}
     entry = mapping.get(aid)
     if not isinstance(entry, Mapping):
         return True
@@ -245,12 +273,12 @@ def mark_unhealthy(
         "reason": "QUOTA" if is_quota else "TIMEOUT_OR_ERROR",
         "detail": reason_text[:200],
     }
+    if isinstance(state, CooldownState):
+        return state.set(aid, entry, persist=True)
+
     target = _unwrap_state(state)
     target[aid] = entry
-
-    if isinstance(state, CooldownState):
-        state.save()
-    elif path is not None:
+    if path is not None:
         cs = CooldownState(initial=target, path=path)
         cs.save()
     return target
@@ -360,7 +388,7 @@ class Router:
         ranked_workers = _rank_candidates(eligible, w_pref, w_exp)
 
         has_existing_draft = bool(ctx.get("has_draft"))
-        if explicit_verify and has_existing_draft and preferred_worker:
+        if has_existing_draft and preferred_worker:
             worker: Optional[str] = preferred_worker
         elif preferred_worker and preferred_worker in eligible:
             worker = preferred_worker

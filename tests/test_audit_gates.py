@@ -87,7 +87,6 @@ class TestAuditGates(unittest.TestCase):
                     f"pi_rpc.py calls on_failure with {len(node.args)} args (expected 1)",
                 )
 
-    @unittest.expectedFailure  # Remove once Phase B quota defaults ticket lands
     def test_default_verify_policy_is_not_auto(self):
         """Phase B quota gate: prevent 6-9x default call amplification."""
         from aigc import config

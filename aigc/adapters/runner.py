@@ -70,12 +70,24 @@ def resolve_bin(aid: str, cfg: dict):
     return found
 
 
-def child_env(aid: str) -> dict:
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN")
+
+
+def child_env(aid: str, extra_env=None) -> dict:
     env = os.environ.copy()
-    # A provider should not inherit other providers' billing credentials either.
+    # A provider should not inherit other providers' billing credentials or generic API tokens.
     for keys in config.API_KEY_ENV.values():
         for k in keys:
             env.pop(k, None)
+    for key in list(env):
+        if key.upper().endswith(_SECRET_ENV_SUFFIXES):
+            env.pop(key, None)
+    if extra_env:
+        for k, v in extra_env.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[str(k)] = str(v)
     env["NO_COLOR"] = "1"
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", "").split(os.pathsep):

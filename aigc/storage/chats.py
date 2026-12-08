@@ -1,14 +1,150 @@
 """Chat thread persistence and search."""
 
 import json
+import os
 import re
 import shutil
-import time
 import sys
+import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from aigc import config
+
+_INDEX_LOCK = threading.RLock()
+_INDEX_VERSION = 1
+
+
+def chats_index_path() -> Path:
+    """Path to the atomic lightweight chat index alongside config.CHATS_DIR."""
+    return config.CHATS_DIR.parent / "chats_index.json"
+
+
+def _atomic_write_private_json(path: Path, data: Any) -> None:
+    """Write JSON atomically with private 0o600 permissions (temp file + os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-idx-", suffix=".json")
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _valid_index_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return (
+        isinstance(entry.get("id"), str)
+        and bool(entry["id"])
+        and isinstance(entry.get("title"), str)
+        and isinstance(entry.get("count"), int)
+        and isinstance(entry.get("cli_sessions"), int)
+        and isinstance(entry.get("mtime_ns"), int)
+        and isinstance(entry.get("size"), int)
+    )
+
+
+def _public_index_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": entry["id"],
+        "title": entry.get("title") or "(empty chat)",
+        "created": entry.get("created"),
+        "count": int(entry.get("count") or 0),
+        "cli_sessions": int(entry.get("cli_sessions") or 0),
+    }
+
+
+def _summary_from_chat_dict(d: Any, mtime_ns: int, size: int) -> Optional[Dict[str, Any]]:
+    if not isinstance(d, dict) or not isinstance(d.get("messages", []), list):
+        return None
+    cid = d.get("id")
+    if not isinstance(cid, str) or not cid:
+        return None
+    art = extract_chat_artifacts(d)
+    return {
+        "id": cid,
+        "title": d.get("title") or "(empty chat)",
+        "created": d.get("created"),
+        "count": len(d.get("messages", [])),
+        "cli_sessions": len(art["cli_sessions"]),
+        "mtime_ns": int(mtime_ns),
+        "size": int(size),
+    }
+
+
+def _summarize_chat_file(path: Path, mtime_ns: int, size: int) -> Optional[Dict[str, Any]]:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return _summary_from_chat_dict(d, mtime_ns, size)
+
+
+def _read_index_locked() -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    idx_path = chats_index_path()
+    if not idx_path.is_file():
+        return {}, False
+    try:
+        raw = json.loads(idx_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}, False
+    if not isinstance(raw, dict) or raw.get("version") != _INDEX_VERSION:
+        return {}, False
+    chats_map = raw.get("chats")
+    if not isinstance(chats_map, dict):
+        return {}, False
+    clean: Dict[str, Dict[str, Any]] = {}
+    valid = True
+    for key, entry in chats_map.items():
+        if isinstance(key, str) and _valid_index_entry(entry):
+            clean[key] = entry
+        else:
+            valid = False
+    return clean, valid
+
+
+def _write_index_locked(chats_map: Dict[str, Dict[str, Any]]) -> None:
+    _atomic_write_private_json(
+        chats_index_path(),
+        {"version": _INDEX_VERSION, "chats": chats_map},
+    )
+
+
+def _upsert_index_entry(chat_id: str, summary: Dict[str, Any]) -> None:
+    with _INDEX_LOCK:
+        chats_map, _ = _read_index_locked()
+        chats_map[chat_id] = summary
+        try:
+            _write_index_locked(chats_map)
+        except OSError:
+            pass
+
+
+def _remove_index_entry(chat_id: str) -> None:
+    with _INDEX_LOCK:
+        chats_map, valid = _read_index_locked()
+        if chat_id in chats_map:
+            chats_map.pop(chat_id, None)
+            try:
+                _write_index_locked(chats_map)
+            except OSError:
+                pass
+        elif not valid and chats_index_path().exists():
+            # Leave corrupt index for lazy rebuild on next list_chats().
+            pass
 
 
 class Chat:
@@ -64,21 +200,26 @@ class Chat:
         return True
 
     def save(self) -> None:
-        config.atomic_write_json(
-            self.path,
-            {
-                "id": self.id,
-                "title": self.title,
-                "created": self.created,
-                "seq": self.seq,
-                "rev": self.rev,
-                "memo": self.memo,
-                "goal": self.goal,
-                "steering": self.steering,
-                "panel": self.panel,
-                "messages": self.messages,
-            },
-        )
+        payload = {
+            "id": self.id,
+            "title": self.title,
+            "created": self.created,
+            "seq": self.seq,
+            "rev": self.rev,
+            "memo": self.memo,
+            "goal": self.goal,
+            "steering": self.steering,
+            "panel": self.panel,
+            "messages": self.messages,
+        }
+        config.atomic_write_json(self.path, payload)
+        try:
+            st = self.path.stat()
+            summary = _summary_from_chat_dict(payload, st.st_mtime_ns, st.st_size)
+            if summary is not None:
+                _upsert_index_entry(self.id, summary)
+        except OSError:
+            pass
 
     @classmethod
     def load(cls, chat_id):
@@ -118,6 +259,7 @@ class Chat:
             # Preserve the exact bytes before removing the corrupt active entry.
             config.preserve_corrupt(p, raw)
             p.unlink(missing_ok=True)
+            _remove_index_entry(chat_id)
             return None
         return c
 
@@ -188,6 +330,7 @@ def delete_chat(chat_id):
             p.unlink(missing_ok=True)
         except OSError:
             existed = False
+    _remove_index_entry(chat_id)
     uploads_removed = False
     raw_up = config.UPLOADS_DIR / chat_id
     try:
@@ -212,23 +355,52 @@ def delete_chat(chat_id):
 
 
 def list_chats():
-    out = []
-    for p in sorted(config.CHATS_DIR.glob("*.json"), reverse=True):
+    with _INDEX_LOCK:
+        disk: Dict[str, Tuple[Path, int, int]] = {}
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(d, dict) or not isinstance(d.get("messages", []), list):
+            with os.scandir(config.CHATS_DIR) as entries:
+                for ent in entries:
+                    if not ent.name.endswith(".json"):
+                        continue
+                    try:
+                        if not ent.is_file():
+                            continue
+                        st = ent.stat()
+                    except OSError:
+                        continue
+                    disk[ent.name[:-5]] = (Path(ent.path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return []
+
+        index_chats, valid_index = _read_index_locked()
+        dirty = not valid_index
+
+        for cid in list(index_chats):
+            if cid not in disk:
+                index_chats.pop(cid, None)
+                dirty = True
+
+        for cid, (path, mtime_ns, size) in disk.items():
+            entry = index_chats.get(cid)
+            if entry is not None and entry.get("mtime_ns") == mtime_ns and entry.get("size") == size:
                 continue
-            art = extract_chat_artifacts(d)
-            out.append({
-                "id": d["id"],
-                "title": d.get("title") or "(empty chat)",
-                "created": d.get("created"),
-                "count": len(d.get("messages", [])),
-                "cli_sessions": len(art["cli_sessions"]),
-            })
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return out
+            summary = _summarize_chat_file(path, mtime_ns, size)
+            if summary is not None:
+                index_chats[cid] = summary
+            else:
+                index_chats.pop(cid, None)
+            dirty = True
+
+        if dirty:
+            try:
+                _write_index_locked(index_chats)
+            except OSError:
+                pass
+
+        return [
+            _public_index_entry(index_chats[cid])
+            for cid in sorted(index_chats, key=lambda c: f"{c}.json", reverse=True)
+        ]
 
 
 def _snippet(text, i, n, before=60, after=90):

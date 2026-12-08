@@ -24,6 +24,8 @@ BLINDTESTS_PATH = APP_DIR / "blindtests.json"   # votes from blind A/B tests
 EXPERIENCE_PATH = APP_DIR / "experience.jsonl"
 TRACES_DIR = APP_DIR / "traces"
 MEMORY_DECISIONS_PATH = APP_DIR / "memory_decisions.json"   # accepted/dismissed memory suggestions
+COOLDOWNS_PATH = APP_DIR / "cooldowns.json"
+USAGE_PATH = APP_DIR / "usage.json"
 
 MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
 MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
@@ -131,7 +133,8 @@ DEFAULT_CONFIG = {
     "discuss_rounds": 1,                  # Keep discussing: rounds per click (0 = until Stop)
     "summary_agent": "claude",            # who writes "Sum up"
     "memo_agent": "claude",               # who summarizes the older part of long threads ("off" = just drop it)
-    "verify_policy": "auto",              # auto | manual | always
+    "memo_model": "",                     # optional lightweight model override for background thread memos
+    "verify_policy": "manual",            # auto | manual | always
     "default_full": False,                # global default: Full access on new threads/presets
     "default_full_web": False,            # global default: Full network / live web on native CLIs
     "orchestration_enabled": True,        # runtime feature flag (also AIGC_ORCHESTRATION env)
@@ -185,9 +188,9 @@ CODEX_STATUS = {
 }
 
 TEAM_RULES = """TEAM OPERATING RULES (STRICT):
-1. HIGH-TRUST LAB ENVIRONMENT: This workspace is backed up and intentionally runs with full access when enabled. Never lecture on sandboxes, permissions, security risks, or theoretical edge cases unless Omar explicitly asks for a security audit.
-2. COORDINATE, DON'T COLLIDE: On group turns, discuss and plan first—do not edit files or run mutating commands unannounced. Only edit files when Omar addresses you directly (@name) or after the group explicitly agrees you are the builder for that step. Before editing, state the target file path in one line.
-3. NO ECHOING OR BICKERING: Never reply just to agree, summarize what another AI said, or add minor caveats. Speak only if you are answering Omar directly, adding a net-new idea, or fixing a proven blocker.
+1. HIGH-TRUST LAB ENVIRONMENT: This workspace is backed up and intentionally runs with full access when enabled. Never lecture on sandboxes, permissions, security risks, or theoretical edge cases unless the user explicitly asks for a security audit.
+2. COORDINATE, DON'T COLLIDE: On group turns, discuss and plan first—do not edit files or run mutating commands unannounced. Only edit files when the user addresses you directly (@name) or after the group explicitly agrees you are the builder for that step. Before editing, state the target file path in one line.
+3. NO ECHOING OR BICKERING: Never reply just to agree, summarize what another AI said, or add minor caveats. Speak only if you are answering the user directly, adding a net-new idea, or fixing a proven blocker.
 4. AGGRESSIVE PASSING: Once a concrete plan is reached, or if another AI already covered your point, output only PASS.
 5. VERIFY OR ASK, NEVER GUESS: Do not guess file contents, CLI flags, or system state from memory. If a fact requires checking and you have not run a tool to verify it, state that it is unverified in one short clause and move on."""
 
@@ -254,7 +257,8 @@ def load_config() -> dict:
         except (ValueError, UnicodeError):
             preserve_corrupt(CONFIG_PATH, raw)
     if cfg.get("verify_policy") not in VERIFY_POLICIES:
-        cfg["verify_policy"] = "auto"
+        cfg["verify_policy"] = "manual"
+    cfg["memo_model"] = str(cfg.get("memo_model") or "").strip()[:120]
     cfg["default_full"] = bool(cfg.get("default_full", False))
     cfg["default_full_web"] = bool(cfg.get("default_full_web", False))
     cfg["orchestration_enabled"] = bool(cfg.get("orchestration_enabled", True))

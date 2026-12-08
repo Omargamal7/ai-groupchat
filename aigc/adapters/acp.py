@@ -38,8 +38,18 @@ from aigc.core.contracts import ExecutionBackend, ProviderCallRequest, ProviderC
 ACP_PROTOCOL_VERSION = 1
 ANY_PROVIDER = "*"
 PROBE_TTL_SEC = 300.0
+_PROBE_CACHE_MAX = 256
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: Dict[Tuple[Any, ...], Tuple[float, ProviderCapabilities, Dict[str, Any]]] = {}
 _RPC_METHOD_NOT_FOUND = -32601
 _REJECT_KINDS = ("reject_once", "reject_always")
+
+
+def clear_probe_cache() -> None:
+    """Clear the shared module-level ACP probe cache."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
 
 
 class AcpProtocolError(Exception):
@@ -309,6 +319,7 @@ class AcpExecutionBackend:
         select_model=False,
         pre_prompt=None,
         on_failure=None,
+        cwd: str = "",
     ) -> None:
         if not command or not str(command[0]):
             raise ValueError("command must name the agent executable")
@@ -319,6 +330,7 @@ class AcpExecutionBackend:
         self.select_model = select_model
         self.pre_prompt = pre_prompt
         self.on_failure = on_failure
+        self.cwd = str(cwd or "")
         self.command = [str(c) for c in command]
         self.read_only_mode = read_only_mode
         self.trusted_providers = frozenset(str(p) for p in trusted_providers)
@@ -442,16 +454,65 @@ class AcpExecutionBackend:
 
     # -- probing
 
+    def _probe_cache_key(self, cwd: Optional[str] = None) -> Tuple[Any, ...]:
+        exe = resolve_binary(self.command[0]) if not os.path.isabs(self.command[0]) else self.command[0]
+        eff_cwd = self.cwd if cwd is None else str(cwd or "")
+        return (
+            self.aid,
+            exe or self.command[0],
+            tuple(self.command),
+            eff_cwd,
+            self.read_only_mode,
+            tuple(sorted(self.trusted_providers)),
+            self.provider_option,
+            self.expected_model,
+            bool(self.select_model),
+            tuple(sorted(self.extra_env.items())),
+        )
+
+    def _get_cached_probe(self, now: Optional[float] = None) -> Optional[Tuple[ProviderCapabilities, Dict[str, Any]]]:
+        t = time.monotonic() if now is None else now
+        if self._probe_cache is not None and (t - self._probe_cache[0]) < self.probe_ttl_sec:
+            return self._probe_cache[1], dict(self._probe_cache[2])
+        key = self._probe_cache_key()
+        with _PROBE_CACHE_LOCK:
+            entry = _PROBE_CACHE.get(key)
+        if entry is not None and (t - entry[0]) < self.probe_ttl_sec:
+            return entry[1], dict(entry[2])
+        return None
+
+    def _store_cached_probe(
+        self,
+        caps: ProviderCapabilities,
+        info: Dict[str, Any],
+        now: Optional[float] = None,
+    ) -> None:
+        t = time.monotonic() if now is None else now
+        entry = (t, caps, dict(info))
+        self._probe_cache = entry
+        key = self._probe_cache_key()
+        with _PROBE_CACHE_LOCK:
+            if len(_PROBE_CACHE) >= _PROBE_CACHE_MAX and key not in _PROBE_CACHE:
+                expired = [k for k, v in _PROBE_CACHE.items() if (t - v[0]) >= self.probe_ttl_sec]
+                for k in expired:
+                    _PROBE_CACHE.pop(k, None)
+                if len(_PROBE_CACHE) >= _PROBE_CACHE_MAX:
+                    oldest_key = min(_PROBE_CACHE, key=lambda k: _PROBE_CACHE[k][0])
+                    _PROBE_CACHE.pop(oldest_key, None)
+            _PROBE_CACHE[key] = entry
+
     def probe(self, force: bool = False) -> Tuple[ProviderCapabilities, Dict[str, Any]]:
-        """Handshake (no model call): capabilities plus what the agent reported. Cached briefly."""
+        """Handshake (no model call): capabilities plus what the agent reported. Shared TTL cache."""
         with self._probe_lock:
             if self.cancel is not None and self.cancel.is_set():
                 raise Cancelled("cancelled")
             now = time.monotonic()
-            if not force and self._probe_cache and now - self._probe_cache[0] < self.probe_ttl_sec:
-                return self._probe_cache[1], dict(self._probe_cache[2])
+            if not force:
+                cached = self._get_cached_probe(now)
+                if cached is not None:
+                    return cached
             caps, info = self._probe_uncached()
-            self._probe_cache = (now, caps, info)
+            self._store_cached_probe(caps, info, time.monotonic())
             return caps, dict(info)
 
     def _probe_uncached(self) -> Tuple[ProviderCapabilities, Dict[str, Any]]:
@@ -529,16 +590,33 @@ class AcpExecutionBackend:
         return self.probe()[0]
 
     def invoke(self, request: ProviderCallRequest) -> ProviderCallResult:
-        caps = self.capabilities(request.aid, request.role)
-        if not caps.installed:
-            raise Blocked(caps.reason or f"{request.aid} is not installed")
-        if request.require_read_only and not caps.read_only_enforced:
-            raise Blocked(f"read-only execution required for {request.aid}: {caps.reason or 'not enforced'}")
+        if request.aid != self.aid:
+            raise Blocked(f"{request.aid} is not served by the {self.aid} ACP backend")
+
+        cached = self._get_cached_probe()
+        if cached is not None:
+            caps = cached[0]
+            if not caps.installed:
+                raise Blocked(caps.reason or f"{request.aid} is not installed")
+            if request.require_read_only and not caps.read_only_enforced:
+                raise Blocked(f"read-only execution required for {request.aid}: {caps.reason or 'not enforced'}")
+        else:
+            # Verify static preconditions without spawning a separate pre-probe subprocess;
+            # live capabilities and read-only enforcement are verified on the turn's session below.
+            exe = resolve_binary(self.command[0]) if not os.path.isabs(self.command[0]) else self.command[0]
+            if not exe or not os.path.isfile(exe):
+                raise Blocked(f"{self.command[0]} binary not found")
+            if request.require_read_only and not self.trusted_providers:
+                raise Blocked(
+                    f"read-only execution required for {request.aid}: "
+                    "read-only not claimed: no trusted_providers configured for this agent"
+                )
 
         t0 = time.monotonic()
         deadline = t0 + max(1.0, float(request.timeout_sec))
-        own_cwd = not request.cwd
-        cwd = request.cwd or tempfile.mkdtemp(prefix="aigc-acp-")
+        req_cwd = request.cwd or self.cwd
+        own_cwd = not req_cwd
+        cwd = req_cwd or tempfile.mkdtemp(prefix="aigc-acp-")
         guard_holder: List[_Guard] = []
         conn: Optional[_AcpConnection] = None
         meta: Dict[str, Any] = {"backend": "acp"}
@@ -567,11 +645,28 @@ class AcpExecutionBackend:
             model = _model_value(new)
             meta["model_version"] = model or meta["agent"]
 
+            enforced, why = self._assess(new)
+            self._store_cached_probe(
+                ProviderCapabilities(
+                    aid=self.aid,
+                    installed=True,
+                    read_only_enforced=enforced,
+                    enforcement_method=f"acp-{self.read_only_mode}-mode-guard" if enforced else "none",
+                    supports_schema=False,
+                    supports_tools_disable=False,
+                    reason=why,
+                ),
+                {
+                    "agent": meta["agent"],
+                    "modes": _advertised_modes(new),
+                    "provider": meta["provider"],
+                },
+            )
+
             if request.model and model != request.model:
                 raise Blocked("requested model does not match the live ACP session")
             if request.effort:
                 raise Blocked("ACP effort overrides are not supported yet")
-            enforced, why = self._assess(new)
             if request.require_read_only and not enforced:
                 raise Blocked(f"read-only execution required for {request.aid}: {why}")
             guard.expected_model = self.expected_model or request.model
