@@ -1,0 +1,51 @@
+pipeline:
+  id: pipeline_Omargamal7_ai_groupchat_build_ac59
+  name: pipeline_Omargamal7_ai_groupchat_build_ac59
+  stages:
+    - name: Build and Test
+      id: build_and_test
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      clone:
+        enabled: true
+      cache:
+        enabled: true
+      steps:
+        - name: Setup Node
+          id: setup_node
+          run:
+            shell: bash
+            script: |-
+              set -e
+              NODE_VERSION=22
+              wget -q "https://nodejs.org/dist/latest-v${NODE_VERSION}.x/SHASUMS256.txt" -O /tmp/SHASUMS256.txt
+              NODE_TARBALL=$(grep 'linux-x64.tar.xz' /tmp/SHASUMS256.txt | awk '{print $2}')
+              wget -q "https://nodejs.org/dist/latest-v${NODE_VERSION}.x/${NODE_TARBALL}" -O /tmp/node.tar.xz
+              sudo rm -rf /opt/node
+              sudo mkdir -p /opt/node
+              sudo tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1
+              /opt/node/bin/node --version
+        - name: Test
+          id: test
+          run:
+            shell: bash
+            script: |-
+              export PATH="/opt/node/bin:$PATH"
+              export CI=true
+              python3 --version
+              node --version
+              pip install unittest-xml-reporting --no-input
+              mkdir -p .harness/reports
+              work="$(mktemp -d)"
+              trap 'rm -rf "$work"' EXIT
+              mkdir -p "$work/home" "$work/data"
+              HOME="$work/home" AI_GROUPCHAT_HOME="$work/data" \
+                PYTHONDONTWRITEBYTECODE=1 python3 -m xmlrunner discover -s tests -t . -v -o .harness/reports
+            report:
+              type: junit
+              paths:
+                - .harness/reports/*.xml
+  tags:
+    onboarding: "true"
