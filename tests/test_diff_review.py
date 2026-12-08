@@ -1,5 +1,6 @@
 """Deterministic tests for Builder -> cross-vendor diff reviewer loop (v1) and Android WaitService hook."""
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,11 @@ import unittest
 
 from aigc.adapters.runner import Runner
 from aigc.verification.diff_review import (
+    PATCH_ARTIFACT_STATUSES,
+    PatchArtifact,
     ReviewCache,
     ReviewJob,
+    build_patch_artifact,
     capture_diff_snapshot,
     pick_reviewers,
 )
@@ -319,6 +323,156 @@ class CrossVendorDiffReviewTests(unittest.TestCase):
     def test_review_diff_ui_includes_force_checkbox(self):
         html = (Path(__file__).resolve().parents[1] / "aigc/interfaces/web/index.html").read_text("utf-8")
         self.assertIn('id="rdForce"', html)
+
+
+class PatchArtifactTests(unittest.TestCase):
+    def _sample_patch_data(self, diff_text: str = "diff --git a/a.py b/a.py\n+x = 2\n"):
+        return {
+            "base_commit": "abc123def",
+            "files": [
+                {"path": "a.py", "status": "modified", "insertions": 1, "deletions": 0},
+                {"path": "b.py", "status": "added", "insertions": 3, "deletions": 0},
+            ],
+            "insertions": 4,
+            "deletions": 0,
+            "diff_text": diff_text,
+            "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        }
+
+    def test_round_trip_serialization_and_can_apply(self):
+        art = build_patch_artifact(
+            self._sample_patch_data(),
+            artifact_id="patch-001",
+            session_id="sess-42",
+            repo_dir="/tmp/repo",
+            worktree_dir="/tmp/wt/sess-42",
+            summary="Update a.py and add b.py",
+            agent="seat-claude-builder",
+        )
+        self.assertEqual(art.status, "pending_approval")
+        self.assertTrue(art.can_apply())
+        self.assertEqual(art.base_commit, "abc123def")
+        self.assertEqual(art.agent, "seat-claude-builder")
+
+        encoded = json.dumps(art.to_dict())
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["files_changed"], 2)
+        self.assertTrue(decoded["can_apply"])
+
+        restored = PatchArtifact.from_dict(decoded)
+        self.assertEqual(restored, art)
+        self.assertTrue(restored.can_apply())
+
+    def test_preview_truncation_and_auto_summary(self):
+        huge_diff = "diff --git a/big.py b/big.py\n" + ("+line\n" * 2000)
+        art = build_patch_artifact(
+            self._sample_patch_data(diff_text=huge_diff),
+            session_id="sess-trunc",
+            repo_dir="/tmp/repo",
+            worktree_dir="/tmp/wt/sess-trunc",
+            max_preview_chars=250,
+        )
+        self.assertLessEqual(len(art.diff_preview), 250)
+        self.assertIn("PREVIEW TRUNCATED", art.diff_preview)
+        self.assertEqual(art.summary, "2 file(s) changed (+4/-0)")
+
+        # Tiny max_preview_chars still honors strict length cap.
+        tiny = build_patch_artifact(
+            self._sample_patch_data(diff_text=huge_diff),
+            max_preview_chars=20,
+        )
+        self.assertLessEqual(len(tiny.diff_preview), 20)
+
+    def test_status_transitions_and_fail_closed_can_apply(self):
+        art = build_patch_artifact(
+            self._sample_patch_data(),
+            artifact_id="patch-life",
+            session_id="sess-life",
+            repo_dir="/tmp/repo",
+            worktree_dir="/tmp/wt/sess-life",
+        )
+        self.assertEqual(
+            PATCH_ARTIFACT_STATUSES,
+            ("pending_approval", "approved", "applied", "rejected", "expired"),
+        )
+        self.assertTrue(art.can_apply())
+
+        art.transition("approved")
+        self.assertEqual(art.status, "approved")
+        self.assertTrue(art.can_apply())
+
+        art.transition("applied", applied_at=1234.5)
+        self.assertEqual(art.status, "applied")
+        self.assertEqual(art.applied_at, 1234.5)
+        self.assertFalse(art.can_apply())
+
+        # Terminal state cannot transition again.
+        with self.assertRaises(ValueError):
+            art.transition("rejected")
+
+        # Rejected and expired are also terminal and non-appliable.
+        for terminal in ("rejected", "expired"):
+            card = build_patch_artifact(
+                self._sample_patch_data(),
+                repo_dir="/tmp/repo",
+                worktree_dir="/tmp/wt/t",
+            )
+            card.transition(terminal, error=f"marked {terminal}")
+            self.assertEqual(card.status, terminal)
+            self.assertFalse(card.can_apply())
+            self.assertEqual(card.error, f"marked {terminal}")
+            with self.assertRaises(ValueError):
+                card.transition("applied")
+
+        # Invalid status fails closed.
+        with self.assertRaises(ValueError):
+            PatchArtifact(
+                id="bad",
+                session_id="s",
+                repo_dir="/r",
+                worktree_dir="/w",
+                base_commit="abc",
+                summary="bad",
+                status="unknown_status",
+            )
+
+        # Missing sha256 or empty files -> can_apply() is False.
+        no_sha = PatchArtifact(
+            id="p-nosha",
+            session_id="s",
+            repo_dir="/r",
+            worktree_dir="/w",
+            base_commit="abc",
+            summary="no sha",
+            files=[{"path": "a.py", "status": "modified", "insertions": 1, "deletions": 0}],
+            patch_sha256="",
+        )
+        self.assertFalse(no_sha.can_apply())
+
+    def test_diff_review_module_is_kernel_pure(self):
+        diff_review_py = Path(__file__).resolve().parents[1] / "aigc/verification/diff_review.py"
+        tree = ast.parse(diff_review_py.read_text(encoding="utf-8"), filename=str(diff_review_py))
+        forbidden = (
+            "aigc.adapters",
+            "aigc.config",
+            "aigc.chat",
+            "aigc.interfaces",
+            "aigc.execution",
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                names = [mod] + [f"{mod}.{a.name}" for a in node.names]
+            else:
+                continue
+            for name in names:
+                for bad in forbidden:
+                    self.assertFalse(
+                        name == bad or name.startswith(bad + "."),
+                        f"aigc/verification/diff_review.py illegally imports {name}",
+                    )
 
 
 if __name__ == "__main__":

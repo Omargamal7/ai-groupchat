@@ -26,6 +26,7 @@ TRACES_DIR = APP_DIR / "traces"
 MEMORY_DECISIONS_PATH = APP_DIR / "memory_decisions.json"   # accepted/dismissed memory suggestions
 COOLDOWNS_PATH = APP_DIR / "cooldowns.json"
 USAGE_PATH = APP_DIR / "usage.json"
+SKILLS_DIR = APP_DIR / "skills"
 
 MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
 MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
@@ -67,6 +68,51 @@ CLAUDE_MODELS = [
     {"id": "claude-haiku-5-5",  "label": "Claude Haiku 5.5",  "description": "Pinned version"},
     {"id": "claude-fable-5-1",  "label": "Claude Fable 5.1",  "description": "Pinned version · may bill usage credits"},
 ]
+
+# Fallback vendor catalogs used when no live CLI catalog (fetch_models) is supplied.
+GPT_MODELS = [
+    {"id": "gpt-6.2-astra", "label": "GPT 6.2 Astra", "description": "Deep flagship reasoning"},
+    {"id": "gpt-6.2-sol",   "label": "GPT 6.2 Sol",   "description": "Balanced planning and coding"},
+    {"id": "gpt-6-luna",    "label": "GPT 6 Luna",    "description": "Fast lightweight execution"},
+]
+
+GEMINI_MODELS = [
+    {"id": "gemini-4-neon-high",   "label": "Gemini 4 Neon High",   "description": "Deep reasoning"},
+    {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon Medium", "description": "Balanced planning"},
+    {"id": "gemini-4-carbon-low",  "label": "Gemini 4 Carbon Low",  "description": "Fast lightweight execution"},
+]
+
+VENDOR_MODEL_CATALOGS = {
+    "gpt": GPT_MODELS,
+    "gemini": GEMINI_MODELS,
+    "claude": CLAUDE_MODELS,
+}
+
+MODEL_TIER_NAMES = ("fast", "balanced", "deep")
+
+# Dynamic tier matching hints per vendor so recipes specify abstract tiers
+# ("fast" | "balanced" | "deep") instead of hardcoding model versions.
+MODEL_TIERS = {
+    "claude": {
+        "fast":     {"prefer": ("haiku", "mini", "flash", "fast"), "effort": "low"},
+        "balanced": {"prefer": ("sonnet", "balanced", "medium"), "effort": "medium"},
+        "deep":     {"prefer": ("opus", "high", "deep", "pro"), "effort": "high"},
+    },
+    "gpt": {
+        "fast":     {"prefer": ("mini", "nano", "luna", "spark", "fast", "flash"), "effort": "low"},
+        "balanced": {"prefer": ("sol", "medium", "balanced", "codex", "gpt-"), "effort": "medium"},
+        "deep":     {"prefer": ("astra", "pro", "max", "o3", "o1", "high", "deep"), "effort": "high"},
+    },
+    "gemini": {
+        "fast":     {"prefer": ("flash", "lite", "carbon", "low", "fast"), "effort": "low"},
+        "balanced": {"prefer": ("neon-medium", "medium", "balanced", "pro", "neon"), "effort": "medium"},
+        "deep":     {"prefer": ("neon-high", "ultra", "thinking", "high", "pro"), "effort": "high"},
+    },
+}
+
+_TIER_FAST_QUALIFIERS = ("haiku", "flash", "mini", "nano", "lite", "luna", "carbon", "spark", "low")
+_TIER_DEEP_QUALIFIERS = ("opus", "astra", "ultra", "pro", "max", "thinking", "high", "o3", "o1")
+_TIER_BILLING_EXCLUDE = ("fable",)
 
 MENTION_ALIASES = {
     "gpt": "gpt", "chatgpt": "gpt", "openai": "gpt", "codex": "gpt",
@@ -352,6 +398,12 @@ BUILTIN_PRESETS = {
             "verifier": "",
             "policy": "adaptive",
         },
+        "handoff": {
+            "mode": "lead_worker",
+            "lead": "gemini",
+            "workers": ["acp-or-nemotron-ultra", "acp-opencode-free"],
+            "auto_handoff": True,
+        },
         "agents": {
             "gemini": {"model": "gemini-4-neon-medium", "effort": "", "mode": "cli", "web": False},
         },
@@ -370,6 +422,12 @@ BUILTIN_PRESETS = {
             "executors": ["seat-claude-fast", "seat-gpt-fast", "seat-gemini-fast"],
             "verifier": "",
             "policy": "adaptive",
+        },
+        "handoff": {
+            "mode": "lead_worker",
+            "lead": "gpt",
+            "workers": ["seat-claude-fast", "seat-gpt-fast", "seat-gemini-fast"],
+            "auto_handoff": True,
         },
         "agents": {
             "gpt": {"model": "gpt-6.2-sol", "effort": "medium", "mode": "cli", "web": False},
@@ -419,7 +477,200 @@ BUILTIN_PRESETS = {
         },
         "seats": {},
     },
+    "lead-worker-dynamic": {
+        "id": "lead-worker-dynamic",
+        "name": "Lead / Worker (Dynamic Tiers)",
+        "description": "Deep-tier lead plans and reviews; fast-tier workers execute using live vendor catalogs",
+        "conversation_mode": "team",
+        "leader": "claude",
+        "participants": ["claude", "gpt", "gemini"],
+        "team": {
+            "orchestrator": "claude",
+            "coordinator": "claude",
+            "executors": ["gpt", "gemini"],
+            "verifier": "claude",
+            "policy": "adaptive",
+        },
+        "model_tiers": {
+            "claude": "deep",
+            "gpt": "fast",
+            "gemini": "fast",
+        },
+        "handoff": {
+            "mode": "lead_worker",
+            "lead": "claude",
+            "workers": ["gpt", "gemini"],
+            "auto_handoff": True,
+        },
+        "agents": {
+            "claude": {"model": "", "effort": "high", "mode": "cli", "web": False},
+            "gpt": {"model": "", "effort": "low", "mode": "cli", "web": False},
+            "gemini": {"model": "", "effort": "low", "mode": "cli", "web": False},
+        },
+        "seats": {},
+    },
 }
+
+
+def _extract_catalog_entries(vendor: str, catalog: Any) -> list:
+    """Normalize a vendor catalog from fetch_models(), a list of dicts, or fallback VENDOR_MODEL_CATALOGS."""
+    if catalog is None:
+        raw = VENDOR_MODEL_CATALOGS.get(vendor, [])
+    elif isinstance(catalog, list):
+        raw = catalog
+    elif isinstance(catalog, dict):
+        if vendor in catalog:
+            val = catalog[vendor]
+            if isinstance(val, dict) and isinstance(val.get("models"), list):
+                raw = val["models"]
+            elif isinstance(val, list):
+                raw = val
+            else:
+                raw = []
+        else:
+            raw = VENDOR_MODEL_CATALOGS.get(vendor, [])
+    else:
+        raw = VENDOR_MODEL_CATALOGS.get(vendor, [])
+
+    out = []
+    for item in raw:
+        if isinstance(item, str):
+            mid = item.strip()
+            text = mid.lower()
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("slug") or "").strip()
+            text = " ".join(
+                str(item.get(k) or "") for k in ("id", "slug", "label", "display_name", "description")
+            ).lower()
+        else:
+            continue
+        if not mid:
+            continue
+        if any(ex in mid.lower() for ex in _TIER_BILLING_EXCLUDE):
+            continue
+        out.append((mid, text))
+    return out
+
+
+def resolve_model_tier(vendor: str, tier: str, catalog: Any = None) -> str:
+    """Resolve an abstract model tier ('fast' | 'balanced' | 'deep') dynamically from a vendor catalog.
+
+    Supports live `fetch_models()` dicts, per-vendor model lists, or `VENDOR_MODEL_CATALOGS` when
+    `catalog` is None. Never auto-selects extra-billing models (e.g. `fable`).
+    """
+    v = base_cli(vendor) or str(vendor or "").strip().lower()
+    t = str(tier or "").strip().lower()
+    if v not in MODEL_TIERS or t not in MODEL_TIER_NAMES:
+        return ""
+    candidates = _extract_catalog_entries(v, catalog)
+    if not candidates:
+        return ""
+
+    prefer = MODEL_TIERS[v][t].get("prefer") or ()
+
+    # 1. Exact ID match in preference order (prefers e.g. 'haiku'/'sonnet'/'opus' over pinned versions).
+    for token in prefer:
+        for mid, _ in candidates:
+            if mid.lower() == token:
+                return mid
+
+    # 2. Substring match on model ID.
+    if t == "balanced":
+        # 2a. Explicit balanced token without fast/deep qualifiers.
+        for token in prefer:
+            for mid, _ in candidates:
+                ml = mid.lower()
+                if token in ml and not any(q in ml for q in _TIER_FAST_QUALIFIERS + _TIER_DEEP_QUALIFIERS):
+                    return mid
+        # 2b. Neutral/standard model without fast or deep qualifiers (e.g. 'gpt-5.4' between pro & mini).
+        neutral = [
+            mid for mid, _ in candidates
+            if not any(q in mid.lower() for q in _TIER_FAST_QUALIFIERS + _TIER_DEEP_QUALIFIERS)
+        ]
+        if neutral:
+            return neutral[len(neutral) // 2]
+
+    for token in prefer:
+        for mid, _ in candidates:
+            if token in mid.lower():
+                return mid
+
+    # 3. Substring match on label/description metadata.
+    for token in prefer:
+        for mid, desc in candidates:
+            if t == "balanced" and any(q in mid.lower() for q in _TIER_FAST_QUALIFIERS + _TIER_DEEP_QUALIFIERS):
+                continue
+            if token in desc:
+                return mid
+
+    # 4. Positional fallback for unseen catalog naming schemes.
+    if t == "deep":
+        return candidates[0][0]
+    if t == "fast":
+        return candidates[-1][0]
+    return candidates[len(candidates) // 2][0]
+
+
+def resolve_tier_effort(vendor: str, tier: str) -> str:
+    """Return the default reasoning effort hint for `(vendor, tier)` or '' if unknown."""
+    v = base_cli(vendor) or str(vendor or "").strip().lower()
+    t = str(tier or "").strip().lower()
+    return str(MODEL_TIERS.get(v, {}).get(t, {}).get("effort") or "")
+
+
+def resolve_recipe_models(preset: Any, cfg: Optional[Dict[str, Any]] = None, catalog: Any = None) -> Dict[str, str]:
+    """Resolve a recipe/preset's `model_tiers` into concrete per-agent models.
+
+    Preserves explicit `models` / `agents[aid]['model']` / `seats[aid]['model']` in existing presets
+    for full backward compatibility, and resolves `model_tiers[aid]` (or `agents[aid]['tier']`)
+    dynamically via `resolve_model_tier()` whenever no explicit model pin is set.
+    """
+    if not isinstance(preset, dict):
+        return {}
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    effective_catalog = catalog if catalog is not None else cfg_dict.get("model_catalog")
+
+    agents_map = preset.get("agents") if isinstance(preset.get("agents"), dict) else {}
+    seats_map = preset.get("seats") if isinstance(preset.get("seats"), dict) else {}
+    cfg_seats = cfg_dict.get("seats") if isinstance(cfg_dict.get("seats"), dict) else {}
+    tiers_map = preset.get("model_tiers") if isinstance(preset.get("model_tiers"), dict) else {}
+    explicit_map = preset.get("models") if isinstance(preset.get("models"), dict) else {}
+
+    ordered_ids = []
+    for src in (preset.get("participants") or [], agents_map.keys(), tiers_map.keys(), explicit_map.keys()):
+        if isinstance(src, (list, tuple)) or hasattr(src, "__iter__"):
+            for aid in src:
+                if isinstance(aid, str) and aid and aid not in ordered_ids:
+                    ordered_ids.append(aid)
+
+    resolved: Dict[str, str] = {}
+    for aid in ordered_ids:
+        explicit = str(
+            explicit_map.get(aid)
+            or (agents_map.get(aid) or {}).get("model")
+            or (seats_map.get(aid) or {}).get("model")
+            or ""
+        ).strip()
+        if explicit:
+            resolved[aid] = explicit
+            continue
+
+        tier = str(
+            tiers_map.get(aid)
+            or (agents_map.get(aid) or {}).get("tier")
+            or ""
+        ).strip().lower()
+        if tier in MODEL_TIER_NAMES:
+            vendor = (
+                base_cli(aid)
+                or str((seats_map.get(aid) or {}).get("base") or "").strip().lower()
+                or str((cfg_seats.get(aid) or {}).get("base") or "").strip().lower()
+            )
+            if vendor:
+                model_id = resolve_model_tier(vendor, tier, catalog=effective_catalog)
+                if model_id:
+                    resolved[aid] = model_id
+    return resolved
 
 
 def is_valid_preset_id(pid) -> bool:
@@ -476,7 +727,7 @@ def clean_presets(raw) -> dict:
                 "verifier": vfy,
                 "policy": str(team_in.get("policy") or "adaptive")[:32],
             }
-        out[pid] = {
+        entry = {
             "id": pid,
             "name": name,
             "description": str(val.get("description") or "").strip()[:240],
@@ -487,6 +738,31 @@ def clean_presets(raw) -> dict:
             "agents": agents_out,
             "seats": seats_out,
         }
+        raw_tiers = val.get("model_tiers")
+        if isinstance(raw_tiers, dict):
+            tiers_out = {
+                aid: str(t).strip().lower()
+                for aid, t in raw_tiers.items()
+                if aid in participants and str(t or "").strip().lower() in MODEL_TIER_NAMES
+            }
+            if tiers_out:
+                entry["model_tiers"] = tiers_out
+        raw_handoff = val.get("handoff")
+        if isinstance(raw_handoff, dict):
+            h_mode = str(raw_handoff.get("mode") or "").strip().lower()[:32]
+            h_lead = str(raw_handoff.get("lead") or "").strip()
+            h_workers = [
+                a for a in (raw_handoff.get("workers") if isinstance(raw_handoff.get("workers"), list) else [])
+                if a in participants and a != h_lead
+            ]
+            if h_mode and h_lead in participants:
+                entry["handoff"] = {
+                    "mode": h_mode,
+                    "lead": h_lead,
+                    "workers": h_workers,
+                    "auto_handoff": bool(raw_handoff.get("auto_handoff", True)),
+                }
+        out[pid] = entry
     return out
 
 

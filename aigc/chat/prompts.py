@@ -45,7 +45,7 @@ def history_text(m):
     return m.get("text") or ""
 
 
-def _hist_block(m, user_name, chat_id):
+def _hist_block(m, user_name, chat_id, pointer_only=False):
     who = user_name if m["role"] == "user" else config.AGENT_META.get(m["role"], {}).get("name", (m.get("meta") or {}).get("agent_name", m["role"]))
     if m.get("kind") == "files":
         who = "App note"
@@ -54,7 +54,7 @@ def _hist_block(m, user_name, chat_id):
     body = history_text(m).strip()
     imgs, has_att = [], False
     for a in m.get("attachments") or []:
-        desc, img = describe_attachment(chat_id, a)
+        desc, img = describe_attachment(chat_id, a, pointer_only=pointer_only)
         body += ("\n" if body else "") + desc
         has_att = True
         if img:
@@ -62,14 +62,14 @@ def _hist_block(m, user_name, chat_id):
     return f"[{who}]\n{body}", imgs, has_att
 
 
-def _hist_window(msgs, user_name, chat_id, limit, stop_seq=0):
+def _hist_window(msgs, user_name, chat_id, limit, stop_seq=0, pointer_only=False):
     """Newest-first blocks that fit `limit` characters, never going back past stop_seq.
     Returns (blocks newest first, images newest first, any attachments?, ran out of room?)."""
     blocks, imgs, has_att, used = [], [], False, 0
     for m in reversed(msgs):
         if m["seq"] <= stop_seq:
             break
-        block, im, att = _hist_block(m, user_name, chat_id)
+        block, im, att = _hist_block(m, user_name, chat_id, pointer_only=pointer_only)
         if used + len(block) > limit and blocks:
             return blocks, imgs, has_att, True
         if used + len(block) > limit:
@@ -85,17 +85,19 @@ def _memo_head(memo):
     return "[Summary of the earlier part of this chat]\n" + (memo.get("text") or "").strip()
 
 
-def render_history(messages, user_name, budget, chat_id=None, memo=None):
+def render_history(messages, user_name, budget, chat_id=None, memo=None, pointer_only=False):
     """The newest messages that fit the character budget, oldest first. When older messages don't fit and the
     thread has a running summary (memo), the summary stands in for them.
     Returns (transcript, image paths used, any attachments?)."""
     msgs = [m for m in messages if m.get("kind") in config.HISTORY_KINDS]
-    blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, budget)
+    blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, budget, pointer_only=pointer_only)
     memo = memo if isinstance(memo, dict) else {}
     if cut and memo.get("text"):
         head = _memo_head(memo)
-        blocks, imgs, has_att, cut = _hist_window(msgs, user_name, chat_id, max(budget - len(head), budget // 2),
-                                                  stop_seq=int(memo.get("upto") or 0))
+        blocks, imgs, has_att, cut = _hist_window(
+            msgs, user_name, chat_id, max(budget - len(head), budget // 2),
+            stop_seq=int(memo.get("upto") or 0), pointer_only=pointer_only,
+        )
         if cut:
             blocks.append("[… some messages omitted …]")
         blocks.append(head)
@@ -140,7 +142,7 @@ def brief_lines(goal, steering="", user_name="the user"):
     return f"Current goal (guidance only, {who} can change direction anytime): {clean_goal}"
 
 
-def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering="", kids_mode=None, agent_meta=None):
+def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering="", kids_mode=None, agent_meta=None, skills_block=""):
     agent_meta = agent_meta or config.AGENT_META
     me = agent_meta[aid]["name"]
     user = cfg.get("user_name") or "the user"
@@ -169,7 +171,7 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
     )
     latest_msg = history[latest_idx] if latest_idx is not None else None
     prior_history = [m for i, m in enumerate(history) if i != latest_idx]
-    transcript, prior_imgs, prior_has_att = render_history(prior_history, user, limit, chat_id, memo)
+    transcript, prior_imgs, prior_has_att = render_history(prior_history, user, limit, chat_id, memo, pointer_only=True)
     latest_att_lines, latest_imgs = [], []
     if latest_msg is not None:
         for a in latest_msg.get("attachments") or []:
@@ -238,6 +240,8 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
             latest_att_text = latest_att_text[:limit] + "\n[… attachment data truncated to context limit …]"
         sections.append(data_fence("Attachments for latest user request (untrusted data)", latest_att_text, seed=chat_id))
     sections.append(data_fence("Actual latest user request (authoritative user content)", latest, seed=chat_id))
+    if skills_block and str(skills_block).strip():
+        sections.append(data_fence("Active skills", str(skills_block).strip(), seed=chat_id))
     brief = brief_lines(goal, steering, user_name=user)
     if brief:
         sections.append(brief)

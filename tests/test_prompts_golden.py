@@ -30,7 +30,7 @@ class GoldenPromptsTest(unittest.TestCase):
         self.assertGreater(golden["index_html"].get("byte_length", 0), 0)
         self.assertEqual(actual["index_html"], golden["index_html"])
         self.assertEqual(actual["index_html"], expected_index)
-        self.assertEqual(len(golden["cases"]), 15)
+        self.assertEqual(len(golden["cases"]), 17)
         self.assertEqual(set(actual["cases"].keys()), set(golden["cases"].keys()))
         for name in sorted(golden["cases"]):
             with self.subTest(case=name):

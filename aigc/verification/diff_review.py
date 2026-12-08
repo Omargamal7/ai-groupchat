@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from aigc.core.contracts import ReviewVerdict
 from aigc.verification.verdicts import parse_verdict
@@ -423,3 +423,237 @@ class ReviewJob:
             "timings": dict(self.timings),
             "verdict": self.verdict.to_dict() if self.verdict else None,
         }
+
+
+PATCH_ARTIFACT_STATUSES = (
+    "pending_approval",
+    "approved",
+    "applied",
+    "rejected",
+    "expired",
+)
+
+_PATCH_ALLOWED_TRANSITIONS: Dict[str, Tuple[str, ...]] = {
+    "pending_approval": ("approved", "applied", "rejected", "expired"),
+    "approved": ("applied", "rejected", "expired"),
+    "applied": (),
+    "rejected": (),
+    "expired": (),
+}
+
+DEFAULT_PATCH_PREVIEW_CHARS = 8_000
+
+
+def _normalize_patch_files(raw_files: Any) -> List[Dict[str, Any]]:
+    normalized: List[Dict[str, Any]] = []
+    if not isinstance(raw_files, (list, tuple)):
+        return normalized
+    for item in raw_files:
+        if not isinstance(item, Mapping):
+            continue
+        entry = dict(item)
+        entry["path"] = str(entry.get("path") or "")
+        entry["status"] = str(entry.get("status") or "modified")
+        entry["insertions"] = int(entry.get("insertions") or 0)
+        entry["deletions"] = int(entry.get("deletions") or 0)
+        normalized.append(entry)
+    return normalized
+
+
+def _truncate_patch_preview(text: str, max_preview_chars: int = DEFAULT_PATCH_PREVIEW_CHARS) -> str:
+    limit = max(1, int(max_preview_chars or DEFAULT_PATCH_PREVIEW_CHARS))
+    if len(text) <= limit:
+        return text
+    marker = f"\n... [PREVIEW TRUNCATED: {len(text)} chars total]"
+    if limit <= len(marker):
+        return text[:limit]
+    budget = limit - len(marker)
+    return text[:budget].rstrip() + marker
+
+
+@dataclass
+class PatchArtifact:
+    """Typed Patch Artifact Card for Approve-Writes worktree review and explicit apply."""
+
+    id: str
+    session_id: str
+    repo_dir: str
+    worktree_dir: str
+    base_commit: str
+    summary: str
+    files: List[Dict[str, Any]] = field(default_factory=list)
+    insertions: int = 0
+    deletions: int = 0
+    diff_preview: str = ""
+    patch_sha256: str = ""
+    status: str = "pending_approval"
+    created_at: float = field(default_factory=time.time)
+    applied_at: Optional[float] = None
+    error: Optional[str] = None
+    agent: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in PATCH_ARTIFACT_STATUSES:
+            raise ValueError(
+                f"Invalid PatchArtifact status {self.status!r}; expected one of {PATCH_ARTIFACT_STATUSES}"
+            )
+        self.files = _normalize_patch_files(self.files)
+        self.insertions = int(self.insertions or 0)
+        self.deletions = int(self.deletions or 0)
+        self.created_at = float(self.created_at)
+        if self.applied_at is not None:
+            self.applied_at = float(self.applied_at)
+        if self.error is not None:
+            self.error = str(self.error)
+        self.agent = str(self.agent or "")
+
+    def can_apply(self) -> bool:
+        """Return True only when this patch is in an appliable state with verified metadata."""
+        return (
+            self.status in ("pending_approval", "approved")
+            and bool((self.patch_sha256 or "").strip())
+            and bool((self.repo_dir or "").strip())
+            and bool((self.worktree_dir or "").strip())
+            and bool(self.files)
+        )
+
+    def transition(
+        self,
+        new_status: str,
+        *,
+        error: Optional[str] = None,
+        applied_at: Optional[float] = None,
+    ) -> "PatchArtifact":
+        """Validate and perform a lifecycle state transition."""
+        if new_status not in PATCH_ARTIFACT_STATUSES:
+            raise ValueError(
+                f"Invalid PatchArtifact status {new_status!r}; expected one of {PATCH_ARTIFACT_STATUSES}"
+            )
+        allowed = _PATCH_ALLOWED_TRANSITIONS.get(self.status, ())
+        if new_status not in allowed:
+            raise ValueError(
+                f"Cannot transition PatchArtifact {self.id!r} from {self.status!r} to {new_status!r}"
+            )
+        self.status = new_status
+        if error is not None:
+            self.error = str(error)
+        if new_status == "applied":
+            self.applied_at = float(applied_at) if applied_at is not None else time.time()
+            if error is None:
+                self.error = None
+        return self
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "repo_dir": self.repo_dir,
+            "worktree_dir": self.worktree_dir,
+            "base_commit": self.base_commit,
+            "summary": self.summary,
+            "files": [dict(f) for f in self.files],
+            "insertions": int(self.insertions),
+            "deletions": int(self.deletions),
+            "files_changed": len(self.files),
+            "diff_preview": self.diff_preview,
+            "patch_sha256": self.patch_sha256,
+            "status": self.status,
+            "created_at": float(self.created_at),
+            "applied_at": float(self.applied_at) if self.applied_at is not None else None,
+            "error": self.error,
+            "agent": self.agent,
+            "can_apply": self.can_apply(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "PatchArtifact":
+        if not isinstance(data, Mapping):
+            raise ValueError("PatchArtifact data must be a mapping")
+        applied_raw = data.get("applied_at")
+        error_raw = data.get("error")
+        return cls(
+            id=str(data.get("id") or ""),
+            session_id=str(data.get("session_id") or ""),
+            repo_dir=str(data.get("repo_dir") or ""),
+            worktree_dir=str(data.get("worktree_dir") or ""),
+            base_commit=str(data.get("base_commit") or ""),
+            summary=str(data.get("summary") or ""),
+            files=_normalize_patch_files(data.get("files")),
+            insertions=int(data.get("insertions") or 0),
+            deletions=int(data.get("deletions") or 0),
+            diff_preview=str(data.get("diff_preview") or ""),
+            patch_sha256=str(data.get("patch_sha256") or ""),
+            status=str(data.get("status") or "pending_approval"),
+            created_at=float(data.get("created_at") if data.get("created_at") is not None else time.time()),
+            applied_at=float(applied_raw) if applied_raw is not None else None,
+            error=str(error_raw) if error_raw is not None else None,
+            agent=str(data.get("agent") or ""),
+        )
+
+
+def build_patch_artifact(
+    patch_data: Mapping[str, Any],
+    *,
+    artifact_id: str = "",
+    session_id: str = "",
+    repo_dir: str = "",
+    worktree_dir: str = "",
+    base_commit: str = "",
+    summary: str = "",
+    agent: str = "",
+    max_preview_chars: int = DEFAULT_PATCH_PREVIEW_CHARS,
+) -> PatchArtifact:
+    """Build a typed PatchArtifact card from a worktree collect_patch() dict (pure, no execution imports)."""
+    if not isinstance(patch_data, Mapping):
+        raise ValueError("patch_data must be a mapping")
+
+    aid = (artifact_id or "").strip() or f"patch-{uuid.uuid4().hex[:12]}"
+    files = _normalize_patch_files(patch_data.get("files"))
+    insertions = (
+        int(patch_data["insertions"])
+        if patch_data.get("insertions") is not None
+        else sum(f["insertions"] for f in files)
+    )
+    deletions = (
+        int(patch_data["deletions"])
+        if patch_data.get("deletions") is not None
+        else sum(f["deletions"] for f in files)
+    )
+
+    raw_diff = patch_data.get("diff_text")
+    if isinstance(raw_diff, str) and raw_diff:
+        preview_source = raw_diff
+    else:
+        preview_source = str(patch_data.get("diff_preview") or "")
+    diff_preview = _truncate_patch_preview(preview_source, max_preview_chars=max_preview_chars)
+
+    patch_sha256 = str(patch_data.get("patch_sha256") or "").strip()
+    if not patch_sha256 and isinstance(raw_diff, str):
+        patch_sha256 = hashlib.sha256(raw_diff.encode("utf-8")).hexdigest()
+
+    resolved_base = str(base_commit or patch_data.get("base_commit") or "")
+    resolved_summary = (summary or "").strip()
+    if not resolved_summary:
+        if files:
+            resolved_summary = f"{len(files)} file(s) changed (+{insertions}/-{deletions})"
+        else:
+            resolved_summary = "No changes"
+
+    return PatchArtifact(
+        id=aid,
+        session_id=str(session_id or ""),
+        repo_dir=str(repo_dir or ""),
+        worktree_dir=str(worktree_dir or ""),
+        base_commit=resolved_base,
+        summary=resolved_summary,
+        files=files,
+        insertions=insertions,
+        deletions=deletions,
+        diff_preview=diff_preview,
+        patch_sha256=patch_sha256,
+        status="pending_approval",
+        created_at=time.time(),
+        applied_at=None,
+        error=None,
+        agent=str(agent or ""),
+    )

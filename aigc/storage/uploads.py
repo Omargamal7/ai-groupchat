@@ -58,12 +58,33 @@ def extract_pdf_text(path: Path):
     return text
 
 
-def describe_attachment(chat_id, a):
-    """Prompt text for one attachment; the text of text files and PDFs is pasted in so every CLI can use it."""
+def format_attachment_pointer(a: dict) -> str:
+    """Compact 1-line pointer for historical (Turn 2+) attachments instead of re-inlining file contents."""
+    name = a.get("name") or a.get("file") or "attachment"
+    size = a.get("size", 0)
+    kind = a.get("kind") or "other"
+    att_id = a.get("id") or "unknown"
+    return f"[Attachment pointer: {name} ({size} bytes, kind={kind}, id={att_id}) — attached earlier; ask to inspect if needed]"
+
+
+def describe_attachment(chat_id, a, pointer_only=False):
+    """Prompt text for one attachment; the text of text files and PDFs is pasted in so every CLI can use it.
+
+    When `pointer_only=True` (used for historical prior-turn attachments on Turn 2+), returns a compact
+    1-line pointer instead of re-inlining up to 40 KB of file contents or re-attaching images.
+    """
     try:
         path = attachment_path(chat_id, a)
     except ValueError:
         return f"[attachment {a.get('name')} unavailable]", None
+    if pointer_only:
+        meta = dict(a)
+        if meta.get("size") is None:
+            try:
+                meta["size"] = path.stat().st_size
+            except OSError:
+                meta["size"] = 0
+        return format_attachment_pointer(meta), None
     name, kind = a.get("name", path.name), a.get("kind")
     if kind == "image":
         return f"[attached image: {name} — saved at {path}]", str(path)

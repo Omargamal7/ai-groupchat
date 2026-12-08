@@ -106,12 +106,13 @@ def collect_golden_data():
 
             cases = {}
 
-            def record_case(name, aid, cfg, panel, history, kind, case_cwd=None, cid=None, memo=None, goal="", steering="", kids="auto"):
+            def record_case(name, aid, cfg, panel, history, kind, case_cwd=None, cid=None, memo=None, goal="", steering="", kids="auto", skills_block=""):
                 gc.MEM_STATE["kids"] = kids
                 try:
                     system, convo, att = gc.build_prompt(
                         aid, cfg, panel, history, kind,
                         cwd=case_cwd, chat_id=cid, memo=memo, goal=goal, steering=steering,
+                        skills_block=skills_block,
                     )
                 finally:
                     gc.MEM_STATE["kids"] = "auto"
@@ -277,6 +278,33 @@ def collect_golden_data():
             # 6. memo_prompt
             m_rules, m_convo = gc.memo_prompt("Omar", "Previous summary.", "[Omar]\nOld msg")
             cases["memo_prompt_sample"] = _normalize({"system": m_rules, "convo": m_convo, "att": {"images": [], "dirs": []}}, replacements)
+
+            # 7. Turn 2+ historical attachment pointers & progressive tail skill injection (Phase C3)
+            turn2_att_history = [
+                {
+                    "seq": 1,
+                    "role": "user",
+                    "kind": "msg",
+                    "text": "Review these attached files.",
+                    "attachments": [att_img, att_txt, att_pdf],
+                },
+                {"seq": 2, "role": "gpt", "kind": "msg", "text": "Reviewed all three files."},
+                {"seq": 3, "role": "user", "kind": "msg", "text": "Now summarize the main takeaway."},
+            ]
+            record_case(
+                "turn2_historical_attachment_pointers",
+                "gpt", base_cfg, make_panel("cli", False, workdir=cwd_str),
+                turn2_att_history, "reply",
+                case_cwd=cwd, cid=chat_id,
+            )
+            record_case(
+                "tail_active_skills_injection",
+                "gpt", base_cfg, make_panel("normal", False),
+                basic_history, "reply",
+                case_cwd=gc.WORK_DIR, cid=chat_id,
+                goal="Build v1.8 kernel",
+                skills_block="### Skill: Code Review ($code-review)\nCheck edge cases and tests.",
+            )
 
             return {
                 "version": 1,
