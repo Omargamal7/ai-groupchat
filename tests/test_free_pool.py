@@ -14,7 +14,7 @@ from aigc.core.budget import Blocked
 from aigc.core.contracts import ProviderCallRequest
 from tests.test_acp_backend import AcpBackendCase
 
-FREE = "openrouter/google/gemma-4-31b-it:free"
+FREE = "openrouter/recursive/flint-v1.1:free"
 FREE_ALT = "openrouter/nvidia/nemotron-3.5-lightning:free"
 PAID = "deepseek/deepseek-flash"
 

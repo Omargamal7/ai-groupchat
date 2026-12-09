@@ -88,7 +88,32 @@ OPENROUTER_FREE_MODELS = (
     ("acp-or-lfm3", "LiquidAI LFM3 1.7B", "liquid/lfm-3-1.7b:free"),
     ("acp-or-particle", "Particle AI Particle-1", "particle-ai/particle-1:free"),
     ("acp-or-flint", "Recursive Flint v1.0", "recursive/flint-v1.0:free"),
+    ("acp-or-flint-11", "Recursive Flint 1.1", "recursive/flint-v1.1:free"),
 )
+# One role per free route, matched to what each model's OpenRouter card says it is built for.
+FREE_ROLES = {
+    "acp-or-nemotron-ultra": (
+        "Team lead and planner: split the request into at most three concrete tasks, give each to the right "
+        "specialist, then merge their results into one answer."),
+    "acp-or-nemotron-super-vl": (
+        "Vision and document specialist: read screenshots, images, PDFs, GUI captures and video, and report exactly "
+        "what they show. Take any task that needs eyes on a file or screen."),
+    "acp-opencode-free": (
+        "Fast coordinator and quick executor: send each task to the best-suited specialist, and handle short "
+        "shell, lookup and formatting jobs yourself. Keep answers brief."),
+    "acp-or-flint-11": (
+        "Coding specialist: investigate the codebase, fix bugs, implement features and write tests. Return exact "
+        "file changes plus the command that proves they work."),
+    "acp-or-ernie-flash": (
+        "Long-context researcher: read large files, logs and docs, compare sources and summarize findings "
+        "with exact file, line or URL references."),
+    "acp-or-particle": (
+        "Terminal and data-engineering executor: multi-step shell workflows, scripts and data transforms using "
+        "as few tool calls as possible. Take careful jobs, not quick replies."),
+    "acp-or-lfm3": (
+        "Quick helper for tiny jobs only: titles, one-line summaries, classification and JSON reshaping. "
+        "Do not make code changes or decisions."),
+}
 FREE_PINS = {aid: "openrouter/" + model for aid, _, model in OPENROUTER_FREE_MODELS}
 FREE_NAMES = {aid: name for aid, name, _ in OPENROUTER_FREE_MODELS}
 PROFILES += tuple(

@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from aigc import config
 from aigc.adapters import catalog
-from aigc.adapters.registry import AgentRegistry
+from aigc.adapters.registry import AgentRegistry, FREE_ROLES
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
 from aigc.chat.team import clean_team, resume_team_board, run_team, validate_team
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
@@ -550,7 +550,13 @@ class App:
         for p in self.agent_registry.profiles.values():
             if p.transport in ("acp", "rpc"):
                 via = "Local RPC" if p.transport == "rpc" else "Local ACP"
-                meta[p.id] = {"name": p.name, "company": p.family or "Local agent", "cli": p.command[0], "via": via}
+                meta[p.id] = {
+                    "name": p.name,
+                    "company": p.family or "Local agent",
+                    "cli": p.command[0],
+                    "via": via,
+                    "role": FREE_ROLES.get(p.id, ""),
+                }
         return meta
 
     def _normalize_panel(self, panel):
@@ -1029,7 +1035,12 @@ class App:
         deadline = time.monotonic() + max(1200, cfg_timeout * 4)
         history = [{"role": m["role"], "text":m["text"][:4000]} for m in chat.messages[:-1]
                    if m["kind"] in ("msg","summary")][-8:]
-        context = {"history":history,"goal":chat.goal,"steering":chat.steering}
+        cfg_roles = {str(k): str(v).strip() for k, v in (team.get("roles") or {}).items() if str(v).strip()}
+        agent_roles = {a: str(m.get("role") or "").strip() for a, m in self._agent_meta().items() if str(m.get("role") or "").strip()}
+        merged_roles = dict(cfg_roles)
+        for k, v in agent_roles.items():
+            merged_roles.setdefault(k, v)
+        context = {"history":history,"goal":chat.goal,"steering":chat.steering,"agent_roles":merged_roles}
         effective_task = task if task is not None else str((resume_board or {}).get("task") or "")
         if effective_task:
             matched_skills = match_skills(effective_task, config.SKILLS_DIR)

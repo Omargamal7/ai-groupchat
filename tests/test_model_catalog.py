@@ -15,9 +15,9 @@ class ModelPinTests(unittest.TestCase):
             common=dict(enabled=True,chat_enabled=True,trust_local_mode=True,billing_confirmed=True,pool="free")
             path.write_text(json.dumps({"reviewers":{k:dict(common,model=v) for k,v in FREE_PINS.items()}}))
             r=AgentRegistry(path)
-            self.assertEqual(len(r.chat_ids()),10)
-            self.assertEqual(len(set(r.approved.values())),10)
-            self.assertEqual(len(set(r.profiles[k].name for k in r.chat_ids())),10)
+            self.assertEqual(len(r.chat_ids()),11)
+            self.assertEqual(len(set(r.approved.values())),11)
+            self.assertEqual(len(set(r.profiles[k].name for k in r.chat_ids())),11)
             self.assertEqual(r.reviewer_ids(),[])
             for key in r.chat_ids():
                 b=r.backend(key,None)
@@ -30,9 +30,9 @@ class ModelPinTests(unittest.TestCase):
 
 class ScanTests(AcpBackendCase):
     def test_discover_advertised_models_without_prompt_or_switch(self):
-        b=self.backend(models=["fake-model-1","openrouter/google/gemma-4-31b-it:free"])
+        b=self.backend(models=["fake-model-1","openrouter/recursive/flint-v1.1:free"])
         data=b.discover_models()
-        self.assertEqual({m["id"] for m in data["models"]},{"fake-model-1","openrouter/google/gemma-4-31b-it:free"})
+        self.assertEqual({m["id"] for m in data["models"]},{"fake-model-1","openrouter/recursive/flint-v1.1:free"})
         self.assertFalse(self.received("session/prompt"))
         self.assertFalse(self.received("session/set_config_option"))
 
