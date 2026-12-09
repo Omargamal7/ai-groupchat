@@ -7,11 +7,14 @@ import hmac
 import ipaddress
 import json
 import math
+import queue
 import re
 import secrets
+import select
 import signal
 import socket
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -27,6 +30,7 @@ from aigc.storage.uploads import attachment_path
 INDEX_HTML = Path(__file__).with_name("index.html").read_bytes().decode("utf-8")
 
 APP = None  # set in main()
+SSE_KEEPALIVE_SEC = 15.0  # overridable for tests
 
 # The UI contains one static script; a hash permits it without enabling inline handlers.
 _SCRIPT_HASH = base64.b64encode(hashlib.sha256(
@@ -110,9 +114,74 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self, q, app=None):
         app = app or self._app()
         tok = self.headers.get("X-Token")
-        if not tok and self.command == "GET" and urlparse(self.path).path in ("/api/file", "/api/export"):
+        if not tok and self.command == "GET" and urlparse(self.path).path in ("/api/file", "/api/export", "/api/events"):
             tok = (q.get("t") or [""])[0]
         return secrets.compare_digest((tok or "").encode("utf-8"), app.cfg["token"].encode("utf-8"))
+
+    def _sse_client_closed(self) -> bool:
+        try:
+            if self.connection.fileno() < 0:
+                return True
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            peek = self.connection.recv(1, socket.MSG_PEEK)
+            return peek == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (AttributeError, TypeError):
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _handle_sse(self, app):
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        q = app.subscribe_events()
+        try:
+            self.wfile.write(b'event: ready\ndata: {"ok":true}\n\n')
+            self.wfile.flush()
+            keepalive = max(0.02, float(SSE_KEEPALIVE_SEC))
+            next_keepalive = time.monotonic() + keepalive
+            while True:
+                shut = getattr(self.server, "_BaseServer__is_shut_down", None)
+                if shut is not None and shut.is_set():
+                    break
+                if self._sse_client_closed():
+                    break
+                keepalive = max(0.02, float(SSE_KEEPALIVE_SEC))
+                remaining = next_keepalive - time.monotonic()
+                wait_sec = max(0.01, min(0.25, remaining if remaining > 0 else keepalive))
+                try:
+                    item = q.get(timeout=wait_sec)
+                except queue.Empty:
+                    if self._sse_client_closed():
+                        break
+                    if time.monotonic() >= next_keepalive:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        next_keepalive = time.monotonic() + keepalive
+                    continue
+                if item is None:
+                    break
+                ev_type, payload = item
+                safe_type = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(ev_type or "state"))
+                data_json = json.dumps(payload if payload is not None else {}, ensure_ascii=False, separators=(",", ":"))
+                frame = f"event: {safe_type}\ndata: {data_json}\n\n".encode("utf-8")
+                self.wfile.write(frame)
+                self.wfile.flush()
+                next_keepalive = time.monotonic() + keepalive
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            pass
+        finally:
+            app.unsubscribe_events(q)
 
     def _body(self):
         try:
@@ -151,6 +220,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, proof, "text/plain; charset=ascii")
         if not self._authed(q, app):
             return self._send(401, {"error": "Missing or wrong token. Open the link printed in the terminal."})
+        if u.path == "/api/events":
+            return self._handle_sse(app)
         if u.path == "/api/state":
             try:
                 since = int((q.get("since") or ["0"])[0])
@@ -171,6 +242,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"agents": app.agent_registry.inventory(), "error": app.agent_registry.error})
         if u.path == "/api/presets":
             return self._send(200, {"presets": app.list_presets()})
+        if u.path == "/api/skills":
+            return self._send(200, {"skills": app.list_skills()})
+        if u.path == "/api/team/board":
+            return self._send(200, {"board": app.get_team_board()})
+        if u.path == "/api/patches":
+            return self._send(200, {"patches": app.list_patches()})
         if u.path == "/api/memory":
             return self._send(200, {"text": read_memory(), "max": config.MEMORY_MAX})
         if u.path == "/api/memory/proposals":
@@ -333,6 +410,40 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(e)})
             except Exception:
                 return self._send(503, {"error": "Agent handshake failed; no model prompt was sent."})
+        if u.path == "/api/team/board/answer":
+            try:
+                res = app.answer_team_question(body.get("task_id"), body.get("answer"))
+                return self._send(202, res)
+            except RuntimeError as e:
+                return self._send(409, {"ok": False, "error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+            except OSError:
+                return self._send(503, {"ok": False, "error": "Could not save team board answer."})
+        if u.path == "/api/patches/apply":
+            try:
+                patch_obj = app.apply_patch(body.get("patch_id"), body.get("expected_sha256"))
+                return self._send(200, {"ok": True, "patch": patch_obj})
+            except LookupError as e:
+                return self._send(404, {"ok": False, "error": str(e)})
+            except RuntimeError as e:
+                return self._send(409, {"ok": False, "error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+            except OSError:
+                return self._send(503, {"ok": False, "error": "Could not apply patch."})
+        if u.path == "/api/patches/reject":
+            try:
+                patch_obj = app.reject_patch(body.get("patch_id"))
+                return self._send(200, {"ok": True, "patch": patch_obj})
+            except LookupError as e:
+                return self._send(404, {"ok": False, "error": str(e)})
+            except RuntimeError as e:
+                return self._send(409, {"ok": False, "error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"ok": False, "error": str(e)})
+            except OSError:
+                return self._send(503, {"ok": False, "error": "Could not reject patch."})
         if u.path == "/api/team/auto-compose":
             q_async = str((q.get("async") or [""])[0]).strip().lower() in ("1", "true", "yes")
             is_async = q_async or (body.get("async") is True)
@@ -386,6 +497,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"panel": app.update_panel(body)})
             except RuntimeError as e:
                 return self._send(409, {"error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
         if u.path == "/api/brief":
             for k in ("goal", "steering"):
                 if k in body and not isinstance(body[k], str):
@@ -434,6 +547,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200 if ok else 409, {"ok": ok})
             except RuntimeError as e:
                 return self._send(409, {"error": str(e)})
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
         if u.path == "/api/open":
             ok = app.open_chat(str(body.get("id") or ""))
             return self._send(200 if ok else 409, {"ok": ok})
@@ -578,6 +693,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        APP.close_events()
         APP.runner.stop_all()
         APP.bg_runner.stop_all()
         srv.server_close()

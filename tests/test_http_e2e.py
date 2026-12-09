@@ -82,6 +82,7 @@ class _ServerTestBase(unittest.TestCase):
 
     def tearDown(self):
         try:
+            self.app.close_events()
             self.app.runner.stop_all()
             self.app.bg_runner.stop_all()
         finally:
@@ -1103,6 +1104,392 @@ class DiffReviewHttpE2ETests(_ServerTestBase):
         self.assertTrue(last2["meta"]["diff_review"]["cache_hit"])
         claude_calls_after = [c for c in self.fake_clis.read_calls() if c.get("aid") == "claude" and "-p" in (c.get("argv") or [])]
         self.assertEqual(len(claude_calls_after), 1)
+
+
+class PhaseCAppServerHttpE2ETests(_ServerTestBase):
+    def _make_clean_repo(self, name="aw-repo") -> Path:
+        repo = self.tmp_path / name
+        repo.mkdir()
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True, env=env)
+        (repo / "mod.py").write_text("val = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "mod.py"], cwd=str(repo), check=True, capture_output=True, env=env)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True, env=env)
+        return repo
+
+    def test_chat_load_backward_compatible_without_team_board_or_patches(self):
+        import importlib
+
+        cfg_mod = importlib.import_module("aigc.config")
+        chats_mod = importlib.import_module("aigc.storage.chats")
+        legacy_id = "20250101-000000-legacy"
+        legacy_path = cfg_mod.CHATS_DIR / f"{legacy_id}.json"
+        legacy_path.write_text(json.dumps({
+            "id": legacy_id,
+            "title": "Legacy thread",
+            "created": 1700000000.0,
+            "seq": 1,
+            "messages": [{"seq": 1, "role": "user", "kind": "msg", "text": "Legacy hello"}],
+        }), encoding="utf-8")
+        loaded = chats_mod.Chat.load(legacy_id)
+        self.assertIsNotNone(loaded)
+        self.assertIsNone(loaded.team_board)
+        self.assertEqual(loaded.patches, [])
+
+    def test_team_board_pause_ask_user_question_and_resume_endpoint(self):
+        import importlib
+
+        chats_mod = importlib.import_module("aigc.storage.chats")
+
+        # Unauthenticated board endpoints rejected
+        st_unauth, _, _ = self._api_get("/api/team/board")
+        self.assertEqual(st_unauth, 401)
+        st_unauth_p, _, _ = self._api_post("/api/team/board/answer", {"task_id": "t1", "answer": "yes"})
+        self.assertEqual(st_unauth_p, 401)
+
+        # Configure team conversation: gpt orchestrator/coordinator, claude + gemini executors
+        st_panel, _, _ = self._api_post("/api/panel", {
+            "conversation_mode": "team",
+            "participants": ["gpt", "claude", "gemini"],
+            "leader": "gpt",
+            "team": {
+                "orchestrator": "gpt",
+                "coordinator": "gpt",
+                "executors": ["claude", "gemini"],
+                "verifier": "",
+                "policy": "always",
+            },
+        }, token=self.token)
+        self.assertEqual(st_panel, 200)
+
+        st_init, _, init_board = self._api_get("/api/team/board", token=self.token)
+        self.assertEqual(st_init, 200)
+        self.assertIsNone(init_board["board"])
+
+        claude_runs = []
+        gemini_prompts = []
+        fakes = FakeRunners()
+
+        def gpt_orch(_runner, _binp, _sel, _cwd, _rules, convo, _timeout, _draft, _att):
+            if '"allowed_executors"' in convo:
+                plan = {
+                    "action": "delegate",
+                    "tasks": [
+                        {"id": "t1", "title": "Inspect code", "desc": "Inspect codebase", "depends_on": []},
+                        {"id": "t2", "title": "Deploy plan", "desc": "Prepare release", "depends_on": ["t1"]},
+                    ],
+                    "assignments": [
+                        {"task": "t1", "agent": "claude"},
+                        {"task": "t2", "agent": "gemini"},
+                    ],
+                }
+                return {"ok": True, "text": json.dumps(plan)}
+            return {"ok": True, "text": "Final synthesized release plan for release-v2."}
+
+        def claude_exec(_runner, _binp, _sel, _cwd, _rules, convo, _timeout, _draft, _att):
+            claude_runs.append(convo)
+            return {"ok": True, "text": "Inspection passed cleanly."}
+
+        def gemini_exec(_runner, _binp, _sel, _cwd, _rules, convo, _timeout, _draft, _att):
+            gemini_prompts.append(convo)
+            if "User answer (t2)" not in convo:
+                return {"ok": True, "text": "ASK_USER_QUESTION: Which target branch should I use?"}
+            return {"ok": True, "text": "Prepared release for branch release-v2."}
+
+        fakes.set_sequence("gpt", [gpt_orch, gpt_orch])
+        fakes.set_sequence("claude", [claude_exec])
+        fakes.set_sequence("gemini", [gemini_exec, gemini_exec])
+
+        with fakes.patched(self.gc):
+            st_send, _, _ = self._api_post("/api/send", {"text": "Ship release"}, token=self.token)
+            self.assertEqual(st_send, 200)
+            state_paused = self._wait_idle(timeout=10.0)
+
+            # Board is paused waiting for user input and persisted in both /api/team/board, /api/state, and disk
+            st_b, _, b_res = self._api_get("/api/team/board", token=self.token)
+            self.assertEqual(st_b, 200)
+            board = b_res["board"]
+            self.assertIsInstance(board, dict)
+            self.assertEqual(board["status"], "waiting_user")
+            self.assertEqual(board["pending_question"], {
+                "task_id": "t2",
+                "agent": "gemini",
+                "question": "Which target branch should I use?",
+            })
+            self.assertEqual(state_paused["team_board"]["status"], "waiting_user")
+            self.assertIn("Which target branch should I use?", state_paused["messages"][-1]["text"])
+            reloaded = chats_mod.Chat.load(state_paused["chat_id"])
+            self.assertEqual(reloaded.team_board["status"], "waiting_user")
+
+            # Validation errors before valid resume
+            st_empty, _, _ = self._api_post("/api/team/board/answer", {"task_id": "t2", "answer": "   "}, token=self.token)
+            self.assertEqual(st_empty, 400)
+            st_unk, _, _ = self._api_post("/api/team/board/answer", {"task_id": "t99", "answer": "main"}, token=self.token)
+            self.assertEqual(st_unk, 400)
+            st_wrong_state, _, _ = self._api_post("/api/team/board/answer", {"task_id": "t1", "answer": "main"}, token=self.token)
+            self.assertEqual(st_wrong_state, 409)
+
+            # Valid resume -> 202 accepted
+            st_ans, _, ans_res = self._api_post(
+                "/api/team/board/answer",
+                {"task_id": "t2", "answer": "Use release-v2"},
+                token=self.token,
+            )
+            self.assertEqual(st_ans, 202, ans_res)
+            self.assertTrue(ans_res["ok"])
+            self.assertIsInstance(ans_res["board"], dict)
+
+            state_done = self._wait_idle(timeout=10.0)
+
+        # Already-done task t1 was NOT re-run; t2 got user answer; board completed
+        self.assertEqual(len(claude_runs), 1)
+        self.assertEqual(len(gemini_prompts), 2)
+        self.assertIn("Use release-v2", gemini_prompts[-1])
+        self.assertEqual(state_done["team_board"]["status"], "completed")
+        self.assertIsNone(state_done["team_board"]["pending_question"])
+        self.assertIn("Final synthesized release plan", state_done["messages"][-1]["text"])
+
+        # Answering again after completion fails with 409
+        st_after, _, _ = self._api_post(
+            "/api/team/board/answer",
+            {"task_id": "t2", "answer": "again"},
+            token=self.token,
+        )
+        self.assertEqual(st_after, 409)
+
+    def test_approve_writes_worktree_patch_apply_sha_fail_closed_and_reject(self):
+        import importlib
+
+        chats_mod = importlib.import_module("aigc.storage.chats")
+        repo = self._make_clean_repo()
+
+        # Invalid access_mode rejected with 400 on both /api/panel and /api/config
+        st_bad_p, _, _ = self._api_post("/api/panel", {"access_mode": "root"}, token=self.token)
+        self.assertEqual(st_bad_p, 400)
+        st_bad_c, _, _ = self._api_post("/api/config", {"access_mode": "root"}, token=self.token)
+        self.assertEqual(st_bad_c, 400)
+
+        # Enable approve_writes without implicit full access
+        st_pan, _, pan_res = self._api_post(
+            "/api/panel",
+            {"workdir": str(repo), "access_mode": "approve_writes"},
+            token=self.token,
+        )
+        self.assertEqual(st_pan, 200, pan_res)
+        self.assertEqual(pan_res["panel"]["access_mode"], "approve_writes")
+        self.assertFalse(pan_res["panel"]["full"])
+
+        seen_cwds = []
+        fakes = FakeRunners()
+
+        def gpt_edit_1(_runner, _binp, sel, cwd, _rules, _convo, _timeout, _draft, _att):
+            seen_cwds.append(Path(cwd).resolve())
+            self.assertEqual(sel.get("access_mode"), "approve_writes")
+            (Path(cwd) / "mod.py").write_text("val = 42\n", encoding="utf-8")
+            (Path(cwd) / "added.txt").write_text("hello patch\n", encoding="utf-8")
+            return {"ok": True, "text": "Proposed update to mod.py and added.txt."}
+
+        def gpt_edit_2(_runner, _binp, _sel, cwd, _rules, _convo, _timeout, _draft, _att):
+            seen_cwds.append(Path(cwd).resolve())
+            (Path(cwd) / "mod.py").write_text("val = 999\n", encoding="utf-8")
+            return {"ok": True, "text": "Proposed risky change."}
+
+        def gpt_noop(_runner, _binp, _sel, cwd, _rules, _convo, _timeout, _draft, _att):
+            seen_cwds.append(Path(cwd).resolve())
+            return {"ok": True, "text": "No file changes needed."}
+
+        fakes.set_sequence("gpt", [gpt_edit_1, gpt_edit_2, gpt_noop])
+
+        with fakes.patched(self.gc):
+            # 1. Turn creates isolated worktree patch; repo stays completely untouched
+            st1, _, _ = self._api_post("/api/send", {"text": "@gpt update mod.py"}, token=self.token)
+            self.assertEqual(st1, 200)
+            state1 = self._wait_idle(timeout=10.0)
+
+            self.assertNotEqual(seen_cwds[0], repo.resolve())
+            self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "val = 1\n")
+            self.assertFalse((repo / "added.txt").exists())
+
+            st_list, _, plist = self._api_get("/api/patches", token=self.token)
+            self.assertEqual(st_list, 200)
+            self.assertEqual(len(plist["patches"]), 1)
+            patch1 = plist["patches"][0]
+            self.assertEqual(patch1["status"], "pending_approval")
+            self.assertTrue(patch1["can_apply"])
+            self.assertEqual(patch1["files_changed"], 2)
+            self.assertEqual(len(state1["patches"]), 1)
+            gpt_msg = state1["messages"][-1]
+            self.assertEqual(gpt_msg["meta"].get("patch_id"), patch1["id"])
+            self.assertEqual(gpt_msg.get("patch_id"), patch1["id"])
+
+            # Persisted across Chat.load()
+            reloaded = chats_mod.Chat.load(state1["chat_id"])
+            self.assertEqual(len(reloaded.patches), 1)
+            self.assertEqual(reloaded.patches[0]["id"], patch1["id"])
+
+            # Validation & fail-closed SHA mismatch -> 409, repo untouched
+            st_400, _, _ = self._api_post("/api/patches/apply", {"patch_id": patch1["id"]}, token=self.token)
+            self.assertEqual(st_400, 400)
+            st_404, _, _ = self._api_post("/api/patches/apply", {"patch_id": "missing", "expected_sha256": "a" * 64}, token=self.token)
+            self.assertEqual(st_404, 404)
+            st_mismatch, _, _ = self._api_post(
+                "/api/patches/apply",
+                {"patch_id": patch1["id"], "expected_sha256": "0" * 64},
+                token=self.token,
+            )
+            self.assertEqual(st_mismatch, 409)
+            self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "val = 1\n")
+            self.assertFalse((repo / "added.txt").exists())
+
+            # Valid apply -> 200, repo updated, worktree discarded, status == "applied"
+            wt1_path = Path(patch1["worktree_dir"])
+            self.assertTrue(wt1_path.exists())
+            st_ok, _, app_res = self._api_post(
+                "/api/patches/apply",
+                {"patch_id": patch1["id"], "expected_sha256": patch1["patch_sha256"]},
+                token=self.token,
+            )
+            self.assertEqual(st_ok, 200, app_res)
+            self.assertTrue(app_res["ok"])
+            self.assertEqual(app_res["patch"]["status"], "applied")
+            self.assertFalse(app_res["patch"]["can_apply"])
+            self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "val = 42\n")
+            self.assertEqual((repo / "added.txt").read_text(encoding="utf-8"), "hello patch\n")
+            self.assertFalse(wt1_path.exists())
+
+            # Second apply on already-applied patch -> 409
+            st_dup, _, _ = self._api_post(
+                "/api/patches/apply",
+                {"patch_id": patch1["id"], "expected_sha256": patch1["patch_sha256"]},
+                token=self.token,
+            )
+            self.assertEqual(st_dup, 409)
+
+            # 2. Second turn -> Reject discards worktree cleanly without touching repo
+            st2, _, _ = self._api_post("/api/send", {"text": "@gpt risky edit"}, token=self.token)
+            self.assertEqual(st2, 200)
+            self._wait_idle(timeout=10.0)
+            _, _, plist2 = self._api_get("/api/patches", token=self.token)
+            self.assertEqual(len(plist2["patches"]), 2)
+            patch2 = plist2["patches"][-1]
+            wt2_path = Path(patch2["worktree_dir"])
+            self.assertTrue(wt2_path.exists())
+
+            st_rej_404, _, _ = self._api_post("/api/patches/reject", {"patch_id": "nope"}, token=self.token)
+            self.assertEqual(st_rej_404, 404)
+            st_rej, _, rej_res = self._api_post("/api/patches/reject", {"patch_id": patch2["id"]}, token=self.token)
+            self.assertEqual(st_rej, 200, rej_res)
+            self.assertTrue(rej_res["ok"])
+            self.assertEqual(rej_res["patch"]["status"], "rejected")
+            self.assertFalse(wt2_path.exists())
+            self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "val = 42\n")
+
+            # 3. Third turn makes zero edits -> no patch added, empty worktree discarded immediately
+            st3, _, _ = self._api_post("/api/send", {"text": "@gpt just check"}, token=self.token)
+            self.assertEqual(st3, 200)
+            self._wait_idle(timeout=10.0)
+            _, _, plist3 = self._api_get("/api/patches", token=self.token)
+            self.assertEqual(len(plist3["patches"]), 2)
+            self.assertFalse(seen_cwds[2].exists())
+
+    def test_sse_events_auth_origin_live_stream_keepalive_and_clean_shutdown(self):
+        import importlib
+
+        srv_mod = importlib.import_module("aigc.interfaces.web.server")
+
+        # 1. Missing token -> 401
+        st_no_tok, _, _ = self._raw_req("GET", "/api/events")
+        self.assertEqual(st_no_tok, 401)
+
+        # 2. Bad Origin -> 403
+        st_bad_orig, _, _ = self._raw_req(
+            "GET",
+            f"/api/events?t={self.token}",
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(st_bad_orig, 403)
+
+        def read_sse_event(resp):
+            ev_name = ""
+            data_lines = []
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    return None, None
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    if ev_name or data_lines:
+                        return ev_name, "\n".join(data_lines)
+                    continue
+                if line.startswith(":"):
+                    return ":comment", line
+                if line.startswith("event:"):
+                    ev_name = line.split(":", 1)[1].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line.split(":", 1)[1].strip())
+
+        old_keepalive = srv_mod.SSE_KEEPALIVE_SEC
+        srv_mod.SSE_KEEPALIVE_SEC = 0.08
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", f"/api/events?t={self.token}")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type", ""))
+            self.assertEqual(resp.getheader("Cache-Control"), "no-cache")
+
+            # Initial ready event
+            ev0, d0 = read_sse_event(resp)
+            self.assertEqual(ev0, "ready")
+            self.assertEqual(json.loads(d0), {"ok": True})
+
+            # Live published events stream immediately
+            self.app.publish_event("board", {"status": "waiting_user"})
+            self.app.publish_event("patch", {"patch_id": "p-123", "status": "pending_approval"})
+
+            seen = []
+            deadline = time.time() + 3.0
+            while len(seen) < 2 and time.time() < deadline:
+                ev, data = read_sse_event(resp)
+                if ev == ":comment":
+                    continue
+                self.assertIsNotNone(ev)
+                seen.append((ev, json.loads(data)))
+            self.assertEqual(seen, [
+                ("board", {"status": "waiting_user"}),
+                ("patch", {"patch_id": "p-123", "status": "pending_approval"}),
+            ])
+
+            # Keepalive comment arrives when idle
+            ev_ka, d_ka = read_sse_event(resp)
+            self.assertEqual(ev_ka, ":comment")
+            self.assertIn("keepalive", d_ka)
+        finally:
+            conn.close()
+            srv_mod.SSE_KEEPALIVE_SEC = old_keepalive
+
+        # Clean disconnect while connected on close_events() (never hangs shutdown)
+        conn2 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn2.request("GET", f"/api/events?t={self.token}")
+            resp2 = conn2.getresponse()
+            self.assertEqual(resp2.status, 200)
+            ev_r, _ = read_sse_event(resp2)
+            self.assertEqual(ev_r, "ready")
+            t_close = time.monotonic()
+            self.app.close_events()
+            # Stream terminates cleanly with EOF
+            ev_eof, _ = read_sse_event(resp2)
+            self.assertIsNone(ev_eof)
+            self.assertLess(time.monotonic() - t_close, 2.0)
+        finally:
+            conn2.close()
 
 
 if __name__ == "__main__":

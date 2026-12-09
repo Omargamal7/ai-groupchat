@@ -347,6 +347,53 @@ footer .wrap{position:relative}
 .mention-item .av{width:22px;height:22px;font-size:10px;margin:0}
 .mention-item .mn{font-weight:650}
 .mention-item .mid{margin-left:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted)}
+/* Workspace tabs, Task Board, Patch Artifacts, Local Skills */
+.ws-tabs{display:flex;gap:0;border-bottom:1px solid var(--line);padding:0 14px;overflow-x:auto;scrollbar-width:none;flex:none;background:var(--panel)}
+.ws-tabs::-webkit-scrollbar{display:none}
+.ws-tab{position:relative;flex:none;border:0;background:transparent;color:var(--muted);padding:9px 12px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.ws-tab:hover{color:var(--ink)}
+.ws-tab[aria-selected="true"]{color:var(--ink)}
+.ws-tab[aria-selected="true"]::after{content:"";position:absolute;inset:auto 0 0;border-bottom:3px solid var(--accent)}
+.ws-tab-badge{font-size:10.5px;font-weight:700;border:1px solid var(--accent);color:var(--accent);border-radius:999px;padding:0 6px;line-height:1.4}
+.ws-tab-badge[hidden]{display:none}
+.ws-pane{margin:0;padding:0;border:0;background:transparent}
+.nav-toggle.has-attention{position:relative}
+.nav-toggle.has-attention::after{content:"";position:absolute;top:5px;right:5px;width:8px;height:8px;border-radius:50%;background:var(--claude)}
+.workspace .lineup .field{grid-column:1/-1;margin:4px 0}
+.access-select{min-height:36px;font-size:13px;padding:6px 9px;border-radius:10px}
+.access-select.approve-on{border-color:var(--gemini);color:var(--gemini);font-weight:650}
+.access-select.full-on{border-color:var(--err);color:var(--err);font-weight:650}
+.board-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.board-head-right{display:inline-flex;align-items:center;gap:6px}
+.board-pill,.task-status,.patch-status{display:inline-flex;align-items:center;font-size:10.5px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;border:1px solid var(--line);border-radius:999px;padding:1px 7px;color:var(--muted)}
+.board-pill[hidden]{display:none}
+.status-running{border-color:var(--gemini);color:var(--gemini)}
+.status-waiting_user,.status-pending_approval{border-color:var(--claude);color:var(--claude)}
+.status-done,.status-completed,.status-applied,.status-approved{border-color:var(--ok);color:var(--ok)}
+.status-failed,.status-rejected,.status-cancelled,.status-expired{border-color:var(--err);color:var(--err)}
+.status-blocked,.status-pending{border-color:var(--line);color:var(--muted)}
+.board-question{border:1px solid var(--claude);background:color-mix(in srgb,var(--claude) 8%,var(--panel));border-radius:12px;padding:10px 12px;margin:10px 0;display:flex;flex-direction:column;gap:8px}
+.board-question-q{font-size:13.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+.board-question textarea{width:100%;min-height:64px;font-size:13.5px;padding:8px 10px}
+.board-question-actions{display:flex;justify-content:flex-end;gap:8px}
+.board-list,.patch-list,.skills-list{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.board-card,.patch-card,.skill-item{border:1px solid var(--line);border-radius:12px;padding:9px 11px;background:var(--bg);display:flex;flex-direction:column;gap:5px;font-size:12.5px}
+.board-card-top,.patch-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.board-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;background:var(--soft);padding:1px 6px;border-radius:6px;font-weight:650}
+.board-deps{display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:11.5px;color:var(--muted)}
+.board-dep{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:0 5px}
+.board-out summary,.patch-diff summary{cursor:pointer;color:var(--muted);font-size:12px}
+.board-out pre,.patch-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);border-radius:8px;padding:8px;font-size:11.5px;max-height:240px;overflow:auto;margin:5px 0 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.patch-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--muted)}
+.patch-ins{color:var(--ok);font-weight:650}
+.patch-del{color:var(--err);font-weight:650}
+.patch-files{margin:2px 0;padding-left:1.1em;font-size:11.5px;color:var(--muted)}
+.patch-files code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink)}
+.patch-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+.patch-apply{border-color:var(--ok);color:var(--ok);font-weight:650}
+.patch-card.flash{animation:flash 1.4s ease 2}
+.patch-msg-badge{margin-left:4px;border-color:color-mix(in srgb,var(--claude) 55%,var(--line))}
+.skill-item code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;background:var(--soft);padding:1px 5px;border-radius:5px}
 </style>
 </head>
 <body>
@@ -382,53 +429,92 @@ footer .wrap{position:relative}
   <div class="scrim" id="workspaceScrim"></div>
   <aside class="sheet workspace" aria-label="Workspace">
     <div class="head"><h2>Workspace</h2><button class="iconbtn" id="closeWorkspace">Done</button></div>
-    <div class="content">
-      <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="workspaceModelsBtn">Models</button><button class="mini" id="setBtn" title="Settings">Settings</button></div>
-      <div class="sec">Conversation mode</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="mini" id="conversationModeBtn">Change mode</button><button class="mini" id="savePresetBtn" title="Save this thread's active agents, models, and leader as a reusable preset">Save as preset</button></div>
-      <div class="hint" id="conversationModeInfo"></div>
-      <div class="sec">Active agents</div>
-      <div id="freeOnlyHint" hidden><select id="freeModelSelect" aria-label="Choose OpenRouter free model"></select><button class="mini" id="freeOnly" hidden>Use this free model only</button></div>
-      <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
-      <details class="workspace-context"><summary class="sec">Thread context</summary>
-      <div class="brief" id="brief"><div class="wrap">
-  <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
-</div></div></details>
-
-      <div class="sec">Team actions</div>
-          <div class="actions">
-      <div class="split">
-        <button class="main" id="discussBtn" title="Let the AIs answer each other">Keep discussing</button>
-        <button class="arrow" id="discussArrow" title="How many rounds" aria-label="How many rounds" aria-haspopup="menu">▾</button>
-        <div class="menu" id="discussMenu" role="menu"></div>
-      </div>
-      <div class="split">
-        <button class="main" id="sumBtn" title="One AI sums up where the others agree and differ">Sum up</button>
-        <button class="arrow" id="sumArrow" title="Who sums up" aria-label="Who sums up" aria-haspopup="menu">▾</button>
-        <div class="menu" id="sumMenu" role="menu"></div>
-      </div>
-      <div class="split">
-        <button class="main" id="verifyBtn" title="Independently verify the latest AI reply">Verify</button>
-        <button class="arrow" id="verifyArrow" title="Choose verifier" aria-label="Choose verifier" aria-haspopup="menu">▾</button>
-        <div class="menu" id="verifyMenu" role="menu"></div>
-      </div>
-      <button class="ghost" id="reviewDiffBtn" title="Run an independent cross-vendor read-only review of the repo git diff">Review diff</button>
-      <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
-      <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
-
-
-      <span class="hint" id="modeHint"></span>
+    <div class="ws-tabs" role="tablist" aria-label="Workspace sections">
+      <button type="button" class="ws-tab" role="tab" id="wsTabControls" aria-selected="true" tabindex="0" data-ws-tab="controls">Controls</button>
+      <button type="button" class="ws-tab" role="tab" id="wsTabBoard" aria-selected="false" tabindex="-1" data-ws-tab="board">Board <span class="ws-tab-badge" id="boardTabBadge" hidden></span></button>
     </div>
-      <div class="sec chats-head">
-        <span>Recent threads</span>
-        <button class="mini" id="chatsSelectBtn" type="button" title="Select threads for batch delete">Select</button>
+    <div class="content">
+      <div class="ws-pane" id="workspaceControlsPane" role="tabpanel" aria-labelledby="wsTabControls">
+        <div class="workspace-intro"><span class="hint">Thread controls</span><button class="mini" id="workspaceModelsBtn">Models</button><button class="mini" id="setBtn" title="Settings">Settings</button></div>
+        <div class="sec">Conversation mode</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="mini" id="conversationModeBtn">Change mode</button><button class="mini" id="savePresetBtn" title="Save this thread's active agents, models, and leader as a reusable preset">Save as preset</button></div>
+        <div class="hint" id="conversationModeInfo"></div>
+        <div class="sec">Active agents</div>
+        <div id="freeOnlyHint" hidden><select id="freeModelSelect" aria-label="Choose OpenRouter free model"></select><button class="mini" id="freeOnly" hidden>Use this free model only</button></div>
+        <div class="lineup" id="lineup" aria-label="This thread's lineup"></div>
+        <details class="workspace-context"><summary class="sec">Thread context</summary>
+        <div class="brief" id="brief"><div class="wrap">
+  <div class="bl"><label for="goalIn">Goal</label><input id="goalIn" maxlength="1000" placeholder="What we're building or solving (sent with every turn)" enterkeyhint="done"><button id="goalSave">Save</button><button id="goalClear">Clear</button></div>
+</div></div>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" id="threadCliResume"> <span>Reuse CLI sessions (<code>--resume</code>)</span></label>
+        </details>
+
+        <div class="sec">Team actions</div>
+            <div class="actions">
+        <div class="split">
+          <button class="main" id="discussBtn" title="Let the AIs answer each other">Keep discussing</button>
+          <button class="arrow" id="discussArrow" title="How many rounds" aria-label="How many rounds" aria-haspopup="menu">▾</button>
+          <div class="menu" id="discussMenu" role="menu"></div>
+        </div>
+        <div class="split">
+          <button class="main" id="sumBtn" title="One AI sums up where the others agree and differ">Sum up</button>
+          <button class="arrow" id="sumArrow" title="Who sums up" aria-label="Who sums up" aria-haspopup="menu">▾</button>
+          <div class="menu" id="sumMenu" role="menu"></div>
+        </div>
+        <div class="split">
+          <button class="main" id="verifyBtn" title="Independently verify the latest AI reply">Verify</button>
+          <button class="arrow" id="verifyArrow" title="Choose verifier" aria-label="Choose verifier" aria-haspopup="menu">▾</button>
+          <div class="menu" id="verifyMenu" role="menu"></div>
+        </div>
+        <button class="ghost" id="reviewDiffBtn" title="Run an independent cross-vendor read-only review of the repo git diff">Review diff</button>
+        <button class="ghost" id="cmpBtn" title="Blind test: the question in the box goes to one AI at two settings">Blind test</button>
+        <button class="ghost" id="kidsBtn" title="Kids/school notes: Auto sends them only when your message mentions school topics">Kids notes: Auto</button>
+
+
+        <span class="hint" id="modeHint"></span>
       </div>
-      <div class="chats-bar" id="chatsBar" hidden>
-        <label class="switch"><input type="checkbox" id="chatsSelectAll"> <span>All</span></label>
-        <label class="switch" title="Also delete saved Antigravity (agy) CLI sessions linked to selected threads; Codex/Claude/Pi already run ephemerally"><input type="checkbox" id="chatsDelCli" checked> <span>Also delete CLI chats</span></label>
-        <button class="mini bad" id="chatsDelBtn" type="button" disabled>Delete (0)</button>
+        <details class="workspace-context" id="skillsSection">
+          <summary class="sec">Local skills <span class="hint" id="skillsCount"></span></summary>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+            <span class="hint">Invoke with <code>$skill-id</code> or matching triggers.</span>
+            <button type="button" class="mini" id="skillsRefreshBtn">Refresh</button>
+          </div>
+          <div id="skillsList" class="skills-list"><div class="hint">No local skills loaded.</div></div>
+        </details>
+        <div class="sec chats-head">
+          <span>Recent threads</span>
+          <button class="mini" id="chatsSelectBtn" type="button" title="Select threads for batch delete">Select</button>
+        </div>
+        <div class="chats-bar" id="chatsBar" hidden>
+          <label class="switch"><input type="checkbox" id="chatsSelectAll"> <span>All</span></label>
+          <label class="switch" title="Also delete saved Antigravity (agy) CLI sessions linked to selected threads; Codex/Claude/Pi already run ephemerally"><input type="checkbox" id="chatsDelCli" checked> <span>Also delete CLI chats</span></label>
+          <button class="mini bad" id="chatsDelBtn" type="button" disabled>Delete (0)</button>
+        </div>
+        <ul class="chats" id="chats"></ul>
       </div>
-      <ul class="chats" id="chats"></ul>
+      <div class="ws-pane" id="boardPane" role="tabpanel" aria-labelledby="wsTabBoard" hidden="until-found">
+        <div class="ws-pane-inner">
+          <div class="sec board-head" style="margin-top:4px">
+            <span>Task Board</span>
+            <span class="board-head-right">
+              <span class="board-pill" id="boardStatusPill" hidden></span>
+              <button type="button" class="mini" id="boardRefreshBtn">Refresh</button>
+            </span>
+          </div>
+          <div id="boardSummary" class="hint"></div>
+          <div id="boardQuestionWrap"></div>
+          <div id="boardTasksList" class="board-list"><div class="hint">No active team task board in this thread yet.</div></div>
+
+          <div class="sec board-head" style="margin-top:18px">
+            <span>Patch Artifacts</span>
+            <span class="board-head-right">
+              <span class="board-pill" id="patchesCountPill" hidden></span>
+              <button type="button" class="mini" id="patchesRefreshBtn">Refresh</button>
+            </span>
+          </div>
+          <div id="patchesList" class="patch-list"><div class="hint">No patches in this thread yet.</div></div>
+        </div>
+      </div>
     </div>
   </aside>
 </div>
@@ -458,7 +544,7 @@ footer .wrap{position:relative}
       <label class="switch" id="pkWebWrap"><input type="checkbox" id="pkWeb"> <span>Web search</span></label>
       <div class="field" id="pkDirWrap"><label for="pkDir">Folder the CLI agents can read (this thread)</label>
         <input type="text" id="pkDir" placeholder="blank = empty sandbox folder · e.g. ~/ai-groupchat">
-        <div class="desc">Read-only. Shared by every AI in CLI mode in this thread.</div></div>
+        <div class="desc" id="pkDirDesc">Read-only. Shared by every AI in CLI mode in this thread.</div></div>
       <div class="field"><label for="pkModel">Model / version</label><select id="pkModel"></select><div class="desc" id="pkModelDesc"></div></div>
       <div class="field" id="pkCustomWrap" style="display:none"><label for="pkCustom">Custom model id</label><input type="text" id="pkCustom" placeholder="exact id the CLI accepts"></div>
       <div class="field"><label for="pkEffort">Reasoning effort</label><select id="pkEffort"></select></div>
@@ -529,11 +615,25 @@ footer .wrap{position:relative}
       <div id="btStats" class="hint">No blind tests yet.</div>
 
       <div class="sec">Verification &amp; orchestration</div>
-      <label class="switch"><input type="checkbox" id="defFull"> <span>Default Full access on new threads &amp; presets</span></label>
+      <div class="field"><label for="defAccessMode">Default access mode (new threads &amp; presets)</label>
+        <select id="defAccessMode">
+          <option value="read_only" selected>Read-only (safest default)</option>
+          <option value="approve_writes">Approve writes (isolated worktree + patch cards)</option>
+          <option value="full">Full access (direct file edits &amp; shell commands)</option>
+        </select>
+        <div class="hint">Full access is never enabled implicitly. Approve writes stages changes in a worktree for review before applying.</div></div>
       <label class="switch"><input type="checkbox" id="defFullWeb"> <span>Default Full network (live web) on native CLIs</span></label>
       <label class="switch"><input type="checkbox" id="orchOn"> <span>Enable independent verification &amp; orchestration</span></label>
       <div class="field"><label for="verifyPolicy">Verification policy</label>
         <select id="verifyPolicy"><option value="manual" selected>Manual (Verify button only)</option><option value="auto">Auto (selective by risk/uncertainty)</option><option value="always">Always</option></select></div>
+      <div class="field"><label for="dispatchMode">Default dispatch mode</label>
+        <select id="dispatchMode">
+          <option value="all" selected>All active agents</option>
+          <option value="leader">Leader-directed dispatch</option>
+        </select>
+        <div class="hint">Leader-directed: only the Team Leader answers first and delegates via @mentions when peers are needed.</div></div>
+      <label class="switch"><input type="checkbox" id="cliResume"> <span>Reuse native CLI sessions (<code>--resume</code>, opt-in)</span></label>
+      <div class="hint" style="margin:2px 0 8px">Reuses CLI session IDs across turns in the same thread instead of stateless replay. Off by default.</div>
       <div id="expStats" class="hint">No verification runs yet.</div>
 
       <div class="sec">CLIs &amp; sign-in</div>
@@ -543,6 +643,9 @@ footer .wrap{position:relative}
       <button class="mini" id="scanModelsBtn">Discover models</button>
       <div class="hint">Executable detection only. Found does not mean authenticated or tested. Optional ACP reviewers require local opt-in.</div>
       <div id="agentInventory"></div>
+
+      <div class="sec">Local skills</div>
+      <div id="settingsSkillsSummary" class="hint">No local skills loaded.</div>
 
       <div class="sec">Thread export</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="mini" id="newBtn2">New thread</button><a class="mini" id="exportLink" href="#">Export this thread (.md)</a></div>
@@ -588,6 +691,7 @@ async function api(method, path, body){
   return d;
 }
 function lockScreen(){
+  closeEvents();
   document.body.innerHTML = '<div class="lock"><h2 style="color:var(--ink)">Open the link from the terminal</h2><p>This page needs the access link that <code>groupchat.py</code> printed when it started (it ends with <code>?t=…</code>).</p></div>';
 }
 
@@ -679,6 +783,14 @@ function addMsg(m){
     pill.textContent = (meta.thinking ? "Thinking" : "Steps") + (nSt ? " · " + nSt + " step" + (nSt === 1 ? "" : "s") : "");
     pill.onclick = () => { selectedTraceMsg = m; openActivity(); renderActivity(LAST_DRAFTS); };
     b.appendChild(pill);
+  }
+  const patchId = (meta && meta.patch_id) || m.patch_id;
+  if (patchId){
+    const pBadge = document.createElement("button"); pBadge.type = "button"; pBadge.className = "act-pill patch-msg-badge";
+    pBadge.dataset.openPatch = String(patchId);
+    pBadge.textContent = formatPatchBadgeText(String(patchId));
+    pBadge.onclick = () => openPatchCard(String(patchId));
+    b.appendChild(pBadge);
   }
   if (isUser && meta.queued){ const t=document.createElement("div"); t.style.cssText="font-size:11px;opacity:.65;margin-top:3px"; t.textContent="Sent mid-turn"; b.appendChild(t); }
   if (isUser && meta.blind_test){ const t=document.createElement("div"); t.style.cssText="font-size:11.5px;opacity:.7;margin-top:4px"; t.textContent="Blind test · " + (NAMES[meta.blind_test]||meta.blind_test); b.appendChild(t); }
@@ -950,6 +1062,9 @@ function setBusy(b){
   $("freeOnly").disabled = b || !!(PANEL && (PANEL.full || PANEL.conversation_mode === "team"));
   $("conversationModeBtn").disabled = b;
   for (const id of ["discussBtn","discussArrow","sumBtn","sumArrow","verifyBtn","verifyArrow","reviewDiffBtn","cmpBtn","newBtn"]) $(id).disabled = b;
+  for (const id of ["accessModeSelect","leaderSelect","threadDispatchMode","threadCliResume","boardAnswerSubmit"]){
+    if ($(id)) $(id).disabled = b;
+  }
   $("sendBtn").disabled = false;
   $("sendBtn").textContent = b ? "Queue" : "Send";
   $("sendBtn").title = b ? "Queue message to send right after the current AI finishes (keeps turn order)" : "Send message";
@@ -959,9 +1074,414 @@ function setBusy(b){
 }
 
 let lastPanelJson = "", lastQueuedSig = "", stateEtag = "";
+let TEAM_BOARD = null, PATCHES = [], SKILLS = [];
+let lastBoardJson = "", lastPatchesJson = "", lastBoardQuestionKey = "";
+let wsTab = "controls";
+let evtSrc = null, sseConnected = false, sseRetryTimer = null, sseRetryMs = 1000;
+let refreshDebounceTimer = null, refreshQueued = false;
+const SSE_HEARTBEAT_MS = 15000, SSE_MAX_RETRY_MS = 30000;
+
+function currentAccessMode(p){
+  if (!p) return "read_only";
+  if (p.access_mode === "approve_writes" || p.access_mode === "full" || p.access_mode === "read_only") return p.access_mode;
+  return p.full ? "full" : "read_only";
+}
+function safeStatusClass(s){
+  return String(s || "pending").toLowerCase().replace(/[^a-z0-9_-]/g, "") || "pending";
+}
+function formatPatchStatus(s){
+  const raw = String(s || "pending_approval");
+  return raw.replace(/_/g, " ");
+}
+function formatPatchBadgeText(patchId){
+  const p = PATCHES.find(x => x && x.id === patchId);
+  if (!p) return "Patch · " + String(patchId).slice(0, 12);
+  const nFiles = Number(p.files_changed != null ? p.files_changed : (Array.isArray(p.files) ? p.files.length : 0));
+  return "Patch · " + formatPatchStatus(p.status) + " · " + nFiles + " file" + (nFiles === 1 ? "" : "s") + " (+" + Number(p.insertions || 0) + " -" + Number(p.deletions || 0) + ")";
+}
+function syncMessagePatchBadges(){
+  for (const el of document.querySelectorAll("#list [data-open-patch]")){
+    el.textContent = formatPatchBadgeText(el.dataset.openPatch);
+  }
+}
+function syncBoardBadges(){
+  const hasQ = !!(TEAM_BOARD && TEAM_BOARD.pending_question && TEAM_BOARD.pending_question.question);
+  const activeTasks = (TEAM_BOARD && Array.isArray(TEAM_BOARD.tasks))
+    ? TEAM_BOARD.tasks.filter(t => t && (t.status === "running" || t.status === "waiting_user" || t.status === "pending")).length
+    : 0;
+  const pendingPatches = PATCHES.filter(p => p && (p.can_apply || p.status === "pending_approval")).length;
+  const badge = $("boardTabBadge");
+  if (badge){
+    const txt = hasQ ? "Ask" : (pendingPatches ? String(pendingPatches) : (activeTasks ? String(activeTasks) : ""));
+    badge.textContent = txt;
+    badge.hidden = !txt;
+  }
+  const wsBtn = $("workspaceBtn");
+  if (wsBtn) wsBtn.classList.toggle("has-attention", hasQ || pendingPatches > 0);
+}
+function setWorkspaceTab(name, focusTab){
+  wsTab = name === "board" ? "board" : "controls";
+  const isBoard = wsTab === "board";
+  const tCtrl = $("wsTabControls"), tBoard = $("wsTabBoard");
+  const pCtrl = $("workspaceControlsPane"), pBoard = $("boardPane");
+  if (!tCtrl || !tBoard || !pCtrl || !pBoard) return;
+  tCtrl.setAttribute("aria-selected", String(!isBoard));
+  tCtrl.tabIndex = isBoard ? -1 : 0;
+  tBoard.setAttribute("aria-selected", String(isBoard));
+  tBoard.tabIndex = isBoard ? 0 : -1;
+  if (isBoard){
+    pCtrl.setAttribute("hidden", "until-found");
+    pBoard.removeAttribute("hidden");
+    renderBoard();
+    renderPatches();
+  } else {
+    pBoard.setAttribute("hidden", "until-found");
+    pCtrl.removeAttribute("hidden");
+  }
+  if (focusTab) (isBoard ? tBoard : tCtrl).focus();
+}
+function renderBoard(){
+  const statusPill = $("boardStatusPill");
+  const summaryEl = $("boardSummary");
+  const qWrap = $("boardQuestionWrap");
+  const listEl = $("boardTasksList");
+  if (!listEl) return;
+  const board = TEAM_BOARD && typeof TEAM_BOARD === "object" ? TEAM_BOARD : null;
+  if (statusPill){
+    if (board && board.status){
+      const st = safeStatusClass(board.status);
+      statusPill.className = "board-pill status-" + st;
+      statusPill.textContent = String(board.status).replace(/_/g, " ");
+      statusPill.hidden = false;
+    } else {
+      statusPill.hidden = true;
+      statusPill.textContent = "";
+    }
+  }
+  if (summaryEl){
+    if (board && (board.task || board.error || board.calls)){
+      const parts = [];
+      if (board.task) parts.push("Task: " + esc(board.task));
+      if (board.calls != null) parts.push(Number(board.calls) + " calls" + (board.verified ? " · verified" : ""));
+      let html = parts.join(" · ");
+      if (board.error) html += '<div class="bad" style="margin-top:4px">' + esc(board.error) + '</div>';
+      summaryEl.innerHTML = html;
+    } else {
+      summaryEl.textContent = "";
+    }
+  }
+  const pq = board && board.pending_question && typeof board.pending_question === "object" && board.pending_question.question
+    ? board.pending_question : null;
+  const qKey = pq ? [pq.task_id || "", pq.agent || "", pq.question || ""].join("::") : "";
+  if (qWrap && qKey !== lastBoardQuestionKey){
+    lastBoardQuestionKey = qKey;
+    if (!pq){
+      qWrap.innerHTML = "";
+    } else {
+      const who = NAMES[pq.agent] || pq.agent || "Team";
+      qWrap.innerHTML =
+        '<form class="board-question" id="boardAnswerForm">' +
+          '<div class="board-card-top"><strong>Question from ' + esc(who) + '</strong>' +
+            (pq.task_id ? '<span class="board-id">' + esc(pq.task_id) + '</span>' : '') + '</div>' +
+          '<div class="board-question-q">' + esc(pq.question) + '</div>' +
+          '<textarea id="boardAnswerInput" rows="3" maxlength="4000" placeholder="Type your answer to resume the team…"></textarea>' +
+          '<div class="board-question-actions"><button type="submit" class="send" id="boardAnswerSubmit" style="height:36px"' + (busy ? ' disabled' : '') + '>Send answer</button></div>' +
+        '</form>';
+      const form = $("boardAnswerForm");
+      if (form){
+        form.onsubmit = async (ev) => {
+          ev.preventDefault();
+          const inp = $("boardAnswerInput"), sub = $("boardAnswerSubmit");
+          const ans = (inp && inp.value || "").trim();
+          if (!ans){ toast("Enter an answer first."); if (inp) inp.focus(); return; }
+          if (sub) sub.disabled = true;
+          try{
+            const res = await api("POST", "/api/team/board/answer", {task_id: pq.task_id || "", answer: ans});
+            if (res && res.board){
+              TEAM_BOARD = res.board;
+            }
+            if (TEAM_BOARD && TEAM_BOARD.pending_question && (TEAM_BOARD.pending_question.task_id || "") === (pq.task_id || "")){
+              TEAM_BOARD = Object.assign({}, TEAM_BOARD, {pending_question: null, status: "running"});
+            }
+            lastBoardJson = JSON.stringify(TEAM_BOARD);
+            notifyTurnStarted();
+            renderBoard();
+            toast("Answer sent — resuming team.");
+            kick();
+          }catch(err){
+            if (err.message !== "auth") toast(err.message);
+            if ($("boardAnswerSubmit")) $("boardAnswerSubmit").disabled = false;
+          }
+        };
+      }
+    }
+  }
+  const tasks = board && Array.isArray(board.tasks) ? board.tasks : [];
+  if (!tasks.length){
+    listEl.innerHTML = '<div class="hint">No active team task board in this thread yet. Run an Orchestrated workspace turn to view DAG progress.</div>';
+  } else {
+    listEl.innerHTML = tasks.map(t => {
+      if (!t || typeof t !== "object") return "";
+      const st = safeStatusClass(t.status || "pending");
+      const stLbl = String(t.status || "pending").replace(/_/g, " ");
+      const title = t.title || t.desc || t.id || "Task";
+      const desc = t.desc && t.desc !== title ? t.desc : "";
+      const agent = t.agent ? (NAMES[t.agent] || t.agent) : "unassigned";
+      const deps = Array.isArray(t.depends_on) ? t.depends_on.filter(Boolean) : [];
+      return '<div class="board-card">' +
+        '<div class="board-card-top">' +
+          '<span style="display:inline-flex;align-items:center;gap:6px">' +
+            '<span class="board-id">' + esc(t.id || "") + '</span>' +
+            '<span class="hint">' + esc(agent) + '</span>' +
+          '</span>' +
+          '<span class="task-status status-' + st + '">' + esc(stLbl) + '</span>' +
+        '</div>' +
+        '<div><strong>' + esc(title) + '</strong></div>' +
+        (desc ? '<div class="hint">' + esc(desc) + '</div>' : '') +
+        (deps.length ? '<div class="board-deps"><span>Depends on:</span>' + deps.map(d => '<span class="board-dep">' + esc(d) + '</span>').join("") + '</div>' : '') +
+        (t.question ? '<div class="hint"><strong>Q:</strong> ' + esc(t.question) + (t.answer ? '<br><strong>A:</strong> ' + esc(t.answer) : '') + '</div>' : '') +
+        (t.output ? '<details class="board-out"><summary>Output</summary><pre>' + esc(t.output) + '</pre></details>' : '') +
+      '</div>';
+    }).join("");
+  }
+  syncBoardBadges();
+}
+async function refreshBoard(){
+  try{
+    const d = await api("GET", "/api/team/board");
+    TEAM_BOARD = (d && d.board) || null;
+    lastBoardJson = JSON.stringify(TEAM_BOARD);
+    renderBoard();
+  }catch(e){ if (e.message !== "auth") toast(e.message); }
+}
+function renderPatches(){
+  const box = $("patchesList"), countPill = $("patchesCountPill");
+  if (!box) return;
+  const openDiffs = new Set([...box.querySelectorAll("details[data-patch-diff][open]")].map(d => d.dataset.patchDiff));
+  const list = Array.isArray(PATCHES) ? PATCHES.filter(p => p && typeof p === "object") : [];
+  const pendingCount = list.filter(p => p.can_apply || p.status === "pending_approval").length;
+  if (countPill){
+    if (list.length){
+      countPill.textContent = pendingCount ? (pendingCount + " pending") : (list.length + " total");
+      countPill.className = "board-pill" + (pendingCount ? " status-pending_approval" : "");
+      countPill.hidden = false;
+    } else {
+      countPill.hidden = true;
+      countPill.textContent = "";
+    }
+  }
+  if (!list.length){
+    box.innerHTML = '<div class="hint">No worktree patches in this thread yet. Choose Approve writes access mode to review agent edits before applying.</div>';
+    syncBoardBadges();
+    return;
+  }
+  const ordered = list.slice().reverse().sort((a, b) => {
+    const ap = (a.can_apply || a.status === "pending_approval") ? 1 : 0;
+    const bp = (b.can_apply || b.status === "pending_approval") ? 1 : 0;
+    return bp - ap;
+  });
+  box.innerHTML = ordered.map(p => {
+    const st = safeStatusClass(p.status || "pending_approval");
+    const stLbl = formatPatchStatus(p.status || "pending_approval");
+    const files = Array.isArray(p.files) ? p.files : [];
+    const nFiles = Number(p.files_changed != null ? p.files_changed : files.length);
+    const ins = Number(p.insertions || 0), del = Number(p.deletions || 0);
+    const agent = p.agent ? (NAMES[p.agent] || p.agent) : "";
+    const canAct = !!(p.can_apply || p.status === "pending_approval");
+    const sha = String(p.patch_sha256 || "");
+    const isOpen = openDiffs.has(String(p.id || ""));
+    const filesHtml = files.length
+      ? '<ul class="patch-files">' + files.slice(0, 12).map(f => {
+          const fpath = (f && typeof f === "object") ? (f.path || "") : String(f || "");
+          const fst = (f && typeof f === "object" && f.status) ? (esc(f.status) + " · ") : "";
+          return '<li>' + fst + '<code>' + esc(fpath) + '</code></li>';
+        }).join("") + (files.length > 12 ? '<li>…and ' + (files.length - 12) + ' more</li>' : '') + '</ul>'
+      : '';
+    return '<div class="patch-card" data-patch-id="' + esc(p.id || "") + '">' +
+      '<div class="patch-card-top">' +
+        '<strong>' + esc(p.summary || ("Patch " + (p.id || ""))) + '</strong>' +
+        '<span class="patch-status status-' + st + '">' + esc(stLbl) + '</span>' +
+      '</div>' +
+      '<div class="patch-meta">' +
+        (agent ? '<span>' + esc(agent) + '</span>' : '') +
+        '<span>' + nFiles + ' file' + (nFiles === 1 ? '' : 's') + '</span>' +
+        '<span class="patch-ins">+' + ins + '</span><span class="patch-del">-' + del + '</span>' +
+        (sha ? '<code title="SHA-256: ' + esc(sha) + '">#' + esc(sha.slice(0, 10)) + '</code>' : '') +
+      '</div>' +
+      filesHtml +
+      '<details class="patch-diff" data-patch-diff="' + esc(p.id || "") + '"' + (isOpen ? ' open' : '') + '>' +
+        '<summary>Diff preview</summary>' +
+        '<pre class="patch-pre"><code>' + esc(p.diff_preview || "(no diff preview)") + '</code></pre>' +
+      '</details>' +
+      (p.error ? '<div class="bad hint">' + esc(p.error) + '</div>' : '') +
+      (canAct
+        ? '<div class="patch-actions">' +
+            '<button type="button" class="mini patch-apply" data-patch-apply="' + esc(p.id || "") + '" data-patch-sha="' + esc(sha) + '">Approve &amp; Apply</button>' +
+            '<button type="button" class="mini bad patch-reject" data-patch-reject="' + esc(p.id || "") + '">Reject</button>' +
+          '</div>'
+        : '') +
+    '</div>';
+  }).join("");
+  syncBoardBadges();
+}
+async function refreshPatches(){
+  try{
+    const d = await api("GET", "/api/patches");
+    PATCHES = Array.isArray(d && d.patches) ? d.patches : [];
+    lastPatchesJson = JSON.stringify(PATCHES);
+    renderPatches();
+    syncMessagePatchBadges();
+  }catch(e){ if (e.message !== "auth") toast(e.message); }
+}
+function upsertPatch(updated){
+  if (!updated || !updated.id) return;
+  const idx = PATCHES.findIndex(p => p && p.id === updated.id);
+  if (idx >= 0) PATCHES[idx] = updated; else PATCHES.push(updated);
+  lastPatchesJson = JSON.stringify(PATCHES);
+  renderPatches();
+  syncMessagePatchBadges();
+}
+async function applyPatch(patchId, expectedSha, cardEl){
+  const btns = cardEl ? Array.from(cardEl.querySelectorAll("button")) : [];
+  btns.forEach(b => b.disabled = true);
+  try{
+    const res = await api("POST", "/api/patches/apply", {patch_id: patchId, expected_sha256: expectedSha || ""});
+    if (res && res.patch) upsertPatch(res.patch);
+    toast("Patch applied.");
+    kick();
+  }catch(e){
+    if (e.message !== "auth") toast(e.message);
+    btns.forEach(b => b.disabled = false);
+  }
+}
+async function rejectPatch(patchId, cardEl){
+  const btns = cardEl ? Array.from(cardEl.querySelectorAll("button")) : [];
+  btns.forEach(b => b.disabled = true);
+  try{
+    const res = await api("POST", "/api/patches/reject", {patch_id: patchId});
+    if (res && res.patch) upsertPatch(res.patch);
+    toast("Patch rejected.");
+    kick();
+  }catch(e){
+    if (e.message !== "auth") toast(e.message);
+    btns.forEach(b => b.disabled = false);
+  }
+}
+async function openPatchCard(patchId){
+  openWorkspace();
+  setWorkspaceTab("board");
+  if (!PATCHES.some(p => p && p.id === patchId)) await refreshPatches();
+  const card = document.querySelector('#patchesList [data-patch-id="' + CSS.escape(String(patchId)) + '"]');
+  if (card){
+    card.scrollIntoView({block: "center"});
+    card.classList.add("flash");
+    setTimeout(() => card.classList.remove("flash"), 2400);
+  }
+}
+function renderSkills(){
+  const countEl = $("skillsCount"), listEl = $("skillsList"), setSum = $("settingsSkillsSummary");
+  const list = Array.isArray(SKILLS) ? SKILLS : [];
+  if (countEl) countEl.textContent = list.length ? "(" + list.length + ")" : "";
+  if (setSum){
+    setSum.textContent = list.length
+      ? list.length + " local skill" + (list.length === 1 ? "" : "s") + " loaded: " + list.map(s => "$" + (s.id || s.name)).join(", ")
+      : "No local skills loaded. Add Markdown files under ~/.ai-groupchat/skills/.";
+  }
+  if (!listEl) return;
+  if (!list.length){
+    listEl.innerHTML = '<div class="hint">No local skills loaded yet.</div>';
+    return;
+  }
+  listEl.innerHTML = list.map(s => {
+    const triggers = Array.isArray(s.triggers) ? s.triggers.filter(Boolean) : [];
+    return '<div class="skill-item">' +
+      '<div class="board-card-top"><strong>' + esc(s.name || s.id || "Skill") + '</strong><code>$' + esc(s.id || "") + '</code></div>' +
+      (s.description ? '<div class="hint">' + esc(s.description) + '</div>' : '') +
+      '<div class="hint">' +
+        (triggers.length ? 'Triggers: ' + triggers.map(tr => esc(tr)).join(", ") + ' · ' : '') +
+        esc(fmtSize(s.size_bytes || 0)) +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+async function loadSkills(){
+  try{
+    const d = await api("GET", "/api/skills");
+    SKILLS = Array.isArray(d && d.skills) ? d.skills : [];
+    renderSkills();
+  }catch(e){}
+}
+
+/* ---------- SSE live events + safety-heartbeat polling ---------- */
+function nextPollDelay(streaming, isBusy){
+  if (sseConnected) return SSE_HEARTBEAT_MS;
+  return streaming ? 400 : isBusy ? 700 : 2500;
+}
+function schedulePoll(ms){
+  clearTimeout(pollTimer);
+  if (!document.hidden) pollTimer = setTimeout(poll, ms);
+}
+function refresh(){
+  if (document.hidden) return;
+  stateEtag = "";
+  if (polling){ refreshQueued = true; return; }
+  clearTimeout(pollTimer);
+  poll();
+}
+function scheduleRefresh(delayMs){
+  if (document.hidden) return;
+  clearTimeout(refreshDebounceTimer);
+  refreshDebounceTimer = setTimeout(()=>{ refreshDebounceTimer = null; refresh(); }, delayMs == null ? 80 : delayMs);
+}
+function closeEvents(){
+  clearTimeout(sseRetryTimer); sseRetryTimer = null;
+  clearTimeout(refreshDebounceTimer); refreshDebounceTimer = null;
+  if (evtSrc){
+    try{ evtSrc.close(); }catch(e){}
+    evtSrc = null;
+  }
+  sseConnected = false;
+}
+function connectEvents(){
+  if (typeof EventSource === "undefined" || !TOKEN || document.hidden) return;
+  if (evtSrc && evtSrc.readyState !== 2) return;
+  clearTimeout(sseRetryTimer); sseRetryTimer = null;
+  try{
+    const es = new EventSource("/api/events?t=" + encodeURIComponent(TOKEN));
+    evtSrc = es;
+    const onLiveEvent = (ev) => {
+      sseConnected = true;
+      sseRetryMs = 1000;
+      const fast = ev && (ev.type === "done" || ev.type === "board" || ev.type === "patch");
+      scheduleRefresh(fast ? 40 : 100);
+    };
+    es.onopen = () => { sseConnected = true; sseRetryMs = 1000; };
+    es.addEventListener("ready", () => { sseConnected = true; sseRetryMs = 1000; });
+    for (const evType of ["state", "board", "patch", "activity", "done"]){
+      es.addEventListener(evType, onLiveEvent);
+    }
+    es.onmessage = onLiveEvent;
+    es.onerror = () => {
+      if (evtSrc === es){
+        try{ es.close(); }catch(e){}
+        evtSrc = null;
+      }
+      sseConnected = false;
+      if (!document.hidden && !polling) schedulePoll(busy ? 700 : 2500);
+      const wait = sseRetryMs;
+      sseRetryMs = Math.min(sseRetryMs * 2, SSE_MAX_RETRY_MS);
+      clearTimeout(sseRetryTimer);
+      if (!document.hidden && TOKEN) sseRetryTimer = setTimeout(connectEvents, wait);
+    };
+  }catch(e){
+    sseConnected = false;
+  }
+}
+
 async function poll(){
   if (polling || document.hidden) return;
   polling = true; clearTimeout(pollTimer);
+  let nextDelay = null, recursed = false;
   try{
     const headers = {"X-Token": TOKEN};
     if (stateEtag) headers["If-None-Match"] = stateEtag;
@@ -969,21 +1489,39 @@ async function poll(){
     if (r.status === 401){ lockScreen(); throw new Error("auth"); }
     if (r.status === 304){
       const streaming = Object.keys(LAST_DRAFTS || {}).length > 0;
-      if (!document.hidden) pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : busy ? 700 : 2500); else polling = false;
+      nextDelay = nextPollDelay(streaming, busy);
       return;
     }
     let s = {}; try{ s = await r.json(); }catch(e){}
     if (!r.ok) throw new Error(s.error || ("HTTP " + r.status));
-    stateEtag = r.headers.get("ETag") || "";
-    if (s.chat_id !== chatId){ chatId = s.chat_id; since = 0; REV = null; VERIFIABLE_SEQS = []; selectedTraceMsg = null; LAST_DRAFTS = {}; $("list").innerHTML = ""; polling = false; return poll(); }
+    if (s.chat_id !== chatId){
+      chatId = s.chat_id; since = 0; REV = null; VERIFIABLE_SEQS = []; selectedTraceMsg = null; LAST_DRAFTS = {};
+      TEAM_BOARD = null; PATCHES = []; lastBoardJson = ""; lastPatchesJson = ""; lastBoardQuestionKey = "";
+      if ($("boardQuestionWrap")) $("boardQuestionWrap").innerHTML = "";
+      $("list").innerHTML = "";
+      stateEtag = "";
+      recursed = true; polling = false;
+      return poll();
+    }
     if (REV !== null && s.rev !== REV){      // a message changed in place (retry, vote): redraw, keep the scroll position
       const keep = $("main").scrollTop;
-      REV = s.rev; since = 0; VERIFIABLE_SEQS = []; $("list").innerHTML = ""; polling = false;
+      REV = s.rev; since = 0; VERIFIABLE_SEQS = []; $("list").innerHTML = "";
+      stateEtag = "";
+      recursed = true; polling = false;
       await poll(); $("main").scrollTop = keep; return;
     }
+    stateEtag = r.headers.get("ETag") || "";
     REV = s.rev;
     const stick = nearBottom();
     if (since === 0 && !s.messages.length) showEmpty();
+    if ("team_board" in s){
+      const bj = JSON.stringify(s.team_board || null);
+      if (bj !== lastBoardJson){ lastBoardJson = bj; TEAM_BOARD = s.team_board || null; renderBoard(); }
+    }
+    if (Array.isArray(s.patches)){
+      const pj2 = JSON.stringify(s.patches);
+      if (pj2 !== lastPatchesJson){ lastPatchesJson = pj2; PATCHES = s.patches; renderPatches(); syncMessagePatchBadges(); }
+    }
     for (const m of s.messages) addMsg(m);
     since = s.seq;
     $("title").firstChild.nodeValue = s.title || "AI Group Chat";
@@ -997,15 +1535,23 @@ async function poll(){
       if (el){ JUMP = null; el.scrollIntoView({block:"center"}); el.classList.add("flash"); setTimeout(()=>el.classList.remove("flash"), 3200); }
     }
     const streaming = Object.keys(s.drafts || {}).length > 0;
-    if (!document.hidden) pollTimer = setTimeout(()=>{ polling=false; poll(); }, streaming ? 400 : s.busy ? 700 : 2500); else polling = false;
+    nextDelay = nextPollDelay(streaming, s.busy);
   }catch(e){
-    if (e.message !== "auth") pollTimer = setTimeout(()=>{ polling=false; poll(); }, 3000);
-    return;
+    if (e.message !== "auth") nextDelay = 3000;
+  }finally{
+    if (!recursed){
+      polling = false;
+      if (refreshQueued && !document.hidden){
+        refreshQueued = false;
+        schedulePoll(20);
+      } else if (nextDelay !== null && !document.hidden){
+        schedulePoll(nextDelay);
+      }
+    }
   }
-  polling = false;
 }
 function notifyTurnStarted(){ if (window.AIGCApp){ try{ AIGCApp.turnStarted(); }catch(e){} } }
-function kick(){ stateEtag = ""; clearTimeout(pollTimer); polling = false; poll(); }
+function kick(){ clearTimeout(refreshDebounceTimer); refreshDebounceTimer = null; refresh(); }
 
 /* ---------- lineup (per thread) ---------- */
 function modelLabel(aid, id){
@@ -1049,18 +1595,39 @@ function renderLineup(){
     seg.appendChild(b);
   }
   box.appendChild(seg);
-  const fa = document.createElement("button"); fa.className = "fullbtn" + (PANEL.full ? " on" : "");
-  fa.textContent = PANEL.full ? "Full access" : "Read-only";
-  fa.title = "Full access lets native AIs run commands and edit files. ACP agents must be switched off first.";
-  fa.onclick = ()=>{ if (!PANEL.full && PANEL.order.some(a=>/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled)){ toast("Switch off ACP agents before enabling Full access."); return; } if (!PANEL.full && !confirm("Give all three AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")) return; setPanel({full: !PANEL.full}); };
-  fa.disabled = busy;
-  box.appendChild(fa);
   const addSeatBtn = document.createElement("button"); addSeatBtn.className = "mini"; addSeatBtn.id = "addSeatBtn";
   addSeatBtn.textContent = "+ Add CLI seat"; addSeatBtn.disabled = busy;
   addSeatBtn.onclick = ()=>openAddSeatDialog();
   box.appendChild(addSeatBtn);
-  const leadRow = document.createElement("div"); leadRow.className = "field"; leadRow.style.margin = "6px 0";
-  leadRow.innerHTML = '<label>Leader (AionUI-style)</label><select id="leaderSelect"></select>';
+  const curAccess = currentAccessMode(PANEL);
+  const accRow = document.createElement("div"); accRow.className = "field";
+  accRow.innerHTML = '<label for="accessModeSelect">Access mode</label><select id="accessModeSelect" class="access-select' + (curAccess === "full" ? " full-on" : curAccess === "approve_writes" ? " approve-on" : "") + '"><option value="read_only">Read-only</option><option value="approve_writes">Approve writes (worktree)</option><option value="full">Full access</option></select>';
+  const accSel = accRow.querySelector("#accessModeSelect");
+  accSel.value = curAccess;
+  accSel.disabled = busy;
+  accSel.title = "Read-only blocks edits. Approve writes stages changes in an isolated worktree as Patch cards. Full access runs commands and edits files directly.";
+  accSel.onchange = ()=>{
+    const next = accSel.value;
+    if (next === "full"){
+      if (PANEL.order.some(a=>/^(?:acp|rpc)-/.test(a) && PANEL.agents[a].enabled)){
+        toast("Switch off ACP agents before enabling Full access.");
+        accSel.value = curAccess;
+        return;
+      }
+      if (!confirm("Give all native AIs full access in this thread? On every turn (one AI or several) they can run commands and edit files on this device without asking. Web search starts off; enable it per AI if needed. Full access is not a network sandbox.")){
+        accSel.value = curAccess;
+        return;
+      }
+      setPanel({access_mode: "full", full: true});
+    } else if (next === "approve_writes"){
+      setPanel({access_mode: "approve_writes", full: false});
+    } else {
+      setPanel({access_mode: "read_only", full: false});
+    }
+  };
+  box.appendChild(accRow);
+  const leadRow = document.createElement("div"); leadRow.className = "field";
+  leadRow.innerHTML = '<label for="leaderSelect">Leader (AionUI-style)</label><select id="leaderSelect"></select>';
   const leadSel = leadRow.querySelector("#leaderSelect");
   const optNone = document.createElement("option"); optNone.value = ""; optNone.textContent = "None (equal group)"; leadSel.appendChild(optNone);
   for (const a of PANEL.order.filter(id=>PANEL.agents[id].enabled)){
@@ -1071,6 +1638,19 @@ function renderLineup(){
   leadSel.disabled = busy;
   leadSel.onchange = ()=>setPanel({leader: leadSel.value});
   box.appendChild(leadRow);
+  const dmRow = document.createElement("div"); dmRow.className = "field";
+  const defDmLbl = (CFG && CFG.dispatch_mode === "leader") ? "Leader-directed" : "All active";
+  dmRow.innerHTML = '<label for="threadDispatchMode">Dispatch mode</label><select id="threadDispatchMode"><option value="">Default (' + esc(defDmLbl) + ')</option><option value="all">All active agents</option><option value="leader">Leader-directed dispatch</option></select>';
+  const dmSel = dmRow.querySelector("#threadDispatchMode");
+  dmSel.value = (PANEL.dispatch_mode === "all" || PANEL.dispatch_mode === "leader") ? PANEL.dispatch_mode : "";
+  dmSel.disabled = busy;
+  dmSel.onchange = ()=>setPanel({dispatch_mode: dmSel.value});
+  box.appendChild(dmRow);
+  if ($("threadCliResume")){
+    const effResume = (PANEL.cli_resume !== undefined && PANEL.cli_resume !== null) ? !!PANEL.cli_resume : !!(CFG && CFG.cli_resume);
+    $("threadCliResume").checked = effResume;
+    $("threadCliResume").disabled = busy;
+  }
   const groups = new Map();
   function destination(a){
     const profile=((CFG&&CFG.agent_inventory)||[]).find(x=>x.id===a);
@@ -1131,7 +1711,7 @@ if ($("goalIn")){
 }
 async function setPanel(patch){
   try{ const d = await api("POST", "/api/panel", patch); PANEL = d.panel; renderLineup(); if (pickAid) renderPicker(); }
-  catch(e){ if (e.message!=="auth") toast(e.message); }
+  catch(e){ if (e.message!=="auth") toast(e.message); renderLineup(); if (pickAid) renderPicker(); }
 }
 async function loadModels(force){
   try{
@@ -1158,6 +1738,7 @@ function effortsFor(aid, modelId){
 function renderPicker(){
   const a = pickAid; if (!a || !PANEL) return;
   const s = PANEL.agents[a], base = baseCli(a), acp = /^(?:acp|rpc)-/.test(a), cat = acp ? {models:[{id:s.model,label:s.model,description:"Pinned by local agent registry"}],efforts:[],source:"local registry"} : (MODELS[a] || MODELS[base] || {models:[], efforts:[]});
+  const accMode = currentAccessMode(PANEL);
   $("pkAv").className = "av " + a; $("pkAv").textContent = INIT[a];
   $("pkTitle").textContent = NAMES[a] + " in this thread";
   $("pkOn").checked = !!s.enabled;
@@ -1171,7 +1752,14 @@ function renderPicker(){
   $("pkOn").disabled = acp && PANEL.full;
   $("pkWebWrap").style.display = acp || ((base || a) === "gemini" && !PANEL.full) ? "none" : "";
   $("pkWeb").checked = PANEL.full ? s.full_web === true : s.web !== false;
-  $("pkDirWrap").style.display = s.mode === "cli" ? "" : "none";
+  $("pkDirWrap").style.display = (!acp && (s.mode === "cli" || accMode === "approve_writes" || accMode === "full")) ? "" : "none";
+  if ($("pkDirDesc")){
+    $("pkDirDesc").textContent = accMode === "full"
+      ? "Full access active in this folder. Shared by every native AI in this thread."
+      : accMode === "approve_writes"
+        ? "Approve-writes active: edits run in an isolated worktree and appear as Patch cards before touching this folder."
+        : "Read-only. Shared by every AI in CLI mode in this thread.";
+  }
   if (document.activeElement !== $("pkDir")) $("pkDir").value = PANEL.workdir || "";
   const models = cat.models || [];
   const known = models.some(m => m.id === s.model);
@@ -1673,7 +2261,8 @@ async function decideMemProposal(id, action, text){
 function openWorkspace(){
   closeMenus(); $("workspaceRoot").inert = false; $("workspaceRoot").setAttribute("aria-hidden","false");
   $("workspaceRoot").classList.add("open"); document.body.classList.add("workspace-open");
-  $("workspaceBtn").setAttribute("aria-expanded","true"); loadChats();
+  $("workspaceBtn").setAttribute("aria-expanded","true"); loadChats(); loadSkills();
+  if (wsTab === "board"){ refreshBoard(); refreshPatches(); }
 }
 function closeWorkspace(){
   closeMenus(); $("workspaceRoot").classList.remove("open"); document.body.classList.remove("workspace-open");
@@ -1681,7 +2270,7 @@ function closeWorkspace(){
   $("workspaceRoot").inert = true; $("workspaceRoot").setAttribute("aria-hidden","true");
   $("workspaceBtn").setAttribute("aria-expanded","false");
 }
-function openSheet(){ closeWorkspace(); closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); }
+function openSheet(){ closeWorkspace(); closeMenus(); $("sheetRoot").classList.add("open"); renderSettings(); loadMemory(); loadMemProposals(); loadBlindStats(); loadExperienceStats(); loadSkills(); }
 function closeSheet(){ $("sheetRoot").classList.remove("open"); }
 /* Android Back: the app calls WebView.goBack() when there is history, so an open overlay pushes one entry and
    Back (popstate) closes the top overlay instead of leaving the app. Closing it any other way pops the entry. */
@@ -1783,10 +2372,16 @@ function renderSettings(){
   $("memoAgent").value = CFG.memo_agent || "claude";
   $("memoModel").value = CFG.memo_model || "";
   $("memoModel").disabled = (CFG.memo_agent || "claude") === "off";
-  $("defFull").checked = CFG.default_full === true;
+  const defAccess = (CFG.access_mode === "approve_writes" || CFG.access_mode === "full" || CFG.access_mode === "read_only")
+    ? CFG.access_mode
+    : (CFG.default_full === true ? "full" : "read_only");
+  if ($("defAccessMode")) $("defAccessMode").value = defAccess;
   $("defFullWeb").checked = CFG.default_full_web === true;
   $("orchOn").checked = CFG.orchestration_enabled !== false;
   $("verifyPolicy").value = CFG.verify_policy || "manual";
+  if ($("dispatchMode")) $("dispatchMode").value = CFG.dispatch_mode === "leader" ? "leader" : "all";
+  if ($("cliResume")) $("cliResume").checked = CFG.cli_resume === true;
+  renderSkills();
   $("ver").textContent = "v" + CFG.version;
   $("exportLink").href = "/api/export?t=" + encodeURIComponent(TOKEN);
   const inventory = $("agentInventory");
@@ -1832,7 +2427,7 @@ function renderSettings(){
 }
 async function saveCfg(patch){
   try{ CFG = await api("POST", "/api/config", patch); renderSettings(); renderLineup(); renderDiscuss(); renderSum(); }
-  catch(e){ if (e.message!=="auth") toast(e.message); }
+  catch(e){ if (e.message!=="auth") toast(e.message); if (CFG) renderSettings(); }
 }
 async function checkHealth(){
   try{ await api("POST", "/api/health", {}); }catch(e){ return; }
@@ -2218,10 +2813,57 @@ async function init(){
   $("dlgClose").onclick = closeDlg; $("dlgScrim").onclick = closeDlg;
   $("memoAgent").onchange = e=>saveCfg({memo_agent: e.target.value});
   $("memoModel").onchange = e=>saveCfg({memo_model: e.target.value.trim()});
-  $("defFull").onchange = e=>saveCfg({default_full: e.target.checked}).then(kick);
+  if ($("defAccessMode")){
+    $("defAccessMode").onchange = e=>{
+      const val = e.target.value;
+      const prev = (CFG.access_mode === "approve_writes" || CFG.access_mode === "full" || CFG.access_mode === "read_only")
+        ? CFG.access_mode : (CFG.default_full === true ? "full" : "read_only");
+      if (val === "full" && prev !== "full" && !confirm("Make Full access the default for new threads and presets? Native AIs will be able to edit files and run commands without asking.")){
+        e.target.value = prev;
+        return;
+      }
+      saveCfg({access_mode: val, default_full: val === "full"}).then(kick);
+    };
+  }
   $("defFullWeb").onchange = e=>saveCfg({default_full_web: e.target.checked}).then(kick);
   $("orchOn").onchange = e=>saveCfg({orchestration_enabled: e.target.checked});
   $("verifyPolicy").onchange = e=>saveCfg({verify_policy: e.target.value});
+  if ($("dispatchMode")) $("dispatchMode").onchange = e=>saveCfg({dispatch_mode: e.target.value});
+  if ($("cliResume")) $("cliResume").onchange = e=>saveCfg({cli_resume: e.target.checked});
+  if ($("threadCliResume")) $("threadCliResume").onchange = e=>setPanel({cli_resume: e.target.checked});
+  if ($("wsTabControls")) $("wsTabControls").onclick = ()=>setWorkspaceTab("controls");
+  if ($("wsTabBoard")) $("wsTabBoard").onclick = ()=>{ setWorkspaceTab("board"); refreshBoard(); refreshPatches(); };
+  const wsTabList = document.querySelector("#workspaceRoot .ws-tabs");
+  if (wsTabList){
+    wsTabList.addEventListener("keydown", e=>{
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End"){
+        e.preventDefault();
+        const next = (e.key === "Home") ? "controls" : (e.key === "End") ? "board" : (wsTab === "controls" ? "board" : "controls");
+        setWorkspaceTab(next, true);
+        if (next === "board"){ refreshBoard(); refreshPatches(); }
+      }
+    });
+  }
+  if ($("workspaceControlsPane")) $("workspaceControlsPane").addEventListener("beforematch", ()=>setWorkspaceTab("controls"));
+  if ($("boardPane")) $("boardPane").addEventListener("beforematch", ()=>setWorkspaceTab("board"));
+  if ($("boardRefreshBtn")) $("boardRefreshBtn").onclick = refreshBoard;
+  if ($("patchesRefreshBtn")) $("patchesRefreshBtn").onclick = refreshPatches;
+  if ($("skillsRefreshBtn")) $("skillsRefreshBtn").onclick = loadSkills;
+  if ($("patchesList")){
+    $("patchesList").addEventListener("click", e=>{
+      const applyBtn = e.target.closest && e.target.closest("[data-patch-apply]");
+      if (applyBtn){
+        const card = applyBtn.closest(".patch-card");
+        applyPatch(applyBtn.dataset.patchApply, applyBtn.dataset.patchSha || "", card);
+        return;
+      }
+      const rejBtn = e.target.closest && e.target.closest("[data-patch-reject]");
+      if (rejBtn){
+        const card = rejBtn.closest(".patch-card");
+        rejectPatch(rejBtn.dataset.patchReject, card);
+      }
+    });
+  }
   renderDiscuss(); renderSum(); renderVerifyMenu();
   $("skipBtn").onclick = async ()=>{ try{ await api("POST","/api/skip",{}); toast("Skipping current AI…"); kick(); }catch(e){} };
   $("stopBtn").onclick = async ()=>{ try{ await api("POST","/api/stop",{}); kick(); }catch(e){} };
@@ -2277,7 +2919,11 @@ if($("savePresetBtn"))$("savePresetBtn").onclick=()=>{
   const move = dir=>{ const o = PANEL.order.slice(); const i = o.indexOf(pickAid), j = i+dir; if (j<0||j>=o.length) return; [o[i],o[j]]=[o[j],o[i]]; setPanel({order:o}); };
   $("pkUp").onclick = ()=>move(-1); $("pkDown").onclick = ()=>move(1);
   $("pkRefresh").onclick = ()=>{ $("pkSrc").textContent = "refreshing…"; loadModels(true); };
-  document.addEventListener("visibilitychange", ()=>{ if (!document.hidden) kick(); else clearTimeout(pollTimer); });
+  document.addEventListener("visibilitychange", ()=>{
+    if (!document.hidden){ connectEvents(); kick(); }
+    else { clearTimeout(pollTimer); closeEvents(); }
+  });
+  window.addEventListener("beforeunload", closeEvents);
   $("typing").addEventListener("click", async e=>{
     const sk = e.target.closest && e.target.closest("[data-skip-aid]");
     if (sk){ try{ await api("POST","/api/skip",{aid:sk.dataset.skipAid}); toast("Skipping "+(NAMES[sk.dataset.skipAid]||sk.dataset.skipAid)+"…"); kick(); }catch(err){} return; }
@@ -2333,6 +2979,7 @@ if($("savePresetBtn"))$("savePresetBtn").onclick=()=>{
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover)").matches){ e.preventDefault(); send(); }
   });
   poll();
+  connectEvents();
   loadModels(false);
   if (CFG.health_busy || !Object.keys(CFG.health||{}).length) checkHealth();
 }

@@ -159,6 +159,8 @@ class Chat:
         self.memo = {}    # {"upto": seq, "text": ...}: summary of older messages that no longer fit the history
         self.goal = ""      # what we are building or solving right now (sent with every turn, outside the history cap)
         self.steering = ""  # how the AIs should behave or coordinate right now (optional)
+        self.team_board = None  # optional serialized team DAG board dict
+        self.patches = []       # list of serialized PatchArtifact dicts
 
     def find(self, seq):
         for m in self.messages:
@@ -211,6 +213,8 @@ class Chat:
             "steering": self.steering,
             "panel": self.panel,
             "messages": self.messages,
+            "team_board": self.team_board if isinstance(self.team_board, dict) else None,
+            "patches": list(self.patches) if isinstance(self.patches, list) else [],
         }
         config.atomic_write_json(self.path, payload)
         try:
@@ -255,6 +259,10 @@ class Chat:
             c.memo = d.get("memo") if isinstance(d.get("memo"), dict) else {}
             c.goal = config.clean_brief(d.get("goal"))
             c.steering = config.clean_brief(d.get("steering"))
+            raw_board = d.get("team_board")
+            c.team_board = raw_board if isinstance(raw_board, dict) else None
+            raw_patches = d.get("patches")
+            c.patches = [dict(item) for item in raw_patches if isinstance(item, dict)] if isinstance(raw_patches, list) else []
         except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
             # Preserve the exact bytes before removing the corrupt active entry.
             config.preserve_corrupt(p, raw)

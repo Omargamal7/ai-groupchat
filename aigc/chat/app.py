@@ -1,10 +1,12 @@
 """Group chat application state, turn orchestration, retries, blind tests, and memos."""
 
 import copy
+import hmac
 import inspect
 import json
 import math
 import os
+import queue
 import random
 import re
 import subprocess
@@ -18,14 +20,16 @@ from aigc import config
 from aigc.adapters import catalog
 from aigc.adapters.registry import AgentRegistry
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
-from aigc.chat.team import clean_team, validate_team, run_team
+from aigc.chat.team import clean_team, resume_team_board, run_team, validate_team
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
-from aigc.execution.workspaces import diff_snapshots, files_note, snapshot_dir
+from aigc.execution.workspaces import WorktreeError, WorktreeManager, diff_snapshots, files_note, snapshot_dir
+from aigc.intelligence.skills import format_active_skills, list_skills, match_skills
 from aigc.storage.blindtests import setting_label
 from aigc.storage.chats import Chat, delete_chat, extract_chat_artifacts, list_chats
 from aigc.storage.uploads import chat_upload_dir, extract_pdf_text, sniff
 
 _DISPATCH_MODES = ("all", "leader")
+_ACCESS_MODES = ("read_only", "approve_writes", "full")
 _OPT_MENTION_RE = re.compile(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", re.I)
 _DELEGATE_LINE_RE = re.compile(r"(?:^|\[\s*)delegate(?:\s+to)?\s*:\s*([^\n\]]+)", re.I | re.M)
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -175,12 +179,20 @@ class Draft:
         self.app, self.aid, self.text = app, aid, ""
         self.thinking = ""
         self.steps = []
+        self._last_emit = 0.0
 
     def _set(self, **kw):
+        updated = False
         with self.app.state_lock:
             d = self.app.drafts.get(self.aid)
             if d is not None:
                 d.update(kw)
+                updated = True
+        if updated:
+            now = time.monotonic()
+            if "status" in kw or "steps" in kw or (now - self._last_emit) >= 0.15:
+                self._last_emit = now
+                self.app.publish_event("activity", {"aid": self.aid, "status": kw.get("status", "")})
 
     def append(self, t):
         self.text += t
@@ -231,14 +243,30 @@ class App:
             out["dispatch_mode"] = saved["dispatch_mode"]
         if "cli_resume" in saved:
             out["cli_resume"] = bool(saved["cli_resume"])
+        if saved.get("access_mode") in _ACCESS_MODES:
+            out["access_mode"] = saved["access_mode"]
         return out
 
     @staticmethod
+    def _copy_panel_extras(dst: Any, src: Any) -> Any:
+        """Preserve extra panel keys stripped by config.clean_panel (dispatch_mode, cli_resume, access_mode)."""
+        if not isinstance(dst, dict) or not isinstance(src, dict):
+            return dst
+        if src.get("dispatch_mode") in _DISPATCH_MODES:
+            dst["dispatch_mode"] = src["dispatch_mode"]
+        if "cli_resume" in src and src["cli_resume"] is not None:
+            dst["cli_resume"] = bool(src["cli_resume"])
+        am = src.get("access_mode")
+        if am in _ACCESS_MODES:
+            dst["access_mode"] = am
+        return dst
+
+    @staticmethod
     def _peek_chat_panel_extras(chat) -> None:
-        """Restore per-chat panel settings (dispatch_mode, cli_resume) stripped by config.clean_panel on Chat.load."""
+        """Restore per-chat panel settings (dispatch_mode, cli_resume, access_mode) stripped by config.clean_panel on Chat.load."""
         if not isinstance(getattr(chat, "panel", None), dict):
             return
-        if "dispatch_mode" in chat.panel and "cli_resume" in chat.panel:
+        if "dispatch_mode" in chat.panel and "cli_resume" in chat.panel and "access_mode" in chat.panel:
             return
         try:
             if not chat.path.exists():
@@ -253,6 +281,14 @@ class App:
             chat.panel["dispatch_mode"] = raw_panel["dispatch_mode"]
         if "cli_resume" not in chat.panel and "cli_resume" in raw_panel and raw_panel["cli_resume"] is not None:
             chat.panel["cli_resume"] = bool(raw_panel["cli_resume"])
+        if "access_mode" not in chat.panel and raw_panel.get("access_mode") in _ACCESS_MODES:
+            raw_am = raw_panel["access_mode"]
+            if raw_am == "full" and chat.panel.get("full"):
+                chat.panel["access_mode"] = "full"
+            elif raw_am == "approve_writes" and not chat.panel.get("full"):
+                chat.panel["access_mode"] = "approve_writes"
+            else:
+                chat.panel["access_mode"] = "full" if chat.panel.get("full") else "read_only"
 
     @staticmethod
     def _ensure_cli_sessions(chat) -> Dict[str, str]:
@@ -286,6 +322,17 @@ class App:
             return bool(panel["cli_resume"])
         return bool(self.cfg.get("cli_resume", False))
 
+    @staticmethod
+    def _effective_access(panel) -> str:
+        """Resolve normalized access tier ('read_only' | 'approve_writes' | 'full') fail-closed."""
+        p = getattr(panel, "panel", panel)
+        if isinstance(p, dict):
+            if p.get("full") is True:
+                return "full"
+            if str(p.get("access_mode") or "").strip().lower() == "approve_writes":
+                return "approve_writes"
+        return "read_only"
+
     def __init__(self):
         for d in (config.APP_DIR, config.CHATS_DIR, config.WORK_DIR, config.TMP_DIR, config.UPLOADS_DIR):
             d.mkdir(parents=True, exist_ok=True)
@@ -294,17 +341,32 @@ class App:
         self.cfg = config.load_config()
         self.cfg["dispatch_mode"] = extra_cfg.get("dispatch_mode", "all")
         self.cfg["cli_resume"] = bool(extra_cfg.get("cli_resume", False))
+        if extra_cfg.get("access_mode") in _ACCESS_MODES:
+            am = extra_cfg["access_mode"]
+            if am == "full" and not self.cfg.get("default_full"):
+                am = "read_only"
+            elif self.cfg.get("default_full"):
+                am = "full"
+            self.cfg["access_mode"] = am
+        else:
+            self.cfg["access_mode"] = "full" if self.cfg.get("default_full") else "read_only"
         self.agent_registry = AgentRegistry(config.APP_DIR / "agents.json")
         from aigc.core.budget import UsageStore
         from aigc.core.router import CooldownState
         self.cooldowns = CooldownState(path=config.COOLDOWNS_PATH)
         self.usage = UsageStore(path=config.USAGE_PATH)
+        self.worktrees = WorktreeManager(worktrees_root=config.APP_DIR / "worktrees")
         self.runner = Runner()
         self.bg_runner = Runner()
         self.diff_review_cache = None   # background jobs (thread summaries); Stop doesn't touch them
         self.state_lock = threading.Lock()
         self.stats_lock = threading.Lock()
         self.verify_lock = threading.Lock()
+        self._patch_lock = threading.Lock()
+        self._event_lock = threading.Lock()
+        self._event_subscribers: List[queue.Queue] = []
+        self._events_closed = False
+        self._state_ver = 0
         self.busy = False
         self.job = ""               # what a multi-step job is doing ("Round 2 of 5", "Summing up · Claude")
         self.memo_busy = False
@@ -320,6 +382,77 @@ class App:
         self.chat = Chat.load(self.cfg.get("current_chat") or "") or Chat()
         self.chat.recover_interrupted_retry()
         self.set_current(self.chat)
+
+    # -- SSE pub/sub broker (thread-safe, bounded per-subscriber queues, never blocks callers)
+    def subscribe_events(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=64)
+        with self._event_lock:
+            if self._events_closed:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+                return q
+            self._event_subscribers.append(q)
+        return q
+
+    def unsubscribe_events(self, q: queue.Queue) -> None:
+        with self._event_lock:
+            try:
+                self._event_subscribers.remove(q)
+            except ValueError:
+                pass
+
+    def publish_event(self, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        etype = str(event_type or "state").strip() or "state"
+        data = dict(payload) if isinstance(payload, dict) else {}
+        item = (etype, data)
+        with self._event_lock:
+            if self._events_closed:
+                return
+            for q in list(self._event_subscribers):
+                try:
+                    q.put_nowait(item)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(item)
+                    except queue.Full:
+                        pass
+
+    def close_events(self) -> None:
+        with self._event_lock:
+            self._events_closed = True
+            subs = list(self._event_subscribers)
+            self._event_subscribers.clear()
+            for q in subs:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        pass
+
+    def _bump_state(self, event_type: str = "state", payload: Optional[Dict[str, Any]] = None) -> int:
+        with self._event_lock:
+            self._state_ver += 1
+            ver = self._state_ver
+        data = dict(payload) if isinstance(payload, dict) else {}
+        data.setdefault("ver", ver)
+        self.publish_event(event_type, data)
+        return ver
+
+    def list_skills(self) -> List[Dict[str, Any]]:
+        """Return compact metadata catalog of local progressive skills under config.SKILLS_DIR."""
+        return list_skills(config.SKILLS_DIR)
 
     def _usage_identity(self, aid: str, model: str = "") -> Tuple[str, str]:
         base = config.base_cli(aid)
@@ -423,10 +556,15 @@ class App:
     def _normalize_panel(self, panel):
         p = config.clean_panel(panel)
         if isinstance(panel, dict):
-            if panel.get("dispatch_mode") in _DISPATCH_MODES:
-                p["dispatch_mode"] = panel["dispatch_mode"]
-            if "cli_resume" in panel and panel["cli_resume"] is not None:
-                p["cli_resume"] = bool(panel["cli_resume"])
+            self._copy_panel_extras(p, panel)
+        if p.get("full"):
+            p["access_mode"] = "full"
+        elif p.get("access_mode") == "approve_writes":
+            p["access_mode"] = "approve_writes"
+            p["full"] = False
+        else:
+            p["access_mode"] = "read_only"
+            p["full"] = False
         seats = self.cfg.get("seats") or {}
         ids = config.AGENT_IDS + list(seats.keys()) + self.agent_registry.chat_ids()
         p["order"] = [a for a in p["order"] if a in ids] + [a for a in ids if a not in p["order"]]
@@ -493,22 +631,41 @@ class App:
                 p.pop("cli_resume", None)
             else:
                 p["cli_resume"] = bool(body.get("cli_resume"))
+        explicit_access = False
+        if "access_mode" in body or "access" in body:
+            raw_am = body.get("access_mode") if "access_mode" in body else body.get("access")
+            am = str(raw_am or "").strip().lower()
+            if am not in _ACCESS_MODES:
+                raise ValueError("access_mode must be 'read_only', 'approve_writes', or 'full'.")
+            p["access_mode"] = am
+            p["full"] = (am == "full")
+            explicit_access = True
         if mode == "team":
             try:
                 validate_team(p["team"], chosen, self._team_family)
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
-        self._apply_global_full_defaults(p, explicit=True)
+        if not explicit_access:
+            self._apply_global_full_defaults(p, explicit=True)
+        elif p["full"] and any(p["agents"][a].get("enabled") for a in self.agent_registry.chat_ids()):
+            raise RuntimeError("Turn off ACP agents before enabling Full access.")
         return self._normalize_panel(p)
 
     def _apply_global_full_defaults(self, panel, explicit=False):
         has_acp = any(config.is_optional_agent(a) and (panel["agents"].get(a) or {}).get("enabled") for a in panel.get("agents", {}))
         def_full = bool(self.cfg.get("default_full", False)) and not has_acp
         def_web = bool(self.cfg.get("default_full_web", False))
+        cfg_access = str(self.cfg.get("access_mode") or "").strip().lower()
         if def_full:
             panel["full"] = True
+            panel["access_mode"] = "full"
         elif explicit:
             panel["full"] = False
+            panel["access_mode"] = "approve_writes" if cfg_access == "approve_writes" else "read_only"
+        elif cfg_access == "approve_writes" and not panel.get("full"):
+            panel["access_mode"] = "approve_writes"
+        elif cfg_access == "read_only" and not panel.get("full") and panel.get("access_mode") == "full":
+            panel["access_mode"] = "read_only"
         for a, st in (panel.get("agents") or {}).items():
             if not config.is_optional_agent(a):
                 if def_web:
@@ -535,10 +692,12 @@ class App:
     def _set_job(self, text):
         with self.state_lock:
             self.job = text
+        self.publish_event("activity", {"job": text})
 
     def _note(self, chat, text):
         with self.state_lock:
             chat.add("system", text, kind="system")
+        self._bump_state("state", {"chat_id": chat.id})
 
     def _claim(self):
         """Take the busy flag. Call with state_lock held and after checking `busy`."""
@@ -575,6 +734,7 @@ class App:
                         pass
                     finally:
                         self._release_job()
+                self._bump_state("done", {"chat_id": chat.id, "busy": False})
                 self._kick_next_queued(chat)
                 self.update_memo_later(chat)
 
@@ -583,6 +743,7 @@ class App:
         except Exception:
             with self.state_lock:
                 self._release_job()
+            self._bump_state("done", {"chat_id": chat.id, "busy": False})
             raise
 
     def _take_attachments(self, ids):
@@ -608,6 +769,7 @@ class App:
             raise
         for a in atts:
             self.pending_uploads.pop(a["id"], None)
+        self._bump_state("state", {"chat_id": self.chat.id, "seq": msg["seq"]})
         return msg
 
     def _kick_next_queued(self, chat):
@@ -649,9 +811,12 @@ class App:
                 self.queued_messages = [q for q in self.queued_messages if not (q["chat_id"] == cid and q["id"] == item_id)]
             else:
                 self.queued_messages = [q for q in self.queued_messages if q["chat_id"] != cid]
-            return len([q for q in self.queued_messages if q["chat_id"] == cid])
+            rem = len([q for q in self.queued_messages if q["chat_id"] == cid])
+        self._bump_state("state", {"chat_id": cid})
+        return rem
 
     def send_or_queue(self, text, attachment_ids=None, kids="auto", remote=False, allow_queue=False):
+        queued_cid = ""
         with self.state_lock:
             if self.busy and allow_queue and not remote:
                 if self.chat.panel.get("conversation_mode") == "team" and attachment_ids:
@@ -669,7 +834,10 @@ class App:
                     "kids": kids if kids in ("auto", "on", "off") else "auto",
                     "ts": time.time(),
                 })
-                return True, "", True
+                queued_cid = self.chat.id
+        if queued_cid:
+            self._bump_state("state", {"chat_id": queued_cid})
+            return True, "", True
         ok, err = self.start_turn(text, "reply", attachment_ids, kids, remote=remote)
         return ok, err, False
 
@@ -682,7 +850,7 @@ class App:
             if self.busy:
                 return False, "The AIs are still replying. Wait or press Stop."
             panel = self.chat.panel
-            if remote and (panel.get("full") or any(a.get("mode") == "cli" and a.get("enabled") for a in panel["agents"].values())):
+            if remote and (panel.get("full") or self._effective_access(panel) == "approve_writes" or any(a.get("mode") == "cli" and a.get("enabled") for a in panel["agents"].values())):
                 return False, "LAN chat is restricted to normal read-only threads."
             if remote and (attachment_ids or kind != "reply"):
                 return False, "LAN chat permits text replies only."
@@ -744,6 +912,7 @@ class App:
                     return False, "Could not save the message. Check available storage and retry."
             self._claim()
             chat = self.chat
+        self._bump_state("state", {"chat_id": chat.id, "busy": True})
         self._spawn(chat, self._turn, responders, kind, max(0, int(rounds or 0)) if kind == "discuss" else 1, use_leader_dispatch)
         return True, ""
 
@@ -764,19 +933,120 @@ class App:
                 return False, "Could not save the message."
             self._claim()
             chat = self.chat
+        self._bump_state("state", {"chat_id": chat.id, "busy": True})
         self._spawn(chat, self._team_turn, text)
         return True, ""
 
-    def _team_turn(self, chat, task):
+    def get_team_board(self) -> Optional[Dict[str, Any]]:
+        """Return a deep copy of the active chat's persisted team DAG board, or None."""
+        with self.state_lock:
+            return copy.deepcopy(self.chat.team_board) if isinstance(self.chat.team_board, dict) else None
+
+    def answer_team_question(self, task_id: Any, answer: Any) -> Dict[str, Any]:
+        """Validate a pending AskUserQuestion answer and resume the paused team DAG board."""
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("Answer must be a non-empty string.")
+        ans = answer.strip()
+        if len(ans) > 8000:
+            raise ValueError("Answer exceeds maximum length (8000 characters).")
+        raw_tid = str(task_id or "").strip()
+
+        with self.state_lock:
+            if self.busy:
+                raise RuntimeError("The AIs are still replying. Wait or press Stop.")
+            board = self.chat.team_board
+            if not isinstance(board, dict) or board.get("status") != "waiting_user":
+                raise RuntimeError("No team task board is currently waiting for user input.")
+            tasks = board.get("tasks")
+            if not isinstance(tasks, list) or not tasks:
+                raise RuntimeError("Active team task board has no tasks.")
+            tid = raw_tid
+            if not tid and isinstance(board.get("pending_question"), dict):
+                tid = str(board["pending_question"].get("task_id") or "").strip()
+            if not tid:
+                raise ValueError("task_id is required.")
+            target = next((t for t in tasks if isinstance(t, dict) and t.get("id") == tid), None)
+            if target is None:
+                raise ValueError(f"Unknown board task ID: {tid}")
+            if target.get("status") != "waiting_user":
+                raise RuntimeError(f"Task '{tid}' is not waiting for user input (status={target.get('status')}).")
+            panel = self.chat.panel
+            team = panel.get("team")
+            if not isinstance(team, dict):
+                raise RuntimeError("Active chat has no valid team configuration.")
+            enabled = [a for a, v in panel["agents"].items() if v.get("enabled")]
+            try:
+                validate_team(team, enabled, self._team_family)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+            board_snap = copy.deepcopy(board)
+            preview = copy.deepcopy(board_snap)
+            preview["status"] = "running"
+            preview["pending_question"] = None
+            for t in preview["tasks"]:
+                if t.get("id") == tid:
+                    t["answer"] = ans
+                    t["status"] = "pending"
+                elif t.get("status") == "blocked":
+                    t["status"] = "pending"
+
+            self._add_user(ans, [], meta={"kids_mode": "off", "board_answer": {"task_id": tid}})
+            self.chat.team_board = copy.deepcopy(preview)
+            self.chat.save()
+            self._claim()
+            self.job = f"Resuming team · {tid}"
+            chat = self.chat
+
+        self._bump_state("board", {"chat_id": chat.id, "status": "running", "task_id": tid})
+        try:
+            self._spawn(chat, self._resume_team_turn, board_snap, tid, ans)
+        except Exception:
+            with self.state_lock:
+                chat.team_board = board_snap
+                try:
+                    chat.save()
+                except OSError:
+                    pass
+            raise
+        return {"ok": True, "board": preview}
+
+    def _run_team_exec(
+        self,
+        chat,
+        *,
+        task: Optional[str] = None,
+        resume_board: Optional[Dict[str, Any]] = None,
+        task_id: Optional[str] = None,
+        answer: Optional[str] = None,
+    ):
         from aigc.core.contracts import ProviderCallRequest
         panel = copy.deepcopy(chat.panel)
         team = panel["team"]
+        access_mode = self._effective_access(panel)
         activity = []
         cfg_timeout = max(300, int(self.cfg.get("timeout_sec") or 300))
         deadline = time.monotonic() + max(1200, cfg_timeout * 4)
         history = [{"role": m["role"], "text":m["text"][:4000]} for m in chat.messages[:-1]
                    if m["kind"] in ("msg","summary")][-8:]
         context = {"history":history,"goal":chat.goal,"steering":chat.steering}
+        effective_task = task if task is not None else str((resume_board or {}).get("task") or "")
+        if effective_task:
+            matched_skills = match_skills(effective_task, config.SKILLS_DIR)
+            if matched_skills:
+                skills_block = format_active_skills(matched_skills)
+                if skills_block:
+                    context["active_skills"] = skills_block
+
+        def on_board_update(board_snap):
+            with self.state_lock:
+                chat.team_board = copy.deepcopy(board_snap)
+                try:
+                    chat.save()
+                except OSError:
+                    pass
+            self._bump_state("board", {"chat_id": chat.id, "status": board_snap.get("status")})
+
         def call(aid, role, rules, prompt):
             if self.runner.cancel.is_set():
                 raise InterruptedError("Team stopped.")
@@ -819,14 +1089,31 @@ class App:
             is_exec = (role == "executor")
             is_json_stage = role in ("orchestrator", "coordinator")
             ag_cfg = panel["agents"][aid]
+            use_approve_writes = (access_mode == "approve_writes") and is_exec and bool(panel.get("workdir"))
             use_full = bool(panel.get("full")) and is_exec
             use_mode = ag_cfg.get("mode", "normal") if is_exec else "normal"
-            use_web = bool(ag_cfg.get("full_web") if use_full else ag_cfg.get("web")) if is_exec else False
+            use_web = bool(ag_cfg.get("full_web") if (use_full or use_approve_writes) else ag_cfg.get("web")) if is_exec else False
             sel = dict(ag_cfg, aid=aid, mode=use_mode, full=use_full, web=use_web)
             if is_json_stage:
                 sel["effort"] = "low"
             cwd = config.WORK_DIR
-            if is_exec and (use_mode == "cli" or use_full):
+            wt_info = None
+            wt_session_id = ""
+            wt_repo_dir = ""
+            if use_approve_writes:
+                cand = Path(os.path.expanduser(panel["workdir"]))
+                if not cand.is_dir():
+                    raise RuntimeError(f"Folder for Approve-Writes mode not found: {cand}")
+                wt_repo_dir = str(cand.resolve())
+                wt_session_id = f"aw-{uuid.uuid4().hex[:12]}"
+                wt_info = self.worktrees.create_worktree(wt_repo_dir, wt_session_id)
+                cwd = Path(wt_info["worktree_dir"])
+                sel["full"] = True
+                sel["mode"] = "cli"
+                sel["access_mode"] = "approve_writes"
+                sel["worktree_dir"] = str(cwd)
+                sel["repo_dir"] = wt_repo_dir
+            elif is_exec and (use_mode == "cli" or use_full):
                 if panel.get("workdir"):
                     cand = Path(os.path.expanduser(panel["workdir"]))
                     if cand.is_dir():
@@ -840,6 +1127,7 @@ class App:
                         self.typing.append(aid)
                     self.drafts[aid] = {"text": "", "status": "working", "thinking": "", "steps": [], "since": time.time()}
             t_call = time.monotonic()
+            keep_wt = False
             try:
                 r = catalog.RUNNERS[base](self.runner, binp, sel, cwd, rules, prompt, timeout, draft, {"images": [], "dirs": []})
             except Exception as exc:
@@ -848,6 +1136,11 @@ class App:
                     duration_ms=(time.monotonic() - t_call) * 1000.0,
                     prompt_chars=prompt_chars, response_chars=0, ok=False, error=str(exc),
                 )
+                if wt_info is not None:
+                    try:
+                        self.worktrees.discard_worktree(wt_repo_dir, wt_info["worktree_dir"], session_id=wt_session_id)
+                    except Exception:
+                        pass
                 raise
             finally:
                 if is_exec:
@@ -864,6 +1157,35 @@ class App:
                 prompt_chars=prompt_chars, response_chars=len(r.get("text") or ""),
                 ok=call_ok, error=call_err,
             )
+            if wt_info is not None:
+                try:
+                    if call_ok:
+                        patch_data = self.worktrees.collect_patch(
+                            wt_info["worktree_dir"], base_commit=wt_info.get("base_commit", "")
+                        )
+                        if int(patch_data.get("files_changed") or 0) > 0:
+                            from aigc.verification.diff_review import build_patch_artifact
+                            artifact = build_patch_artifact(
+                                patch_data,
+                                session_id=wt_session_id,
+                                repo_dir=wt_repo_dir,
+                                worktree_dir=wt_info["worktree_dir"],
+                                base_commit=wt_info.get("base_commit", ""),
+                                agent=aid,
+                            )
+                            pa_dict = artifact.to_dict()
+                            with self.state_lock:
+                                chat.patches.append(pa_dict)
+                                chat.rev += 1
+                                chat.save()
+                            keep_wt = True
+                            self._bump_state("patch", {"chat_id": chat.id, "patch_id": pa_dict["id"], "status": pa_dict["status"]})
+                finally:
+                    if not keep_wt:
+                        try:
+                            self.worktrees.discard_worktree(wt_repo_dir, wt_info["worktree_dir"], session_id=wt_session_id)
+                        except Exception:
+                            pass
             if not r.get("ok"):
                 was_skipped = (r.get("aborted") == "skipped" or aid in self.skipped_aids) and not self.runner.cancel.is_set()
                 self.skipped_aids.discard(aid)
@@ -874,28 +1196,103 @@ class App:
                 detail = str(r.get("error") or "").strip()[:300]
                 raise RuntimeError(f"Selected native agent failed ({meta_name}): {detail}" if detail else f"Selected native agent failed ({meta_name}); no fallback.")
             return r.get("text","")
+
         def record(role,aid,status,text):
             activity.append({"role":role,"agent":aid,"status":status,"text":text[:12000]})
+            self.publish_event("activity", {"chat_id": chat.id, "role": role, "agent": aid, "status": status})
+
         author=team["orchestrator"]
-        allow_exec_tools = bool(panel.get("full")) or any(
-            (panel["agents"].get(a) or {}).get("mode") == "cli" for a in (team.get("executors") or [])
+        allow_exec_tools = (
+            bool(panel.get("full"))
+            or (access_mode == "approve_writes" and bool(panel.get("workdir")))
+            or any((panel["agents"].get(a) or {}).get("mode") == "cli" for a in (team.get("executors") or []))
         )
         try:
-            answer,calls,verified=run_team(team,task,context,call,self.runner.cancel.is_set,record,allow_tools=allow_exec_tools,seed=chat.id)
+            if resume_board is not None:
+                res = resume_team_board(
+                    resume_board,
+                    task_id,
+                    answer,
+                    team,
+                    context,
+                    call,
+                    self.runner.cancel.is_set,
+                    record,
+                    allow_tools=allow_exec_tools,
+                    seed=chat.id,
+                    on_board_update=on_board_update,
+                )
+            else:
+                res = run_team(
+                    team,
+                    task,
+                    context,
+                    call,
+                    self.runner.cancel.is_set,
+                    record,
+                    allow_tools=allow_exec_tools,
+                    seed=chat.id,
+                    on_board_update=on_board_update,
+                )
             with self.state_lock:
-                if not self.runner.cancel.is_set():
-                    chat.add(author,answer,meta={"team_run":True,"team_activity":activity,
-                                                "team_calls":calls,"team_verified":verified})
+                if isinstance(getattr(res, "board", None), dict):
+                    chat.team_board = copy.deepcopy(res.board)
+                if getattr(res, "paused", False):
+                    pq = copy.deepcopy(getattr(res, "pending_question", None) or (res.board or {}).get("pending_question") or {})
+                    q_tid = str(pq.get("task_id") or "").strip()
+                    q_agent = str(pq.get("agent") or author).strip()
+                    q_name = (self._agent_meta().get(q_agent) or {}).get("name") or q_agent
+                    q_text = str(pq.get("question") or "").strip()
+                    notice = (
+                        f"Question from {q_name} (task `{q_tid}`): {q_text}"
+                        if q_tid
+                        else f"Question from {q_name}: {q_text}"
+                    )
+                    msg_role = q_agent if q_agent in panel["agents"] else author
+                    chat.add(
+                        msg_role,
+                        notice,
+                        kind="msg",
+                        meta={
+                            "team_run": True,
+                            "team_paused": True,
+                            "pending_question": pq,
+                            "team_activity": activity,
+                            "team_calls": res.calls,
+                            "team_verified": False,
+                        },
+                    )
+                elif not self.runner.cancel.is_set():
+                    chat.add(
+                        author,
+                        res.answer,
+                        meta={
+                            "team_run": True,
+                            "team_activity": activity,
+                            "team_calls": res.calls,
+                            "team_verified": res.verified,
+                        },
+                    )
+            self._bump_state("board", {"chat_id": chat.id, "status": (chat.team_board or {}).get("status")})
+            self._bump_state("state", {"chat_id": chat.id})
         except Exception as exc:
             with self.state_lock:
                 stopped = self.runner.cancel.is_set()
                 chat.add(author,"Team stopped." if stopped else str(exc)[:2000],kind="error",
                          meta={"team_run":True,"team_activity":activity,"team_calls":len(activity),
                                "team_verified":False,"stopped":stopped})
+            self._bump_state("board", {"chat_id": chat.id, "status": (chat.team_board or {}).get("status")})
+            self._bump_state("state", {"chat_id": chat.id})
+
+    def _team_turn(self, chat, task):
+        self._run_team_exec(chat, task=task)
+
+    def _resume_team_turn(self, chat, board, task_id, answer):
+        self._run_team_exec(chat, resume_board=board, task_id=task_id, answer=answer)
 
     def _run_agent(self, chat, aid, history, kind, over=None, allow_resume=True):
         """Run one AI on `history`, streaming into its draft. `over` overrides its thread settings
-        (model, effort, mode, web, full). Returns (result, meta, partial text)."""
+        (model, effort, mode, web, full, access_mode). Returns (result, meta, partial text)."""
         with self.state_lock:
             if aid not in self.typing:
                 self.typing.append(aid)
@@ -907,8 +1304,21 @@ class App:
             sessions = self._ensure_cli_sessions(chat)
             prev_session = str(sessions.get(aid) or "").strip() if use_cli_resume else ""
         over = dict(over or {})
-        if "full" in over:
+        over_access = over.pop("access_mode", None)
+        explicit_full_override = "full" in over
+        if explicit_full_override:
             panel["full"] = bool(over.pop("full"))
+            if panel["full"]:
+                panel["access_mode"] = "full"
+            elif panel.get("access_mode") == "full":
+                panel["access_mode"] = "read_only"
+        if over_access in _ACCESS_MODES:
+            panel["access_mode"] = over_access
+            panel["full"] = (over_access == "full")
+        access_mode = self._effective_access(panel)
+        if kind == "summary" or (explicit_full_override and not panel.get("full") and over_access != "approve_writes"):
+            if access_mode == "approve_writes":
+                access_mode = "read_only"
         panel["agents"][aid].update({k: v for k, v in over.items() if k in panel["agents"][aid]})
         cfg = self.cfg
         if config.is_optional_agent(aid):
@@ -927,7 +1337,17 @@ class App:
             sel["web"] = bool(sel.get("full_web", False))
         cwd = config.WORK_DIR
         folder_err = ""
-        if (sel["mode"] == "cli" or sel["full"]) and panel.get("workdir"):
+        use_approve_writes = (access_mode == "approve_writes") and bool(panel.get("workdir"))
+        wt_info = None
+        wt_session_id = ""
+        wt_repo_dir = ""
+        if use_approve_writes:
+            repo_cand = Path(os.path.expanduser(panel["workdir"]))
+            if not repo_cand.is_dir():
+                folder_err = f"Folder for Approve-Writes mode not found: {repo_cand}"
+            else:
+                wt_repo_dir = str(repo_cand.resolve())
+        elif (sel["mode"] == "cli" or sel["full"]) and panel.get("workdir"):
             cwd = Path(os.path.expanduser(panel["workdir"]))
             if not cwd.is_dir():
                 folder_err = f"Folder for CLI mode not found: {cwd}"
@@ -944,64 +1364,124 @@ class App:
                               if m.get("role") == "user" and m.get("kind") == "msg"), "off")
             if kids_mode not in ("auto", "on", "off"):
                 kids_mode = "off"
-            rules, convo, att = build_prompt(aid, cfg, panel, history, kind, cwd, chat.id, memo, goal, steering, kids_mode=kids_mode, agent_meta=self._agent_meta())
-            before = snapshot_dir(cwd) if sel["full"] else None
-            if self.runner.cancel.is_set():
-                res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
-            else:
-                timeout_sec = int(cfg.get("timeout_sec") or 300)
-                t_call = time.monotonic()
-                res = catalog.RUNNERS[base](
-                    self.runner, binp, sel, cwd, rules, convo, timeout_sec,
-                    Draft(self, aid), att,
-                )
-                if (
-                    use_cli_resume
-                    and prev_session
-                    and not res.get("ok")
-                    and not res.get("aborted")
-                    and not self.runner.cancel.is_set()
-                    and _is_stale_session_error(res.get("error") or "")
-                ):
-                    used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
-                    self._record_usage(
-                        aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
-                        duration_ms=(time.monotonic() - t_call) * 1000.0,
-                        prompt_chars=len(rules or "") + len(convo or ""),
-                        response_chars=len(res.get("text") or ""),
-                        ok=False,
-                        error=str(res.get("error") or ""),
-                    )
-                    with self.state_lock:
-                        self._ensure_cli_sessions(chat).pop(aid, None)
-                        self.drafts[aid] = {"text": "", "status": "retrying fresh session", "since": time.time()}
-                    fresh_sel = dict(sel, cli_session="")
-                    t_call = time.monotonic()
-                    res = catalog.RUNNERS[base](
-                        self.runner, binp, fresh_sel, cwd, rules, convo, timeout_sec,
-                        Draft(self, aid), att,
-                    )
-                if self.runner.cancel.is_set():
-                    res = dict(res, ok=False, error="cancelled", aborted="cancelled")
-                if use_cli_resume and res.get("ok"):
-                    returned_sid = _extract_session_id((res.get("meta") or {}).get("cli_session"))
-                    if returned_sid:
-                        with self.state_lock:
-                            self._ensure_cli_sessions(chat)[aid] = returned_sid
-                used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
-                self._record_usage(
-                    aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
-                    duration_ms=(time.monotonic() - t_call) * 1000.0,
-                    prompt_chars=len(rules or "") + len(convo or ""),
-                    response_chars=len(res.get("text") or ""),
-                    ok=bool(res.get("ok")),
-                    error="" if res.get("ok") else str(res.get("error") or ""),
-                )
-            if before is not None:
+            latest_user_text = next(
+                ((m.get("text") or "") for m in reversed(history)
+                 if m.get("role") == "user" and m.get("kind") == "msg"),
+                "",
+            )
+            skills_block = ""
+            if kind != "summary" and latest_user_text:
+                matched_skills = match_skills(latest_user_text, config.SKILLS_DIR)
+                if matched_skills:
+                    skills_block = format_active_skills(matched_skills)
+
+            prompt_panel = panel
+            if use_approve_writes:
+                wt_session_id = f"aw-{uuid.uuid4().hex[:12]}"
                 try:
-                    res = dict(res, changed=(diff_snapshots(before, snapshot_dir(cwd)), str(cwd)))
-                except Exception:       # the note is a convenience; never fail the turn over it
-                    pass
+                    wt_info = self.worktrees.create_worktree(wt_repo_dir, wt_session_id)
+                except Exception as exc:
+                    wt_info = None
+                    res = {"ok": False, "error": f"Could not create isolated worktree: {exc}", "meta": {}}
+                else:
+                    cwd = Path(wt_info["worktree_dir"])
+                    sel["full"] = True
+                    sel["mode"] = "cli"
+                    sel["web"] = bool(sel.get("full_web", False))
+                    sel["access_mode"] = "approve_writes"
+                    sel["worktree_dir"] = str(cwd)
+                    sel["repo_dir"] = wt_repo_dir
+                    prompt_panel = copy.deepcopy(panel)
+                    prompt_panel["full"] = True
+                    prompt_panel["workdir"] = str(cwd)
+
+            if not use_approve_writes or wt_info is not None:
+                keep_wt = False
+                try:
+                    rules, convo, att = build_prompt(
+                        aid, cfg, prompt_panel, history, kind, cwd, chat.id, memo, goal, steering,
+                        kids_mode=kids_mode, agent_meta=self._agent_meta(), skills_block=skills_block,
+                    )
+                    before = snapshot_dir(cwd) if (access_mode == "full" and sel["full"]) else None
+                    if self.runner.cancel.is_set():
+                        res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
+                    else:
+                        timeout_sec = int(cfg.get("timeout_sec") or 300)
+                        t_call = time.monotonic()
+                        res = catalog.RUNNERS[base](
+                            self.runner, binp, sel, cwd, rules, convo, timeout_sec,
+                            Draft(self, aid), att,
+                        )
+                        if (
+                            use_cli_resume
+                            and prev_session
+                            and not res.get("ok")
+                            and not res.get("aborted")
+                            and not self.runner.cancel.is_set()
+                            and _is_stale_session_error(res.get("error") or "")
+                        ):
+                            used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
+                            self._record_usage(
+                                aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
+                                duration_ms=(time.monotonic() - t_call) * 1000.0,
+                                prompt_chars=len(rules or "") + len(convo or ""),
+                                response_chars=len(res.get("text") or ""),
+                                ok=False,
+                                error=str(res.get("error") or ""),
+                            )
+                            with self.state_lock:
+                                self._ensure_cli_sessions(chat).pop(aid, None)
+                                self.drafts[aid] = {"text": "", "status": "retrying fresh session", "since": time.time()}
+                            fresh_sel = dict(sel, cli_session="")
+                            t_call = time.monotonic()
+                            res = catalog.RUNNERS[base](
+                                self.runner, binp, fresh_sel, cwd, rules, convo, timeout_sec,
+                                Draft(self, aid), att,
+                            )
+                        if self.runner.cancel.is_set():
+                            res = dict(res, ok=False, error="cancelled", aborted="cancelled")
+                        if use_cli_resume and res.get("ok"):
+                            returned_sid = _extract_session_id((res.get("meta") or {}).get("cli_session"))
+                            if returned_sid:
+                                with self.state_lock:
+                                    self._ensure_cli_sessions(chat)[aid] = returned_sid
+                        used_model = (res.get("meta") or {}).get("model") or sel.get("model") or ""
+                        self._record_usage(
+                            aid, chat_id=chat.id, model=used_model, stage=kind, kind=kind,
+                            duration_ms=(time.monotonic() - t_call) * 1000.0,
+                            prompt_chars=len(rules or "") + len(convo or ""),
+                            response_chars=len(res.get("text") or ""),
+                            ok=bool(res.get("ok")),
+                            error="" if res.get("ok") else str(res.get("error") or ""),
+                        )
+                    if wt_info is not None:
+                        if res.get("ok") and not is_pass(res.get("text") or "") and not self.runner.cancel.is_set():
+                            patch_data = self.worktrees.collect_patch(
+                                wt_info["worktree_dir"], base_commit=wt_info.get("base_commit", "")
+                            )
+                            if int(patch_data.get("files_changed") or 0) > 0:
+                                from aigc.verification.diff_review import build_patch_artifact
+                                artifact = build_patch_artifact(
+                                    patch_data,
+                                    session_id=wt_session_id,
+                                    repo_dir=wt_repo_dir,
+                                    worktree_dir=wt_info["worktree_dir"],
+                                    base_commit=wt_info.get("base_commit", ""),
+                                    agent=aid,
+                                )
+                                res = dict(res, patch_artifact=artifact.to_dict())
+                                keep_wt = True
+                    if before is not None:
+                        try:
+                            res = dict(res, changed=(diff_snapshots(before, snapshot_dir(cwd)), str(cwd)))
+                        except Exception:       # the note is a convenience; never fail the turn over it
+                            pass
+                finally:
+                    if wt_info is not None and not keep_wt:
+                        try:
+                            self.worktrees.discard_worktree(wt_repo_dir, wt_info["worktree_dir"], session_id=wt_session_id)
+                        except Exception:
+                            pass
         secs = round(time.time() - t0, 1)
         with self.state_lock:
             if aid in self.typing:
@@ -1011,6 +1491,8 @@ class App:
             d_think = (dpop.get("thinking") or "").strip()[:16000]
             d_steps = list(dpop.get("steps") or [])[-40:]
         meta = dict(res.get("meta") or {}, secs=secs, mode=sel["mode"], agent_name=self._agent_meta().get(aid, {}).get("name", aid))
+        if isinstance(res.get("patch_artifact"), dict) and res["patch_artifact"].get("id"):
+            meta["patch_id"] = res["patch_artifact"]["id"]
         if d_think:
             meta["thinking"] = d_think
         if d_steps:
@@ -1038,11 +1520,21 @@ class App:
                               if m.get("role") == "user" and m.get("kind") == "msg"), "off")
             if kids_mode not in ("auto", "on", "off"):
                 kids_mode = "off"
+            latest_user_text = next(
+                ((m.get("text") or "") for m in reversed(history)
+                 if m.get("role") == "user" and m.get("kind") == "msg"),
+                "",
+            )
+            skills_block = ""
+            if kind != "summary" and latest_user_text:
+                matched_skills = match_skills(latest_user_text, config.SKILLS_DIR)
+                if matched_skills:
+                    skills_block = format_active_skills(matched_skills)
             # ACP preview sends only text; do not send paths or extracted content of historical attachments.
             clean_history = [{k: v for k, v in m.items() if k != "attachments"} for m in history]
             rules, convo, _att = build_prompt(aid, self.cfg, panel, clean_history, kind, config.WORK_DIR,
                                                chat.id, memo, goal, steering, kids_mode=kids_mode,
-                                               agent_meta=self._agent_meta())
+                                               agent_meta=self._agent_meta(), skills_block=skills_block)
             prompt_chars = len(rules or "") + len(convo or "")
             approved_model = self.agent_registry.approved[aid]
             # A fresh scratch workspace is allocated by ACP, never the user's selected project.
@@ -1093,6 +1585,8 @@ class App:
         res, meta, partial = self._run_agent(chat, aid, history, kind)
         meta["turn"] = kind
         added_msg = None
+        patch_artifact = res.get("patch_artifact") if isinstance(res.get("patch_artifact"), dict) else None
+        patch_attached = None
         with self.state_lock:
             was_skipped = (res.get("aborted") == "skipped" or aid in self.skipped_aids) and not self.runner.cancel.is_set()
             self.skipped_aids.discard(aid)
@@ -1108,12 +1602,23 @@ class App:
                     chat.add(aid, "", kind="pass", meta=meta)
                     outcome = "pass"
                 else:
-                    added_msg = chat.add(aid, res["text"], meta=meta)
+                    if patch_artifact and patch_artifact.get("id"):
+                        meta["patch_id"] = patch_artifact["id"]
+                        added_msg = chat.add(aid, res["text"], meta=meta, save=False)
+                        added_msg["patch_id"] = patch_artifact["id"]
+                        chat.patches.append(patch_artifact)
+                        chat.save()
+                        patch_attached = patch_artifact
+                    else:
+                        added_msg = chat.add(aid, res["text"], meta=meta)
                     outcome = "ok"
             else:
                 chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
                 outcome = "error"
             self._files_note(chat, aid, res, outcome)
+        if patch_attached is not None:
+            self._bump_state("patch", {"chat_id": chat.id, "patch_id": patch_attached["id"], "status": patch_attached.get("status", "pending_approval")})
+        self._bump_state("state", {"chat_id": chat.id})
         if (
             outcome == "ok"
             and added_msg is not None
@@ -1224,6 +1729,7 @@ class App:
             self.cfg = candidate
             self._claim()
             chat = self.chat
+        self._bump_state("state", {"chat_id": chat.id, "busy": True})
         self._spawn(chat, self._summary, aid)
         return True, ""
 
@@ -1240,6 +1746,7 @@ class App:
                 chat.add(aid, res["text"], kind="summary", meta=meta)
             else:
                 chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
+        self._bump_state("state", {"chat_id": chat.id})
 
     # Retry one AI's message, optionally with another model / effort
     def start_retry(self, seq, model=None, effort=None):
@@ -1272,6 +1779,7 @@ class App:
             over["model"] = str(model).strip()[:120]
         if effort is not None:
             over["effort"] = str(effort).strip()[:20]
+        self._bump_state("state", {"chat_id": chat.id, "busy": True})
         self._spawn(chat, self._retry, seq, over)
         return True, ""
 
@@ -1292,6 +1800,8 @@ class App:
                 chat.save()
             raise
         meta["turn"] = kind
+        patch_artifact = res.get("patch_artifact") if isinstance(res.get("patch_artifact"), dict) else None
+        patch_attached = None
         with self.state_lock:
             m.setdefault("meta", {}).pop("retrying", None)
             if self.runner.cancel.is_set() and not res.get("ok"):
@@ -1307,6 +1817,11 @@ class App:
                     m["text"], m["kind"] = "", "pass"
                 else:
                     m["text"], m["kind"] = res["text"], ("summary" if kind == "summary" else "msg")
+                    if patch_artifact and patch_artifact.get("id"):
+                        meta["patch_id"] = patch_artifact["id"]
+                        m["patch_id"] = patch_artifact["id"]
+                        chat.patches.append(patch_artifact)
+                        patch_attached = patch_artifact
             else:
                 m["text"], m["kind"] = res.get("error") or "Unknown error", "error"
             m["meta"] = dict(meta, retry=len(versions))
@@ -1314,6 +1829,9 @@ class App:
             chat.rev += 1
             chat.save()
             self._files_note(chat, aid, res, "ok" if res.get("ok") else "error")
+        if patch_attached is not None:
+            self._bump_state("patch", {"chat_id": chat.id, "patch_id": patch_attached["id"], "status": patch_attached.get("status", "pending_approval")})
+        self._bump_state("state", {"chat_id": chat.id})
 
     # Blind A/B test: one AI, two settings, answers shown unlabeled
     def start_compare(self, text, attachment_ids, kids, aid, a, b):
@@ -1342,6 +1860,7 @@ class App:
                 return False, "Could not save the message. Check available storage and retry."
             self._claim()
             chat = self.chat
+        self._bump_state("state", {"chat_id": chat.id, "busy": True})
         self._spawn(chat, self._compare, aid, variants)
         return True, ""
 
@@ -1353,8 +1872,8 @@ class App:
             if self.runner.cancel.is_set():
                 break
             self._set_job(f"Blind test · {name} · answer {i + 1} of 2")
-            # read-only on purpose: running the same request twice with Full access could do things twice
-            res, meta, partial = self._run_agent(chat, aid, history, "reply", dict(v, full=False), allow_resume=False)
+            # read-only on purpose: running the same request twice with Full access or Approve-Writes could do things twice
+            res, meta, partial = self._run_agent(chat, aid, history, "reply", dict(v, full=False, access_mode="read_only"), allow_resume=False)
             ok = bool(res.get("ok"))
             results.append({"label": "AB"[i], "model": v["model"], "effort": v["effort"], "ok": ok,
                             "text": (res.get("text") if ok else (partial or res.get("error") or "Unknown error")) or "",
@@ -1366,6 +1885,7 @@ class App:
         with self.state_lock:
             chat.add(aid, "", kind="compare", meta={"variants": results, "order": order, "vote": None,
                                                      "mode": chat.panel["agents"][aid]["mode"], "turn": "reply"})
+        self._bump_state("state", {"chat_id": chat.id})
 
     def vote(self, seq, pick):
         with self.state_lock:
@@ -1384,9 +1904,11 @@ class App:
                 return False, "Pick 1, 2 or tie."
             self.chat.rev += 1
             self.chat.save()
-            record = {"ts": time.time(), "chat": self.chat.id, "seq": seq, "aid": m["role"], "winner": meta["vote"],
+            cid = self.chat.id
+            record = {"ts": time.time(), "chat": cid, "seq": seq, "aid": m["role"], "winner": meta["vote"],
                       "variants": [{k: v.get(k) for k in ("model", "effort", "used_model", "secs", "ok")}
                                    for v in meta.get("variants") or []]}
+        self._bump_state("state", {"chat_id": cid})
         with self.stats_lock:
             try:
                 rows = json.loads(config.BLINDTESTS_PATH.read_text(encoding="utf-8"))
@@ -1479,9 +2001,11 @@ class App:
 
     def stop(self):
         with self.state_lock:
-            self.queued_messages = [q for q in self.queued_messages if q["chat_id"] != self.chat.id]
+            cid = self.chat.id
+            self.queued_messages = [q for q in self.queued_messages if q["chat_id"] != cid]
             if self.busy:
                 self.runner.stop_all()
+        self._bump_state("state", {"chat_id": cid})
 
     def skip(self, aid=None):
         """Skip only the currently running agent turn and advance to the next agent."""
@@ -1510,6 +2034,8 @@ class App:
                 except OSError:
                     self.chat.panel = old_panel
                     raise
+                cid = self.chat.id
+                self._bump_state("state", {"chat_id": cid})
                 return candidate
             native_ids = config.AGENT_IDS + self._seat_ids()
             ids = native_ids + self.agent_registry.chat_ids()
@@ -1551,7 +2077,22 @@ class App:
                     p["cli_resume"] = bool(body.get("cli_resume"))
             if "workdir" in body:
                 p["workdir"] = body["workdir"]
-            if "full" in body:
+            if "access_mode" in body or "access" in body:
+                raw_am = body.get("access_mode") if "access_mode" in body else body.get("access")
+                am = str(raw_am or "").strip().lower()
+                if am not in _ACCESS_MODES:
+                    raise ValueError("access_mode must be 'read_only', 'approve_writes', or 'full'.")
+                new_full = (am == "full")
+                if new_full != p["full"]:
+                    req_agents = body.get("agents") if isinstance(body.get("agents"), dict) else {}
+                    def_web = bool(self.cfg.get("default_full_web", False))
+                    for a in native_ids:
+                        explicit_fw = isinstance(req_agents.get(a), dict) and "full_web" in req_agents[a]
+                        if not explicit_fw:
+                            p["agents"][a]["full_web"] = def_web if new_full else False
+                p["full"] = new_full
+                p["access_mode"] = am
+            elif "full" in body:
                 new_full = body["full"] is True
                 if new_full != p["full"]:
                     req_agents = body.get("agents") if isinstance(body.get("agents"), dict) else {}
@@ -1561,6 +2102,7 @@ class App:
                         if not explicit_fw:
                             p["agents"][a]["full_web"] = def_web if new_full else False
                 p["full"] = new_full
+                p["access_mode"] = "full" if new_full else "read_only"
             if p.get("conversation_mode") == "team":
                 try:
                     validate_team(p["team"],[a for a,v in p["agents"].items() if v["enabled"]],self._team_family)
@@ -1575,10 +2117,11 @@ class App:
             except OSError:
                 self.chat.panel = old_panel
                 raise
+            self._bump_state("state", {"chat_id": self.chat.id})
             return self.chat.panel
 
     def update_chat_settings(self, body):
-        """Persist per-chat settings (dispatch_mode, cli_resume, leader, etc.) on the current thread."""
+        """Persist per-chat settings (dispatch_mode, cli_resume, access_mode, leader, etc.) on the current thread."""
         if not isinstance(body, dict):
             raise RuntimeError("Settings payload must be an object.")
         return self.update_panel(body)
@@ -1902,7 +2445,124 @@ class App:
             if "steering" in body:
                 self.chat.steering = config.clean_brief(body["steering"])
             self.chat.save()
-            return {"goal": self.chat.goal, "steering": self.chat.steering}
+            res = {"goal": self.chat.goal, "steering": self.chat.steering}
+            cid = self.chat.id
+        self._bump_state("state", {"chat_id": cid})
+        return res
+
+    # -- Approve-Writes typed PatchArtifact lifecycle
+    def list_patches(self) -> List[Dict[str, Any]]:
+        """Return serialized PatchArtifact cards for the active chat."""
+        with self.state_lock:
+            return [copy.deepcopy(p) for p in (self.chat.patches or []) if isinstance(p, dict)]
+
+    def apply_patch(self, patch_id: Any, expected_sha256: Any) -> Dict[str, Any]:
+        """Fail-closed apply of a pending PatchArtifact card after verifying expected_sha256."""
+        pid = str(patch_id or "").strip()
+        sha = str(expected_sha256 or "").strip()
+        if not pid:
+            raise ValueError("patch_id is required.")
+        if not sha:
+            raise ValueError("expected_sha256 is required.")
+
+        from aigc.verification.diff_review import PatchArtifact
+
+        with self._patch_lock:
+            with self.state_lock:
+                if self.busy:
+                    raise RuntimeError("Stop the current turn before applying a patch.")
+                chat = self.chat
+                chat_id = chat.id
+                raw = next(
+                    (p for p in (chat.patches or []) if isinstance(p, dict) and p.get("id") == pid),
+                    None,
+                )
+                if raw is None:
+                    raise LookupError(f"Patch not found: {pid}")
+                artifact = PatchArtifact.from_dict(raw)
+                if not artifact.can_apply():
+                    raise RuntimeError(f"Patch {pid} cannot be applied (status={artifact.status}).")
+                if not hmac.compare_digest(artifact.patch_sha256, sha):
+                    raise RuntimeError(f"Patch SHA-256 mismatch for {pid}; refusing to apply.")
+                repo_dir = artifact.repo_dir
+                worktree_dir = artifact.worktree_dir
+                base_commit = artifact.base_commit
+                session_id = artifact.session_id
+
+            try:
+                self.worktrees.apply_worktree_patch(
+                    repo_dir,
+                    worktree_dir,
+                    base_commit,
+                    expected_sha256=sha,
+                )
+            except (WorktreeError, ValueError) as exc:
+                raise RuntimeError(str(exc)) from exc
+
+            try:
+                self.worktrees.discard_worktree(repo_dir, worktree_dir, session_id=session_id)
+            except Exception:
+                pass
+
+            with self.state_lock:
+                artifact.transition("applied")
+                updated = artifact.to_dict()
+                for idx, item in enumerate(chat.patches):
+                    if isinstance(item, dict) and item.get("id") == pid:
+                        chat.patches[idx] = updated
+                        break
+                chat.rev += 1
+                chat.save()
+
+        self._bump_state("patch", {"chat_id": chat_id, "patch_id": pid, "status": "applied"})
+        self._bump_state("state", {"chat_id": chat_id})
+        return updated
+
+    def reject_patch(self, patch_id: Any) -> Dict[str, Any]:
+        """Reject a pending PatchArtifact card and discard its isolated worktree."""
+        pid = str(patch_id or "").strip()
+        if not pid:
+            raise ValueError("patch_id is required.")
+
+        from aigc.verification.diff_review import PatchArtifact
+
+        with self._patch_lock:
+            with self.state_lock:
+                if self.busy:
+                    raise RuntimeError("Stop the current turn before rejecting a patch.")
+                chat = self.chat
+                chat_id = chat.id
+                raw = next(
+                    (p for p in (chat.patches or []) if isinstance(p, dict) and p.get("id") == pid),
+                    None,
+                )
+                if raw is None:
+                    raise LookupError(f"Patch not found: {pid}")
+                artifact = PatchArtifact.from_dict(raw)
+                if artifact.status not in ("pending_approval", "approved"):
+                    raise RuntimeError(f"Patch {pid} cannot be rejected (status={artifact.status}).")
+                repo_dir = artifact.repo_dir
+                worktree_dir = artifact.worktree_dir
+                session_id = artifact.session_id
+
+            try:
+                self.worktrees.discard_worktree(repo_dir, worktree_dir, session_id=session_id)
+            except Exception:
+                pass
+
+            with self.state_lock:
+                artifact.transition("rejected")
+                updated = artifact.to_dict()
+                for idx, item in enumerate(chat.patches):
+                    if isinstance(item, dict) and item.get("id") == pid:
+                        chat.patches[idx] = updated
+                        break
+                chat.rev += 1
+                chat.save()
+
+        self._bump_state("patch", {"chat_id": chat_id, "patch_id": pid, "status": "rejected"})
+        self._bump_state("state", {"chat_id": chat_id})
+        return updated
 
     # -- background checks
     def check_health(self):
@@ -1970,6 +2630,8 @@ class App:
                     "busy": self.busy, "job": self.job, "typing": list(self.typing), "panel": c.panel,
                     "memo": bool((c.memo or {}).get("text")), "goal": c.goal, "steering": c.steering,
                     "queued": queued,
+                    "team_board": copy.deepcopy(c.team_board) if isinstance(c.team_board, dict) else None,
+                    "patches": [copy.deepcopy(p) for p in (c.patches or []) if isinstance(p, dict)],
                     "drafts": {a: {"text": d["text"], "status": d["status"],
                                    "thinking": d.get("thinking", ""), "steps": list(d.get("steps") or []),
                                    "secs": round(time.time() - d["since"])}
@@ -2009,6 +2671,9 @@ class App:
 
     def public_cfg(self):
         c = {k: v for k, v in self.cfg.items() if k != "token"}
+        access_mode = self.cfg.get("access_mode")
+        if access_mode not in _ACCESS_MODES:
+            access_mode = "full" if self.cfg.get("default_full") else "read_only"
         c.update(
             meta=self._agent_meta(),
             health=self.health,
@@ -2020,6 +2685,7 @@ class App:
             verify_policy=self.cfg.get("verify_policy", "manual"),
             dispatch_mode=self.cfg.get("dispatch_mode", "all"),
             cli_resume=bool(self.cfg.get("cli_resume", False)),
+            access_mode=access_mode,
             presets=self.list_presets(),
         )
         return c
@@ -2053,8 +2719,20 @@ class App:
                 candidate["memo_model"] = str(body["memo_model"] or "").strip()[:120]
             if body.get("verify_policy") in config.VERIFY_POLICIES:
                 candidate["verify_policy"] = body["verify_policy"]
-            if "default_full" in body:
-                candidate["default_full"] = bool(body["default_full"])
+            if "access_mode" in body or "access" in body:
+                raw_am = body.get("access_mode") if "access_mode" in body else body.get("access")
+                am = str(raw_am or "").strip().lower()
+                if am not in _ACCESS_MODES:
+                    raise ValueError("access_mode must be 'read_only', 'approve_writes', or 'full'.")
+                candidate["access_mode"] = am
+                candidate["default_full"] = (am == "full")
+            elif "default_full" in body:
+                df = bool(body["default_full"])
+                candidate["default_full"] = df
+                if df:
+                    candidate["access_mode"] = "full"
+                elif candidate.get("access_mode") == "full":
+                    candidate["access_mode"] = "read_only"
             if "default_full_web" in body:
                 candidate["default_full_web"] = bool(body["default_full_web"])
             if "orchestration_enabled" in body:
@@ -2067,11 +2745,13 @@ class App:
                         candidate["bins"][a] = str(body["bins"][a]).strip()[:300]
             config.atomic_write_json(config.CONFIG_PATH, candidate)
             self.cfg = candidate
-            if ("default_full" in body or "default_full_web" in body) and not self.busy:
+            if ("default_full" in body or "default_full_web" in body or "access_mode" in body or "access" in body) and not self.busy:
                 self._apply_global_full_defaults(self.chat.panel, explicit=False)
                 self.chat.panel = self._normalize_panel(self.chat.panel)
                 if self.chat.messages:
                     self.chat.save()
+            cid = self.chat.id
+        self._bump_state("state", {"chat_id": cid})
 
     # -- v1.8 orchestration / independent verification
     def _build_orchestrator(self, panel: Dict[str, Any], cwd: Path, acp_reviewer=None):
@@ -2528,20 +3208,18 @@ class App:
             if previous.messages:
                 previous.save()
             new = Chat(panel=panel)
-            if isinstance(panel, dict):
-                if panel.get("dispatch_mode") in _DISPATCH_MODES:
-                    new.panel["dispatch_mode"] = panel["dispatch_mode"]
-                if "cli_resume" in panel and panel["cli_resume"] is not None:
-                    new.panel["cli_resume"] = bool(panel["cli_resume"])
+            self._copy_panel_extras(new.panel, panel)
             if not setup:
                 self._apply_global_full_defaults(new.panel, explicit=False)
-            if setup or self.cfg.get("default_full") or self.cfg.get("default_full_web"):
+            if setup or self.cfg.get("default_full") or self.cfg.get("default_full_web") or self.cfg.get("access_mode") == "approve_writes":
                 new.panel = self._normalize_panel(new.panel)
                 new.save()
             self.set_current(new)
             if not previous.messages and previous.path.exists():
                 previous.path.unlink()
-            return True
+            new_cid = self.chat.id
+        self._bump_state("state", {"chat_id": new_cid})
+        return True
 
     def open_chat(self, chat_id):
         with self.state_lock:
@@ -2554,7 +3232,9 @@ class App:
                 self.chat.path.unlink()
             c.recover_interrupted_retry()
             self.set_current(c)
-            return True
+            cid = self.chat.id
+        self._bump_state("state", {"chat_id": cid})
+        return True
 
     def delete_chats(self, chat_ids, delete_cli_sessions=False):
         """Delete one or more chat threads, uploads, linked traces, and optionally CLI sessions."""
@@ -2581,6 +3261,7 @@ class App:
         agy_ids = []
         seen_agy = set()
         deleted_current = False
+        worktrees_to_discard = []
 
         with self.state_lock:
             if self.busy:
@@ -2592,6 +3273,9 @@ class App:
             for cid in cleaned:
                 if cid == current_id:
                     deleted_current = True
+                    for p_item in (self.chat.patches or []):
+                        if isinstance(p_item, dict) and p_item.get("status") in ("pending_approval", "approved"):
+                            worktrees_to_discard.append((p_item.get("repo_dir"), p_item.get("worktree_dir"), p_item.get("session_id") or ""))
                     mem_art = extract_chat_artifacts({"messages": self.chat.messages})
                     for ref in mem_art["cli_sessions"]:
                         if ref.get("cli") == "agy" and ref.get("id") not in seen_agy:
@@ -2601,6 +3285,12 @@ class App:
                         if tid not in seen_traces:
                             seen_traces.add(tid)
                             trace_ids.append(tid)
+                else:
+                    loaded = Chat.load(cid)
+                    if loaded is not None:
+                        for p_item in (loaded.patches or []):
+                            if isinstance(p_item, dict) and p_item.get("status") in ("pending_approval", "approved"):
+                                worktrees_to_discard.append((p_item.get("repo_dir"), p_item.get("worktree_dir"), p_item.get("session_id") or ""))
                 res = delete_chat(cid)
                 if res["deleted"] or cid == current_id:
                     deleted.append(cid)
@@ -2637,17 +3327,26 @@ class App:
                         break
                 if next_chat is None:
                     next_chat = Chat(panel=current_panel)
+                    self._copy_panel_extras(next_chat.panel, current_panel)
                 else:
                     next_chat.recover_interrupted_retry()
                 self.set_current(next_chat)
             new_current = self.chat.id
             agy_bin = resolve_bin("gemini", self.cfg) if delete_cli_sessions and agy_ids else None
 
+        for r_dir, w_dir, s_id in worktrees_to_discard:
+            if w_dir:
+                try:
+                    self.worktrees.discard_worktree(r_dir, w_dir, session_id=s_id)
+                except Exception:
+                    pass
+
         agy_res = {"attempted": 0, "deleted": 0, "ok": True, "error": "", "ids": []}
         if delete_cli_sessions and agy_ids:
             from aigc.adapters.gemini import delete_agy_conversations
             agy_res = delete_agy_conversations(agy_ids, binp=agy_bin)
 
+        self._bump_state("state", {"chat_id": new_current})
         return {
             "ok": True,
             "deleted": deleted,
@@ -2813,8 +3512,18 @@ class App:
                 self.cfg["seats"] = seats
                 self.save_cfg()
 
+            handoff = preset.get("handoff") if isinstance(preset.get("handoff"), dict) else {}
+            auto_handoff = (
+                str(handoff.get("mode") or "").strip().lower() == "lead_worker"
+                and bool(handoff.get("auto_handoff"))
+            )
+            handoff_lead = str(handoff.get("lead") or "").strip() if auto_handoff else ""
+
             mode = "team" if preset.get("conversation_mode") == "team" else "direct"
-            leader = preset.get("leader") if preset.get("leader") in avail else (avail[0] if mode == "team" else "")
+            if auto_handoff and handoff_lead in avail:
+                leader = handoff_lead
+            else:
+                leader = preset.get("leader") if preset.get("leader") in avail else (avail[0] if mode == "team" else "")
             team_cfg = {}
             if mode == "team":
                 t_in = preset.get("team") or {}
@@ -2824,6 +3533,11 @@ class App:
                 if not ex:
                     ex = [a for a in avail if a != orch] or [orch]
                 vfy = t_in.get("verifier") if t_in.get("verifier") in avail else ""
+                if vfy:
+                    vf = self._team_family(vfy)
+                    used_fams = {self._team_family(a) for a in [orch, coord, *ex]}
+                    if not vf or vf in used_fams or any(not self._team_family(a) for a in [orch, coord, *ex]):
+                        vfy = ""
                 team_cfg = {
                     "orchestrator": orch,
                     "coordinator": coord,
@@ -2834,24 +3548,43 @@ class App:
                 leader = leader or orch
 
             base_panel = config.DEFAULT_PANEL if new_chat else self.chat.panel
-            candidate = self._configure_conversation(base_panel, {
+            setup_body = {
                 "conversation_mode": mode,
                 "participants": avail,
                 "leader": leader,
                 "team": team_cfg,
-            })
+            }
+            if auto_handoff:
+                setup_body["dispatch_mode"] = "leader"
+            candidate = self._configure_conversation(base_panel, setup_body)
+
+            if self.models and not self.cfg.get("model_catalog"):
+                resolved_models = config.resolve_recipe_models(preset, self.cfg, catalog=self.models)
+            else:
+                resolved_models = config.resolve_recipe_models(preset, self.cfg)
             ov_map = preset.get("agents") or {}
+            tiers_map = preset.get("model_tiers") if isinstance(preset.get("model_tiers"), dict) else {}
             for aid in avail:
-                ov = ov_map.get(aid)
-                if isinstance(ov, dict) and aid in candidate["agents"]:
-                    if "model" in ov:
-                        candidate["agents"][aid]["model"] = str(ov["model"] or "")[:120]
-                    if "effort" in ov:
-                        candidate["agents"][aid]["effort"] = str(ov["effort"] or "")[:32]
-                    if ov.get("mode") in ("normal", "cli"):
-                        candidate["agents"][aid]["mode"] = ov["mode"]
-                    if "web" in ov:
-                        candidate["agents"][aid]["web"] = bool(ov["web"])
+                if aid not in candidate["agents"]:
+                    continue
+                ov = ov_map.get(aid) if isinstance(ov_map.get(aid), dict) else {}
+                if "model" in ov:
+                    candidate["agents"][aid]["model"] = str(ov["model"] or "")[:120]
+                if "effort" in ov:
+                    candidate["agents"][aid]["effort"] = str(ov["effort"] or "")[:32]
+                if ov.get("mode") in ("normal", "cli"):
+                    candidate["agents"][aid]["mode"] = ov["mode"]
+                if "web" in ov:
+                    candidate["agents"][aid]["web"] = bool(ov["web"])
+                if resolved_models.get(aid):
+                    candidate["agents"][aid]["model"] = str(resolved_models[aid])[:120]
+                if not candidate["agents"][aid].get("effort"):
+                    tier_name = str(tiers_map.get(aid) or ov.get("tier") or "").strip().lower()
+                    if tier_name:
+                        vendor = config.base_cli(aid) or (seats.get(aid) or {}).get("base") or ""
+                        tier_eff = config.resolve_tier_effort(vendor, tier_name)
+                        if tier_eff:
+                            candidate["agents"][aid]["effort"] = tier_eff
             self._apply_global_full_defaults(candidate, explicit=False)
             candidate = self._normalize_panel(candidate)
 
@@ -2860,6 +3593,7 @@ class App:
                 if previous.messages:
                     previous.save()
                 c = Chat(panel=candidate)
+                self._copy_panel_extras(c.panel, candidate)
                 if goal:
                     c.goal = config.clean_brief(goal)
                 c.panel = self._normalize_panel(c.panel)
@@ -2873,7 +3607,7 @@ class App:
                     self.chat.goal = config.clean_brief(goal)
                 self.chat.save()
 
-            return {
+            res = {
                 "ok": True,
                 "preset": pid,
                 "name": preset["name"],
@@ -2882,8 +3616,15 @@ class App:
                 "participants": avail,
                 "skipped": unavail,
                 "leader": candidate.get("leader", ""),
+                "dispatch_mode": candidate.get("dispatch_mode", self._effective_dispatch_mode(self.chat)),
                 "conversation_mode": candidate.get("conversation_mode", "direct"),
+                "resolved_models": resolved_models,
             }
+            cid = self.chat.id
+        self._bump_state("state", {"chat_id": cid, "preset": pid})
+        return res
+
+    apply_preset = deploy_preset
 
     def export_md(self, chat_id):
         c = Chat.load(chat_id) if chat_id and chat_id != self.chat.id else self.chat

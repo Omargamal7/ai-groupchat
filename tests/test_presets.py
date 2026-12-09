@@ -146,6 +146,134 @@ class PresetsHttpE2ETests(_ServerTestBase):
         self.assertIn("Synthesized answer", last["text"])
         self.assertIn(("claude", "haiku"), calls)
 
+    def test_lead_worker_dynamic_resolves_tiers_and_sets_auto_handoff(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        chats_mod = importlib.import_module("aigc.storage.chats")
+        self.app.models = {
+            "claude": {"models": [{"id": "opus"}, {"id": "sonnet"}, {"id": "haiku"}]},
+            "gpt": {"models": [{"id": "gpt-7-pro"}, {"id": "gpt-7-mini"}]},
+            "gemini": {"models": [{"id": "gemini-5-pro"}, {"id": "gemini-5-flash"}]},
+        }
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {
+                "id": "lead-worker-dynamic",
+                "new_chat": True,
+                "goal": "Ship dynamic tiers",
+            })
+        self.assertEqual(st, 200, dep)
+        self.assertTrue(dep["ok"])
+        self.assertEqual(dep["leader"], "claude")
+        self.assertEqual(dep["dispatch_mode"], "leader")
+        self.assertEqual(self.app.chat.panel.get("leader"), "claude")
+        self.assertEqual(self.app.chat.panel.get("dispatch_mode"), "leader")
+        self.assertEqual(self.app.chat.panel["agents"]["claude"]["model"], "opus")
+        self.assertEqual(self.app.chat.panel["agents"]["gpt"]["model"], "gpt-7-mini")
+        self.assertEqual(self.app.chat.panel["agents"]["gemini"]["model"], "gemini-5-flash")
+
+        # Persists dispatch_mode across Chat.load + set_current
+        cid = self.app.chat.id
+        reloaded = chats_mod.Chat.load(cid)
+        self.assertIsNotNone(reloaded)
+        self.app.set_current(reloaded)
+        self.assertEqual(self.app.chat.panel.get("dispatch_mode"), "leader")
+        self.assertEqual(self.app.chat.panel.get("leader"), "claude")
+
+    def test_custom_dynamic_preset_preserves_explicit_model_override_and_handoff(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st_save, _hs, saved = self._post("/api/presets", {
+                "name": "Mixed Override Squad",
+                "conversation_mode": "direct",
+                "participants": ["claude", "gpt", "gemini"],
+                "model_tiers": {"claude": "deep", "gpt": "fast", "gemini": "balanced"},
+                "handoff": {
+                    "mode": "lead_worker",
+                    "lead": "gemini",
+                    "workers": ["claude", "gpt"],
+                    "auto_handoff": True,
+                },
+                "agents": {
+                    "gpt": {"model": "gpt-custom-pinned", "effort": "medium", "mode": "cli", "web": False},
+                    "claude": {"model": "", "effort": "", "mode": "normal", "web": False},
+                    "gemini": {"model": "", "effort": "", "mode": "normal", "web": False},
+                },
+            })
+            self.assertEqual(st_save, 200, saved)
+            pid = saved["preset"]["id"]
+            st_dep, _hd, dep = self._post("/api/presets/deploy", {"id": pid, "new_chat": True})
+        self.assertEqual(st_dep, 200, dep)
+        self.assertEqual(dep["leader"], "gemini")
+        self.assertEqual(dep["dispatch_mode"], "leader")
+        self.assertEqual(self.app.chat.panel["leader"], "gemini")
+        self.assertEqual(self.app.chat.panel["dispatch_mode"], "leader")
+        # Explicit override kept; unpinned tiers resolved dynamically
+        self.assertEqual(self.app.chat.panel["agents"]["gpt"]["model"], "gpt-custom-pinned")
+        self.assertEqual(self.app.chat.panel["agents"]["claude"]["model"], "opus")
+        self.assertEqual(self.app.chat.panel["agents"]["gemini"]["model"], "gemini-4-neon-medium")
+        # Tier effort hint filled when agent effort was blank
+        self.assertEqual(self.app.chat.panel["agents"]["claude"]["effort"], "high")
+        self.assertEqual(self.app.chat.panel["agents"]["gpt"]["effort"], "medium")
+
+    def test_skills_api_and_progressive_skill_injection_during_turn(self):
+        cfg_mod = importlib.import_module("aigc.config")
+        app_mod = importlib.import_module("aigc.chat.app")
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+
+        # Unauthenticated request rejected
+        st_unauth, _, _ = self._api_get("/api/skills")
+        self.assertEqual(st_unauth, 401)
+
+        # Empty when no skills dir exists
+        st_empty, _, body_empty = self._get("/api/skills")
+        self.assertEqual(st_empty, 200)
+        self.assertEqual(body_empty, {"skills": []})
+
+        # Create a local progressive skill in isolated SKILLS_DIR
+        cfg_mod.SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        (cfg_mod.SKILLS_DIR / "perf-audit.md").write_text(
+            "---\n"
+            "name: Perf Audit\n"
+            "description: Check latency hotspots before changing code\n"
+            "triggers: [benchmark, profiler]\n"
+            "---\n"
+            "Always measure p95 latency before and after optimizing.\n",
+            encoding="utf-8",
+        )
+
+        st_list, _, body_list = self._get("/api/skills")
+        self.assertEqual(st_list, 200)
+        self.assertEqual(len(body_list["skills"]), 1)
+        sk = body_list["skills"][0]
+        self.assertEqual(sk["id"], "perf-audit")
+        self.assertEqual(sk["name"], "Perf Audit")
+        self.assertNotIn("body", sk)
+
+        seen_prompts = []
+
+        def fake_gpt(_runner, _binp, _sel, _cwd, rules, convo, _timeout, _draft, _att):
+            seen_prompts.append((rules, convo))
+            return {"ok": True, "text": "Measured."}
+
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {"gpt": fake_gpt}):
+            # Unrelated message -> zero skill injection
+            st1, _, _ = self._post("/api/send", {"text": "@gpt hello world"})
+            self.assertEqual(st1, 200)
+            self._wait_idle(timeout=5.0)
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertNotIn("Active skills", seen_prompts[-1][1])
+            self.assertNotIn("Always measure p95 latency", seen_prompts[-1][1])
+
+            # Explicit $perf-audit reference -> skill body injected at prompt tail
+            st2, _, _ = self._post("/api/send", {"text": "@gpt run $perf-audit on api"})
+            self.assertEqual(st2, 200)
+            self._wait_idle(timeout=5.0)
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("Active skills", seen_prompts[-1][1])
+            self.assertIn("Always measure p95 latency", seen_prompts[-1][1])
+            # Static system head remains invariant
+            self.assertEqual(seen_prompts[0][0], seen_prompts[1][0])
+
 
 if __name__ == "__main__":
     unittest.main()
