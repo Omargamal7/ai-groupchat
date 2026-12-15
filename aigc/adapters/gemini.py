@@ -7,6 +7,12 @@ from aigc import config
 from aigc.adapters.runner import _json_line, tail
 
 _SAFE_AGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$", re.I)
+
+
+def model_encodes_effort(model: str) -> bool:
+    """Return True when an Antigravity model ID already encodes an effort suffix (e.g. gemini-4-neon-high)."""
+    return bool(_EFFORT_SUFFIX_RE.search(str(model or "").strip()))
 
 # Keep single -p argv below Linux MAX_ARG_STRLEN (128 KiB) to prevent OS E2BIG launch failures.
 GEMINI_MAX_PROMPT_BYTES = 112 * 1024
@@ -124,8 +130,11 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         cmd += ["--add-dir", d]
     if sel["model"]:
         cmd += ["--model", sel["model"]]
-    if sel["effort"]:
-        cmd += ["--effort", sel["effort"]]
+    eff = str(sel.get("effort") or "").strip()
+    if eff and model_encodes_effort(sel.get("model") or ""):
+        eff = ""
+    if eff:
+        cmd += ["--effort", eff]
     cmd += ["-p", bound_gemini_prompt(rules, convo)]   # agy takes the prompt from -p; stdin stays closed
     result = {}
     init_meta = {}
@@ -171,7 +180,11 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
 
     runner_aid = str(sel.get("aid") or "").strip() or "gemini"
     r = runner.call(runner_aid, cmd, None, timeout, cwd, on_line)
-    meta = {k: sel[k] for k in ("model", "effort") if sel[k]}
+    meta = {}
+    if sel.get("model"):
+        meta["model"] = sel["model"]
+    if eff:
+        meta["effort"] = eff
     usage = result.get("stats") or result.get("usage")
     if isinstance(usage, dict) and usage:
         meta["usage"] = dict(usage)

@@ -226,13 +226,13 @@ class PresetsHttpE2ETests(_ServerTestBase):
                 "begoodboy-cloud-optimizer",
                 ("seat-claude-bgb-lead", "sonnet", "high", False),
                 ("seat-gpt-bgb-ci", "gpt-7-pro", "medium", True),
-                ("seat-gemini-bgb-pipe", "gemini-5-pro", "medium", True),
+                ("seat-gemini-bgb-pipe", "gemini-5-pro", "", True),
             ),
             (
                 "aigc-efficiency-planner",
                 ("seat-claude-aigc-lead", "opus", "high", False),
                 ("seat-gpt-aigc-arch", "gpt-7-pro", "high", True),
-                ("seat-gemini-aigc-flow", "gemini-5-pro", "high", True),
+                ("seat-gemini-aigc-flow", "gemini-5-pro", "", True),
             ),
         ]
         with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):

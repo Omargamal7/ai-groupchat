@@ -104,9 +104,9 @@ MODEL_TIERS = {
         "deep":     {"prefer": ("astra", "pro", "max", "o3", "o1", "high", "deep"), "effort": "high"},
     },
     "gemini": {
-        "fast":     {"prefer": ("flash", "lite", "carbon", "low", "fast"), "effort": "low"},
-        "balanced": {"prefer": ("neon-medium", "medium", "balanced", "pro", "neon"), "effort": "medium"},
-        "deep":     {"prefer": ("neon-high", "ultra", "thinking", "high", "pro"), "effort": "high"},
+        "fast":     {"prefer": ("flash", "lite", "carbon", "low", "fast"), "effort": ""},
+        "balanced": {"prefer": ("neon-medium", "medium", "balanced", "pro", "neon"), "effort": ""},
+        "deep":     {"prefer": ("neon-high", "ultra", "thinking", "high", "pro"), "effort": ""},
     },
 }
 
@@ -544,7 +544,7 @@ BUILTIN_PRESETS = {
         "agents": {
             "seat-claude-bgb-lead": {"model": "", "effort": "high", "mode": "cli", "web": False},
             "seat-gpt-bgb-ci": {"model": "", "effort": "medium", "mode": "cli", "web": True},
-            "seat-gemini-bgb-pipe": {"model": "", "effort": "medium", "mode": "cli", "web": True},
+            "seat-gemini-bgb-pipe": {"model": "", "effort": "", "mode": "cli", "web": True},
         },
         "seats": {
             "seat-claude-bgb-lead": {
@@ -587,7 +587,7 @@ BUILTIN_PRESETS = {
                 "base": "gemini",
                 "name": "BGB Content & Cloud Flow Analyst",
                 "model": "",
-                "effort": "medium",
+                "effort": "",
                 "mode": "cli",
                 "role": (
                     "INSPECT & ANALYZE ONLY (strictly read-only—never edit files). "
@@ -630,7 +630,7 @@ BUILTIN_PRESETS = {
         "agents": {
             "seat-claude-aigc-lead": {"model": "", "effort": "high", "mode": "cli", "web": False},
             "seat-gpt-aigc-arch": {"model": "", "effort": "high", "mode": "cli", "web": True},
-            "seat-gemini-aigc-flow": {"model": "", "effort": "high", "mode": "cli", "web": True},
+            "seat-gemini-aigc-flow": {"model": "", "effort": "", "mode": "cli", "web": True},
         },
         "seats": {
             "seat-claude-aigc-lead": {
@@ -673,7 +673,7 @@ BUILTIN_PRESETS = {
                 "base": "gemini",
                 "name": "AIGC UX & Workflow Analyst",
                 "model": "",
-                "effort": "high",
+                "effort": "",
                 "mode": "cli",
                 "role": (
                     "INSPECT & ANALYZE ONLY (strictly read-only—never edit files). "

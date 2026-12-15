@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from aigc.adapters.gemini import GEMINI_MAX_PROMPT_BYTES, bound_gemini_prompt, run_gemini
+from aigc.adapters.gemini import GEMINI_MAX_PROMPT_BYTES, bound_gemini_prompt, model_encodes_effort, run_gemini
 from aigc.chat.memo_policy import MemoBackoffTracker, is_effort_rejected_error
 from aigc.chat.team import (
     TEAM_STAGE_PAYLOAD_MAX_BYTES,
@@ -189,6 +189,62 @@ class GeminiPromptCeilingTests(unittest.TestCase):
         p_val = cmd[cmd.index("-p") + 1]
         self.assertLessEqual(len(p_val.encode("utf-8")), GEMINI_MAX_PROMPT_BYTES)
         self.assertIn("TAIL", p_val)
+
+    def test_run_gemini_omits_effort_when_model_id_already_encodes_effort(self):
+        for m in ("gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-low", "gemini-4-neon-xhigh", "gemini-4-neon-max"):
+            self.assertTrue(model_encodes_effort(m), m)
+        for m in ("", "gemini-5-pro", "gemini-3-flash", "gemini-4-neon"):
+            self.assertFalse(model_encodes_effort(m), m)
+
+        captured_cmds = []
+
+        class SpyRunner:
+            def call(self, aid, cmd, stdin_text, timeout, cwd, on_line):
+                captured_cmds.append(list(cmd))
+                on_line(json.dumps({"event": "init", "init": {"agent": "groupchat-normal"}}))
+                on_line(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}))
+                return {"rc": 0, "out": "", "err": "", "aborted": "", "timed_out": False}
+
+        class QuietDraft:
+            def append(self, _t):
+                pass
+
+            def status(self, _s):
+                pass
+
+        # Suffixed model + effort -> --effort MUST be omitted to avoid agy conflict error.
+        res1 = run_gemini(
+            SpyRunner(),
+            "/fake/agy",
+            {"mode": "normal", "model": "gemini-4-neon-high", "effort": "medium", "full": False, "web": False},
+            Path("."),
+            "rules",
+            "convo",
+            30,
+            QuietDraft(),
+            {"dirs": []},
+        )
+        self.assertTrue(res1["ok"], res1)
+        self.assertIn("--model", captured_cmds[0])
+        self.assertNotIn("--effort", captured_cmds[0])
+        self.assertNotIn("effort", res1["meta"])
+
+        # Non-suffixed model + effort -> --effort MUST still be passed.
+        res2 = run_gemini(
+            SpyRunner(),
+            "/fake/agy",
+            {"mode": "normal", "model": "gemini-5-pro", "effort": "high", "full": False, "web": False},
+            Path("."),
+            "rules",
+            "convo",
+            30,
+            QuietDraft(),
+            {"dirs": []},
+        )
+        self.assertTrue(res2["ok"], res2)
+        self.assertIn("--effort", captured_cmds[1])
+        self.assertEqual(captured_cmds[1][captured_cmds[1].index("--effort") + 1], "high")
+        self.assertEqual(res2["meta"].get("effort"), "high")
 
 
 class SkillsCacheTests(unittest.TestCase):
