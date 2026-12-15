@@ -21,6 +21,7 @@ from aigc.adapters import catalog
 from aigc.adapters.registry import AgentRegistry, FREE_ROLES
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
 from aigc.chat.team import clean_team, resume_team_board, run_team, validate_team
+from aigc.chat.memo_policy import MemoBackoffTracker, is_effort_rejected_error
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
 from aigc.execution.workspaces import WorktreeError, WorktreeManager, diff_snapshots, files_note, snapshot_dir
 from aigc.intelligence.skills import format_active_skills, list_skills, match_skills
@@ -370,6 +371,7 @@ class App:
         self.busy = False
         self.job = ""               # what a multi-step job is doing ("Round 2 of 5", "Summing up · Claude")
         self.memo_busy = False
+        self.memo_backoff = MemoBackoffTracker()
         self.typing = []
         self.drafts = {}            # aid -> {"text", "status", "since"} while a reply streams
         self.pending_uploads = {}   # upload id -> attachment meta, until it is sent with a message
@@ -1955,6 +1957,8 @@ class App:
             size += len(block) + 2
         if size < config.MEMO_MIN_BACKLOG:
             return
+        if self.memo_backoff.should_skip(chat.id, take[-1][0]):
+            return
         self.memo_busy = True
         threading.Thread(target=self._memo, args=(chat.id, aid, take), daemon=True).start()
 
@@ -1987,7 +1991,7 @@ class App:
                 prompt_chars=prompt_chars, response_chars=len(r.get("text") or ""),
                 ok=bool(r.get("ok")), error="" if r.get("ok") else str(r.get("error") or ""),
             )
-            if not r.get("ok"):                # this model may not take "low": try its default effort
+            if not r.get("ok") and is_effort_rejected_error(r.get("error"), timed_out=bool(r.get("timed_out"))):  # retry default effort only if rejected
                 sel["effort"] = ""
                 t_call = time.monotonic()
                 r = catalog.RUNNERS[aid](self.bg_runner, binp, sel, config.WORK_DIR, rules, convo, timeout, QuietDraft(), nothing)
@@ -1999,7 +2003,11 @@ class App:
                     ok=bool(r.get("ok")), error="" if r.get("ok") else str(r.get("error") or ""),
                 )
             text = (r.get("text") or "").strip() if r.get("ok") else ""
+            if not r.get("ok"):
+                self.memo_backoff.record_failure(chat_id, take[-1][0])
+                return
             if not text or is_pass(text):
+                self.memo_backoff.record_failure(chat_id, take[-1][0])
                 return
             with self.state_lock:
                 # save into whichever object holds this thread now (it may have been reopened meanwhile)
@@ -2007,6 +2015,7 @@ class App:
                 if dst:
                     dst.memo = {"upto": take[-1][0], "text": text[:8000], "by": aid, "ts": time.time()}
                     dst.save()
+                    self.memo_backoff.record_success(chat_id)
         finally:
             self.memo_busy = False
 
