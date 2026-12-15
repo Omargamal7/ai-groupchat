@@ -214,6 +214,46 @@ class PresetsHttpE2ETests(_ServerTestBase):
         self.assertEqual(self.app.chat.panel["agents"]["claude"]["effort"], "high")
         self.assertEqual(self.app.chat.panel["agents"]["gpt"]["effort"], "medium")
 
+    def test_efficiency_planner_presets_deploy_read_only_seats_and_dynamic_tiers(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        self.app.models = {
+            "claude": {"models": [{"id": "opus"}, {"id": "sonnet"}, {"id": "haiku"}]},
+            "gpt": {"models": [{"id": "gpt-7-pro"}, {"id": "gpt-7"}, {"id": "gpt-7-mini"}]},
+            "gemini": {"models": [{"id": "gemini-5-pro"}, {"id": "gemini-5-medium"}, {"id": "gemini-5-flash"}]},
+        }
+        cases = [
+            ("begoodboy-cloud-optimizer", "seat-claude-bgb-lead", "seat-gpt-bgb-ci", "seat-gemini-bgb-pipe"),
+            ("aigc-efficiency-planner", "seat-claude-aigc-lead", "seat-gpt-aigc-arch", "seat-gemini-aigc-flow"),
+        ]
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st_list, _hl, body = self._get("/api/presets")
+            self.assertEqual(st_list, 200)
+            by_id = {p["id"]: p for p in body["presets"]}
+            for pid, lead, w1, w2 in cases:
+                self.assertIn(pid, by_id)
+                self.assertTrue(by_id[pid]["builtin"])
+                st, _h, dep = self._post("/api/presets/deploy", {"id": pid, "new_chat": True})
+                self.assertEqual(st, 200, dep)
+                self.assertTrue(dep["ok"])
+                self.assertEqual(dep["conversation_mode"], "team")
+                self.assertEqual(dep["leader"], lead)
+                self.assertEqual(dep["dispatch_mode"], "leader")
+                self.assertEqual(dep["participants"], [lead, w1, w2])
+                self.assertEqual(self.app.chat.panel["team"]["orchestrator"], lead)
+                self.assertEqual(self.app.chat.panel["team"]["coordinator"], lead)
+                self.assertEqual(self.app.chat.panel["team"]["executors"], [w1, w2])
+                self.assertEqual(self.app.chat.panel["team"]["verifier"], "")
+                self.assertEqual(self.app.chat.panel["team"]["policy"], "always")
+                self.assertEqual(self.app.chat.panel["agents"][lead]["model"], "opus")
+                self.assertEqual(self.app.chat.panel["agents"][w1]["model"], "gpt-7")
+                self.assertEqual(self.app.chat.panel["agents"][w2]["model"], "gemini-5-medium")
+                self.assertFalse(self.app.chat.panel["full"])
+                for sid in (lead, w1, w2):
+                    self.assertIn(sid, self.app.cfg["seats"])
+                    self.assertEqual(self.app.chat.panel["agents"][sid]["mode"], "cli")
+                    self.assertTrue(self.app.chat.panel["agents"][sid]["web"])
+                    self.assertIn("ONLY", self.app.cfg["seats"][sid]["role"])
+
     def test_skills_api_and_progressive_skill_injection_during_turn(self):
         cfg_mod = importlib.import_module("aigc.config")
         app_mod = importlib.import_module("aigc.chat.app")

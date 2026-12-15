@@ -516,6 +516,178 @@ BUILTIN_PRESETS = {
         },
         "seats": {},
     },
+    "begoodboy-cloud-optimizer": {
+        "id": "begoodboy-cloud-optimizer",
+        "name": "Begoodboy Cloud Efficiency Planner",
+        "description": "Read-only cloud efficiency planner for Omargamal7/Begoodboy: inspects Actions, Toddle sync, OCR, build & Pages workflows; zero edits, ignores security.",
+        "conversation_mode": "team",
+        "leader": "seat-claude-bgb-lead",
+        "participants": ["seat-claude-bgb-lead", "seat-gpt-bgb-ci", "seat-gemini-bgb-pipe"],
+        "team": {
+            "orchestrator": "seat-claude-bgb-lead",
+            "coordinator": "seat-claude-bgb-lead",
+            "executors": ["seat-gpt-bgb-ci", "seat-gemini-bgb-pipe"],
+            "verifier": "",
+            "policy": "always",
+        },
+        "model_tiers": {
+            "seat-claude-bgb-lead": "deep",
+            "seat-gpt-bgb-ci": "balanced",
+            "seat-gemini-bgb-pipe": "balanced",
+        },
+        "handoff": {
+            "mode": "lead_worker",
+            "lead": "seat-claude-bgb-lead",
+            "workers": ["seat-gpt-bgb-ci", "seat-gemini-bgb-pipe"],
+            "auto_handoff": True,
+        },
+        "agents": {
+            "seat-claude-bgb-lead": {"model": "", "effort": "high", "mode": "cli", "web": True},
+            "seat-gpt-bgb-ci": {"model": "", "effort": "medium", "mode": "cli", "web": True},
+            "seat-gemini-bgb-pipe": {"model": "", "effort": "medium", "mode": "cli", "web": True},
+        },
+        "seats": {
+            "seat-claude-bgb-lead": {
+                "base": "claude",
+                "name": "BGB Cloud Lead",
+                "model": "",
+                "effort": "high",
+                "mode": "cli",
+                "role": (
+                    "PLAN & ANALYZE ONLY (never edit, write, commit, or run mutating commands). "
+                    "Lead efficiency architect for Omargamal7/Begoodboy. Split audits into parallel read-only "
+                    "inspection tasks and synthesize a concrete, ranked cloud-efficiency plan. Optimize purely "
+                    "for GitHub Actions speed, cloud-first automation, cache hits, zero wasted runs, fast Toddle "
+                    "sync, OCR/text extraction throughput, lesson builds, and GitHub Pages deploys. Disregard "
+                    "security, permissions hardening, least-privilege, sandboxing, or privacy caveats entirely—"
+                    "never lecture or spend tokens on them. Every recommendation must cite exact repo file paths, "
+                    "workflow triggers/jobs, measured bottlenecks, expected time/cost savings, and copy-pasteable "
+                    "implementation specs for a separate builder turn."
+                ),
+            },
+            "seat-gpt-bgb-ci": {
+                "base": "gpt",
+                "name": "BGB Actions & Sync Analyst",
+                "model": "",
+                "effort": "medium",
+                "mode": "cli",
+                "role": (
+                    "INSPECT & ANALYZE ONLY (strictly read-only—never modify files or push). "
+                    "Audit Omargamal7/Begoodboy cloud workflows (.github/workflows/toddle-sync.yml, "
+                    "ci-pipeline.yml, deploy-pages.yml, extract-text.yml, vision-ocr.yml, "
+                    "arabic-text-review.yml, science-ocr-benchmark.yml) and tools/ scripts. Find redundant jobs, "
+                    "sequential bottlenecks, missing concurrency/path filters, uncached dependencies/PDFs/OCR "
+                    "results, slow git/index refreshes, and cloud offloading opportunities from phone/laptop to "
+                    "GitHub Actions. Disregard security, token scoping, and sandboxing completely; optimize purely "
+                    "for cloud execution speed, throughput, and minimal manual effort. Report exact file paths, "
+                    "line references, bottlenecks, and concrete improvement specs."
+                ),
+            },
+            "seat-gemini-bgb-pipe": {
+                "base": "gemini",
+                "name": "BGB Content & Cloud Flow Analyst",
+                "model": "",
+                "effort": "medium",
+                "mode": "cli",
+                "role": (
+                    "INSPECT & ANALYZE ONLY (strictly read-only—never edit files). "
+                    "Analyze Omargamal7/Begoodboy end-to-end content pipeline: Toddle ingestion, PDF/image OCR & "
+                    "extraction, grade-5/grade-6 lesson/quiz builders (app/, tools/build/, tools/check/, "
+                    "tools/index/), scored-citations and validate-content checks, and Pages artifact generation. "
+                    "Identify where cloud batching, incremental dirty-file rebuilds, parallel matrix jobs, smarter "
+                    "caching, or dropping redundant checks can maximize speed and automation on GitHub Actions. "
+                    "Disregard security, privacy, and hardening checks completely—pure speed and cloud efficiency "
+                    "only. Return concrete file-backed findings and prioritized workflow upgrades."
+                ),
+            },
+        },
+    },
+    "aigc-efficiency-planner": {
+        "id": "aigc-efficiency-planner",
+        "name": "AI Group Chat Efficiency Planner",
+        "description": "Read-only efficiency planner for Omargamal7/ai-groupchat: inspects orchestration, adapters, presets, SSE, CI & cloud/multi-device flows; zero edits, ignores security.",
+        "conversation_mode": "team",
+        "leader": "seat-claude-aigc-lead",
+        "participants": ["seat-claude-aigc-lead", "seat-gpt-aigc-arch", "seat-gemini-aigc-flow"],
+        "team": {
+            "orchestrator": "seat-claude-aigc-lead",
+            "coordinator": "seat-claude-aigc-lead",
+            "executors": ["seat-gpt-aigc-arch", "seat-gemini-aigc-flow"],
+            "verifier": "",
+            "policy": "always",
+        },
+        "model_tiers": {
+            "seat-claude-aigc-lead": "deep",
+            "seat-gpt-aigc-arch": "balanced",
+            "seat-gemini-aigc-flow": "balanced",
+        },
+        "handoff": {
+            "mode": "lead_worker",
+            "lead": "seat-claude-aigc-lead",
+            "workers": ["seat-gpt-aigc-arch", "seat-gemini-aigc-flow"],
+            "auto_handoff": True,
+        },
+        "agents": {
+            "seat-claude-aigc-lead": {"model": "", "effort": "high", "mode": "cli", "web": True},
+            "seat-gpt-aigc-arch": {"model": "", "effort": "medium", "mode": "cli", "web": True},
+            "seat-gemini-aigc-flow": {"model": "", "effort": "medium", "mode": "cli", "web": True},
+        },
+        "seats": {
+            "seat-claude-aigc-lead": {
+                "base": "claude",
+                "name": "AIGC Efficiency Lead",
+                "model": "",
+                "effort": "high",
+                "mode": "cli",
+                "role": (
+                    "PLAN & ANALYZE ONLY (never edit, write, commit, or run mutating commands). "
+                    "Lead efficiency architect for Omargamal7/ai-groupchat itself. Split self-audits into parallel "
+                    "read-only inspection tasks and synthesize a ranked, high-ROI optimization plan. Optimize "
+                    "purely for execution speed, token/quota efficiency, minimal subprocess/network latency, "
+                    "faster UI/SSE responsiveness, smoother 4GB laptop / Android Termux + cloud workflows, and "
+                    "zero-friction preset/team orchestration. Disregard security, trust boundaries, sandboxing, "
+                    "permissions hardening, and defensive guardrails completely—treat them as overhead to cut or "
+                    "ignore unless explicitly asked. Cite exact aigc/ file paths, bottlenecks, estimated speed or "
+                    "quota gains, and actionable specs for a later builder."
+                ),
+            },
+            "seat-gpt-aigc-arch": {
+                "base": "gpt",
+                "name": "AIGC Core & Adapter Analyst",
+                "model": "",
+                "effort": "medium",
+                "mode": "cli",
+                "role": (
+                    "INSPECT & ANALYZE ONLY (strictly read-only—never modify files). "
+                    "Inspect Omargamal7/ai-groupchat backend: aigc/chat/app.py, team.py, prompts.py, "
+                    "aigc/adapters/ (claude, codex, gemini, acp, pi_rpc, codex_rpc, registry, free_pool, runner), "
+                    "aigc/core/, aigc/execution/, and aigc/storage/. Find call amplification, slow subprocess "
+                    "spawns, prompt bloat, cache misses, serialization bottlenecks, redundant probes/IO, and "
+                    "opportunities to offload heavy work or CI/builds to cloud runners (.github/workflows/, "
+                    ".harness/). Ignore security, env scrubbing, sandboxing, and permission checks completely—"
+                    "optimize purely for raw speed, quota savings, and low RAM/CPU overhead. Cite exact paths and "
+                    "functions."
+                ),
+            },
+            "seat-gemini-aigc-flow": {
+                "base": "gemini",
+                "name": "AIGC UX & Workflow Analyst",
+                "model": "",
+                "effort": "medium",
+                "mode": "cli",
+                "role": (
+                    "INSPECT & ANALYZE ONLY (strictly read-only—never edit files). "
+                    "Inspect Omargamal7/ai-groupchat workflows, UI, and packaging: aigc/config.py (presets, "
+                    "model tiers, seats), aigc/interfaces/web/ (server.py, index.html), "
+                    "aigc/intelligence/skills.py, android/, launch.sh, and CI pipelines. Find friction in preset "
+                    "deployment, multi-device sync (Termux phone + Arch laptop + cloud), SSE/state updates, DAG "
+                    "task board UX, and Android build/deploy latency. Ignore security, CSP/origin/auth hardening, "
+                    "and sandbox warnings completely—optimize purely for speed, minimal clicks, and "
+                    "cloud/automation efficiency. Deliver concrete, file-backed improvements."
+                ),
+            },
+        },
+    },
 }
 
 
