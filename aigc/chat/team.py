@@ -13,6 +13,7 @@ MAX_DAG_TASKS = 6
 MAX_CALLS = 7
 MAX_DAG_CALLS = 12
 MAX_PARALLEL_WORKERS = 2
+MAX_TASK_DESC_CHARS = 4000
 
 # Per-stage prompt budgeting constants (prevents OS argv E2BIG and prompt bloat)
 TEAM_HISTORY_BUDGET_PLAN = 8000
@@ -357,9 +358,11 @@ def parse_obj(text):
     return data
 
 
-def required_text(v, limit):
-    if not isinstance(v, str) or not v.strip() or len(v) > limit:
-        raise ValueError("Missing or oversized team output.")
+def required_text(v, limit, label="team output"):
+    if not isinstance(v, str) or not v.strip():
+        raise ValueError(f"Missing {label}.")
+    if len(v) > limit:
+        raise ValueError(f"Oversized {label} ({len(v)} chars; max {limit}).")
     return v.strip()
 
 
@@ -485,8 +488,8 @@ def _normalize_planned_tasks(raw_tasks, max_tasks=None):
     inline_agents = {}
     for i, item in enumerate(raw_tasks):
         if isinstance(item, str):
-            desc = required_text(item, 2000)
             tid = f"t{i + 1}"
+            desc = required_text(item, MAX_TASK_DESC_CHARS, label=f"task '{tid}' description")
             title = desc.splitlines()[0].strip()[:120]
             board_tasks.append({
                 "id": tid,
@@ -514,7 +517,7 @@ def _normalize_planned_tasks(raw_tasks, max_tasks=None):
                 raw_desc = item.get("task")
             if raw_desc is None:
                 raw_desc = item.get("title")
-            desc = required_text(raw_desc, 2000)
+            desc = required_text(raw_desc, MAX_TASK_DESC_CHARS, label=f"task '{tid}' description")
             raw_title = item.get("title")
             if isinstance(raw_title, str) and raw_title.strip():
                 title = raw_title.strip()[:200]
@@ -996,7 +999,7 @@ def _execute_dag_and_finalize(
             )
             if verdict.get("sha256") != digest or verdict.get("verdict") not in ("approve", "reject"):
                 raise ValueError("Verifier returned an invalid or unbound verdict.")
-            reason = required_text(verdict.get("reason"), 4000)
+            reason = required_text(verdict.get("reason"), 4000, label="verifier reason")
             if verdict["verdict"] != "approve":
                 raise ValueError("Independent review rejected the draft: " + reason)
     except InterruptedError:
@@ -1093,7 +1096,8 @@ def run_team(
             '"assignments":[{"task":0,"agent":"allowed agent ID"},...]} '
             'for complex tasks (flat task strings are also accepted). '
             'Use depends_on only for prerequisite task IDs (no cycles). '
-            'At most three flat tasks (up to six DAG tasks). Assign every task exactly once to an allowed executor. '
+            f'At most three flat tasks (up to six DAG tasks); keep each task desc concise (<= {MAX_TASK_DESC_CHARS} chars). '
+            'Assign every task exactly once to an allowed executor. '
             'No new tasks, agents or tools. ' + policy_rule
         )
     else:
@@ -1102,12 +1106,12 @@ def run_team(
             '{"action":"delegate","tasks":[{"id":"t1","title":"...","desc":"...","depends_on":[]},...]} '
             'for complex tasks (flat task strings are also accepted). '
             'Use depends_on only for prerequisite task IDs (no cycles). '
-            'At most three flat tasks (up to six DAG tasks). ' + policy_rule
+            f'At most three flat tasks (up to six DAG tasks); keep each task desc concise (<= {MAX_TASK_DESC_CHARS} chars). ' + policy_rule
         )
     plan = parse_obj(stage("orchestrator", o, plan_rules, {"allowed_executors": w}))
 
     if plan.get("action") == "direct" and team["policy"] != "always":
-        draft = required_text(plan.get("answer"), 24000)
+        draft = required_text(plan.get("answer"), 24000, label="direct answer")
         if v:
             digest = hashlib.sha256(draft.encode()).hexdigest()
             verdict = parse_obj(
@@ -1120,7 +1124,7 @@ def run_team(
             )
             if verdict.get("sha256") != digest or verdict.get("verdict") not in ("approve", "reject"):
                 raise ValueError("Verifier returned an invalid or unbound verdict.")
-            reason = required_text(verdict.get("reason"), 4000)
+            reason = required_text(verdict.get("reason"), 4000, label="verifier reason")
             if verdict["verdict"] != "approve":
                 raise ValueError("Independent review rejected the draft: " + reason)
         if cancelled():
@@ -1233,7 +1237,7 @@ def resume_team_board(
     """
     if not isinstance(board, dict) or not isinstance(board.get("tasks"), list) or not board["tasks"]:
         raise ValueError("Invalid task board snapshot.")
-    user_answer = required_text(answer, 8000)
+    user_answer = required_text(answer, 8000, label="user answer")
     work_board = copy.deepcopy(board)
     validate_task_dag(work_board["tasks"])
 
@@ -1242,7 +1246,7 @@ def resume_team_board(
         if st not in TASK_STATUSES:
             raise ValueError(f"Task '{t['id']}' has an invalid status: {st!r}")
         t["status"] = st
-        t["desc"] = required_text(t.get("desc") or t.get("title"), 2000)
+        t["desc"] = required_text(t.get("desc") or t.get("title"), MAX_TASK_DESC_CHARS, label=f"task '{t['id']}' description")
         raw_title = t.get("title")
         t["title"] = raw_title.strip()[:200] if isinstance(raw_title, str) and raw_title.strip() else t["desc"].splitlines()[0].strip()[:120]
         t["depends_on"] = list(t.get("depends_on") or [])

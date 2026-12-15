@@ -757,3 +757,56 @@ class TeamDagBoardTests(unittest.TestCase):
         self.assertTrue(verified)
         self.assertTrue(res2.board["verified"])
         self.assertEqual(res2.board["calls"], 7)  # 4 initial + 3 resume
+
+    def test_task_desc_accepts_up_to_4000_chars_and_reports_clear_error_over_limit(self):
+        from aigc.chat.team import MAX_TASK_DESC_CHARS, resume_team_board, run_team
+
+        self.assertEqual(MAX_TASK_DESC_CHARS, 4000)
+        long_desc = "Audit Begoodboy pipeline: " + ("X" * 3500)
+        seen_rules = []
+        plan_ok = {
+            "action": "delegate",
+            "tasks": [{"id": "t1", "title": "Long audit", "desc": long_desc, "depends_on": []}],
+            "assignments": [{"task": 0, "agent": "gemini"}],
+        }
+
+        def call_ok(aid, role, system, prompt):
+            if role == "orchestrator":
+                seen_rules.append(system)
+                return json.dumps(plan_ok)
+            if role == "executor":
+                return "ASK_USER_QUESTION: Confirm scope?"
+            raise AssertionError(f"Unexpected role {role}")
+
+        res = run_team(self._team(), "Audit", {"chat_id": "desc-4k"}, call_ok, lambda: False, lambda *a: None, seed="desc-4k")
+        self.assertTrue(res.paused)
+        self.assertIn("<= 4000 chars", seen_rules[0])
+        self.assertEqual(len(res.board["tasks"][0]["desc"]), len(long_desc))
+
+        # Resuming a board with a 3500-char task desc also succeeds.
+        def call_resume(aid, role, system, prompt):
+            return "Done" if role == "executor" else "Final summary"
+
+        res2 = resume_team_board(
+            res.board, "t1", "All workflows", self._team(), {"chat_id": "desc-4k"},
+            call_resume, lambda: False, lambda *a: None,
+        )
+        self.assertEqual(res2.answer, "Final summary")
+
+        # Over 4000 chars fails closed with the exact task ID, length, and max limit.
+        too_long = "Z" * (MAX_TASK_DESC_CHARS + 15)
+        plan_bad = {
+            "action": "delegate",
+            "tasks": [{"id": "t2", "title": "Huge", "desc": too_long, "depends_on": []}],
+            "assignments": [{"task": 0, "agent": "gemini"}],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            run_team(
+                self._team(), "Audit", {"chat_id": "desc-over"},
+                lambda aid, role, s, p: json.dumps(plan_bad),
+                lambda: False, lambda *a: None, seed="desc-over",
+            )
+        err = str(ctx.exception)
+        self.assertIn("task 't2' description", err)
+        self.assertIn(str(len(too_long)), err)
+        self.assertIn(f"max {MAX_TASK_DESC_CHARS}", err)
