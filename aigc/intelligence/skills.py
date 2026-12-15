@@ -7,18 +7,28 @@ or matched by a trigger keyword.
 """
 
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from aigc import config
 
 MAX_SKILL_BYTES = 64 * 1024  # 64 KiB cap per skill file
+_RECORD_CACHE_MAX = 256
+_RECORD_CACHE_LOCK = threading.Lock()
+_RECORD_CACHE: Dict[Tuple[str, int, int, int], Tuple[Dict[str, Any], str]] = {}
 
 _EXPLICIT_REF_RE = re.compile(
     r"(?:(?<![\w$])\$([a-z0-9][a-z0-9._-]{0,63})|(?<![\w/])/skill:([a-z0-9][a-z0-9._-]{0,63}))(?![\w.-])",
     re.IGNORECASE,
 )
 _SKILL_ID_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+def clear_skills_cache() -> None:
+    """Clear the parsed skill-file cache."""
+    with _RECORD_CACHE_LOCK:
+        _RECORD_CACHE.clear()
 
 
 def _normalize_skill_id(raw: str) -> str:
@@ -146,9 +156,12 @@ def _resolve_skills_dir(skills_dir: Optional[Union[str, Path]] = None) -> Path:
     return Path(skills_dir)
 
 
-def _discover_skill_files(skills_dir: Optional[Union[str, Path]] = None) -> List[Tuple[str, Path, int]]:
-    """Safely discover `*.md` skill files under `skills_dir`.
+def _discover_skill_entries(
+    skills_dir: Optional[Union[str, Path]] = None,
+) -> List[Tuple[str, Path, int, int, int]]:
+    """Safely discover `*.md` skill files under `skills_dir` with stat signatures.
 
+    Returns `(skill_id, resolved_path, size_bytes, mtime_ns, ino)` tuples.
     Ignores dotfiles, symlinks resolving outside `skills_dir`, broken links,
     non-regular files, and files exceeding `MAX_SKILL_BYTES` (64 KiB).
     """
@@ -160,7 +173,7 @@ def _discover_skill_files(skills_dir: Optional[Union[str, Path]] = None) -> List
     except OSError:
         return []
 
-    found: List[Tuple[str, Path, int]] = []
+    found: List[Tuple[str, Path, int, int, int]] = []
     seen_ids = set()
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
@@ -185,25 +198,71 @@ def _discover_skill_files(skills_dir: Optional[Union[str, Path]] = None) -> List
         if resolved == root_resolved or not resolved.is_file():
             continue
         try:
-            size_bytes = resolved.stat().st_size
+            st = resolved.stat()
         except OSError:
             continue
+        size_bytes = int(st.st_size)
         if size_bytes > MAX_SKILL_BYTES:
             continue
         skill_id = _normalize_skill_id(entry.stem)
         if not skill_id or skill_id in seen_ids:
             continue
         seen_ids.add(skill_id)
-        found.append((skill_id, resolved, size_bytes))
+        found.append((skill_id, resolved, size_bytes, int(st.st_mtime_ns), int(st.st_ino)))
     return found
 
 
-def _read_skill_record(skill_id: str, path: Path, size_bytes: int, include_body: bool) -> Optional[Dict[str, Any]]:
+def _discover_skill_files(skills_dir: Optional[Union[str, Path]] = None) -> List[Tuple[str, Path, int]]:
+    """Backward-compatible discovery returning `(skill_id, resolved_path, size_bytes)`."""
+    return [(sid, p, sz) for sid, p, sz, _, _ in _discover_skill_entries(skills_dir)]
+
+
+def _load_parsed_cached(
+    path: Path,
+    size_bytes: int,
+    mtime_ns: Optional[int] = None,
+    ino: Optional[int] = None,
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    if mtime_ns is None or ino is None:
+        try:
+            st = path.stat()
+            mtime_ns = int(st.st_mtime_ns)
+            size_bytes = int(st.st_size)
+            ino = int(st.st_ino)
+        except OSError:
+            return None
+
+    key = (str(path), int(mtime_ns), int(size_bytes), int(ino))
+    with _RECORD_CACHE_LOCK:
+        cached = _RECORD_CACHE.get(key)
+    if cached is not None:
+        return cached
+
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    meta, body = parse_frontmatter(raw)
+    parsed = parse_frontmatter(raw)
+    with _RECORD_CACHE_LOCK:
+        if len(_RECORD_CACHE) >= _RECORD_CACHE_MAX and key not in _RECORD_CACHE:
+            oldest = next(iter(_RECORD_CACHE))
+            _RECORD_CACHE.pop(oldest, None)
+        _RECORD_CACHE[key] = parsed
+    return parsed
+
+
+def _read_skill_record(
+    skill_id: str,
+    path: Path,
+    size_bytes: int,
+    include_body: bool,
+    mtime_ns: Optional[int] = None,
+    ino: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    parsed = _load_parsed_cached(path, size_bytes, mtime_ns=mtime_ns, ino=ino)
+    if parsed is None:
+        return None
+    meta, body = parsed
     record: Dict[str, Any] = {
         "id": skill_id,
         "name": str(meta.get("name") or skill_id).strip()[:120] or skill_id,
@@ -219,8 +278,8 @@ def _read_skill_record(skill_id: str, path: Path, size_bytes: int, include_body:
 def list_skills(skills_dir: Optional[Union[str, Path]] = None) -> List[Dict[str, Any]]:
     """Return metadata-only compact catalog of discovered skills (no bodies)."""
     out: List[Dict[str, Any]] = []
-    for skill_id, path, size_bytes in _discover_skill_files(skills_dir):
-        rec = _read_skill_record(skill_id, path, size_bytes, include_body=False)
+    for skill_id, path, size_bytes, mtime_ns, ino in _discover_skill_entries(skills_dir):
+        rec = _read_skill_record(skill_id, path, size_bytes, include_body=False, mtime_ns=mtime_ns, ino=ino)
         if rec is not None:
             out.append(rec)
     return out
@@ -231,9 +290,9 @@ def load_skill(skill_id: str, skills_dir: Optional[Union[str, Path]] = None) -> 
     target = _normalize_skill_id(skill_id)
     if not target:
         return None
-    for sid, path, size_bytes in _discover_skill_files(skills_dir):
+    for sid, path, size_bytes, mtime_ns, ino in _discover_skill_entries(skills_dir):
         if sid == target:
-            return _read_skill_record(sid, path, size_bytes, include_body=True)
+            return _read_skill_record(sid, path, size_bytes, include_body=True, mtime_ns=mtime_ns, ino=ino)
     return None
 
 
@@ -289,11 +348,13 @@ def match_skills(
     if max_skills <= 0 or max_chars <= 0:
         return []
 
-    discovered = _discover_skill_files(skills_dir)
+    discovered = _discover_skill_entries(skills_dir)
     if not discovered:
         return []
 
-    by_id: Dict[str, Tuple[Path, int]] = {sid: (p, sz) for sid, p, sz in discovered}
+    by_id: Dict[str, Tuple[Path, int, int, int]] = {
+        sid: (p, sz, mtime_ns, ino) for sid, p, sz, mtime_ns, ino in discovered
+    }
     explicit_refs = _extract_explicit_refs(text)
 
     ordered_candidates: List[Tuple[str, str]] = []  # (skill_id, match_reason)
@@ -308,10 +369,10 @@ def match_skills(
     # 2. Trigger keyword matches next (only if we still have room for more skills).
     if len(ordered_candidates) < max_skills:
         trigger_hits: List[Tuple[int, str]] = []
-        for sid, path, size_bytes in discovered:
+        for sid, path, size_bytes, mtime_ns, ino in discovered:
             if sid in chosen_ids:
                 continue
-            meta_rec = _read_skill_record(sid, path, size_bytes, include_body=False)
+            meta_rec = _read_skill_record(sid, path, size_bytes, include_body=False, mtime_ns=mtime_ns, ino=ino)
             if not meta_rec:
                 continue
             hits = sum(1 for trig in meta_rec["triggers"] if _trigger_matches(trig, text))
@@ -328,8 +389,8 @@ def match_skills(
     for sid, reason in ordered_candidates:
         if len(results) >= max_skills or remaining_chars <= 0:
             break
-        path, size_bytes = by_id[sid]
-        rec = _read_skill_record(sid, path, size_bytes, include_body=True)
+        path, size_bytes, mtime_ns, ino = by_id[sid]
+        rec = _read_skill_record(sid, path, size_bytes, include_body=True, mtime_ns=mtime_ns, ino=ino)
         if rec is None:
             continue
         body = _truncate_text(rec.get("body", ""), remaining_chars)

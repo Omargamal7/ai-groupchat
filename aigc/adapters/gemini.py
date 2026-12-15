@@ -8,6 +8,65 @@ from aigc.adapters.runner import _json_line, tail
 
 _SAFE_AGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
 
+# Keep single -p argv below Linux MAX_ARG_STRLEN (128 KiB) to prevent OS E2BIG launch failures.
+GEMINI_MAX_PROMPT_BYTES = 112 * 1024
+_TRUNC_MARKER = "\n\n[… prompt middle truncated to fit OS argv limit (<= 112 KiB UTF-8) …]\n\n"
+
+
+def _utf8_head(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _utf8_tail(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+def bound_gemini_prompt(rules: str, convo: str, max_bytes: int = GEMINI_MAX_PROMPT_BYTES) -> str:
+    """Combine rules + convo for `agy -p` while enforcing a strict UTF-8 byte ceiling."""
+    r = str(rules or "")
+    c = str(convo or "")
+    full = r + "\n\n" + c
+    cap = max(2048, int(max_bytes or GEMINI_MAX_PROMPT_BYTES))
+    if len(full.encode("utf-8")) <= cap:
+        return full
+
+    sep = "\n\n"
+    sep_bytes = len(sep.encode("utf-8"))
+    marker_bytes = len(_TRUNC_MARKER.encode("utf-8"))
+
+    # Keep system rules intact (capped to 1/3 of total budget only if rules itself is huge).
+    rules_cap = max(512, cap // 3)
+    if len(r.encode("utf-8")) > rules_cap:
+        r = _utf8_head(r, max(256, rules_cap - 32)).rstrip() + "\n[… rules truncated …]"
+
+    remaining = cap - len(r.encode("utf-8")) - sep_bytes
+    if remaining <= marker_bytes + 64:
+        return _utf8_head(r + sep + c, cap)
+
+    c_bytes = c.encode("utf-8")
+    if len(c_bytes) <= remaining:
+        return r + sep + c
+
+    # Preserve both the static framing head and the dynamic latest request / goal tail.
+    content_budget = remaining - marker_bytes
+    head_budget = int(content_budget * 0.35)
+    tail_budget = content_budget - head_budget
+    clipped_c = _utf8_head(c, head_budget) + _TRUNC_MARKER + _utf8_tail(c, tail_budget)
+    out = r + sep + clipped_c
+    if len(out.encode("utf-8")) > cap:
+        out = _utf8_head(out, cap)
+    return out
+
 
 def delete_agy_conversations(session_ids, binp=None, timeout=30):
     """Delete specific saved Antigravity (agy) CLI conversations by ID."""
@@ -67,7 +126,7 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         cmd += ["--model", sel["model"]]
     if sel["effort"]:
         cmd += ["--effort", sel["effort"]]
-    cmd += ["-p", rules + "\n\n" + convo]   # agy takes the prompt from -p; stdin stays closed
+    cmd += ["-p", bound_gemini_prompt(rules, convo)]   # agy takes the prompt from -p; stdin stays closed
     result = {}
     init_meta = {}
 

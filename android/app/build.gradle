@@ -10,8 +10,9 @@ android {
         applicationId = 'com.omargamal7.aigroupchat'
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = '1.1'
+        def ciCode = System.getenv('AIGC_VERSION_CODE')
+        versionCode = (ciCode && ciCode.isInteger() && ciCode.toInteger() > 0) ? (2 + ciCode.toInteger()) : 3
+        versionName = System.getenv('AIGC_VERSION_NAME') ?: '1.2'
     }
 
     // The CI workflow puts the signing key in these env vars (see .github/workflows/android.yml).
