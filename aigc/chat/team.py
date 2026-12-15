@@ -31,6 +31,51 @@ TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ASK_USER_LINE_RE = re.compile(r"^\s*ASK_USER_QUESTION\s*:\s*(.+?)\s*$")
 
 TASK_STATUSES = ("pending", "running", "waiting_user", "done", "failed", "blocked")
+_BOARD_CHECKPOINT_STATUSES = frozenset({"waiting_user", "completed", "failed", "cancelled"})
+_TASK_CHECKPOINT_STATUSES = frozenset({"done", "failed", "waiting_user"})
+
+
+def is_board_checkpoint(prev_board, next_board) -> bool:
+    """Return True when a team board snapshot should be persisted as a recovery checkpoint.
+
+    Persists initial board start, pause/terminal board transitions, pending_question changes,
+    and task result transitions (``done``, ``failed``, ``waiting_user``). Pure
+    ``pending -> running`` task launches stay live in memory and SSE without rewriting the
+    full chat transcript and index.
+    """
+    if not isinstance(next_board, dict):
+        return False
+    if not isinstance(prev_board, dict):
+        return True
+    next_status = str(next_board.get("status") or "")
+    prev_status = str(prev_board.get("status") or "")
+    if next_status != prev_status or next_status in _BOARD_CHECKPOINT_STATUSES:
+        return True
+    if next_board.get("pending_question") != prev_board.get("pending_question"):
+        return True
+    prev_tasks = {
+        t.get("id"): t
+        for t in (prev_board.get("tasks") or [])
+        if isinstance(t, dict) and t.get("id")
+    }
+    for t in (next_board.get("tasks") or []):
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id")
+        st = str(t.get("status") or "")
+        pt = prev_tasks.get(tid)
+        if pt is None:
+            return True
+        prev_st = str(pt.get("status") or "")
+        if st != prev_st and st in _TASK_CHECKPOINT_STATUSES:
+            return True
+        if st in _TASK_CHECKPOINT_STATUSES and (
+            t.get("output") != pt.get("output")
+            or t.get("question") != pt.get("question")
+            or t.get("answer") != pt.get("answer")
+        ):
+            return True
+    return False
 
 DEFAULT_INSTRUCTIONS = {
     "orchestrator": "Understand the request. Answer simple tasks directly. Delegate only when useful.",

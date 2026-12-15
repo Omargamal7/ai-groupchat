@@ -79,22 +79,33 @@ class Budget:
 
 
 class UsageStore:
-    """Thread-safe, pure-kernel per-call usage telemetry store with atomic 0o600 JSON persistence."""
+    """Thread-safe, pure-kernel per-call usage telemetry store with 0o600 append-only JSONL persistence."""
 
     VERSION = 1
     DEFAULT_MAX_EVENTS = 5000
+    DEFAULT_COMPACT_SLACK = 500
 
     def __init__(
         self,
         path: Optional[Union[str, Path]] = None,
         max_events: int = DEFAULT_MAX_EVENTS,
+        compact_threshold: Optional[int] = None,
     ) -> None:
         if max_events < 1:
             raise ValueError("max_events must be >= 1")
         self.path: Optional[Path] = Path(path) if path is not None else None
         self.max_events = int(max_events)
+        if compact_threshold is not None:
+            if int(compact_threshold) < self.max_events:
+                raise ValueError("compact_threshold must be >= max_events")
+            self.compact_threshold = int(compact_threshold)
+        else:
+            slack = min(self.DEFAULT_COMPACT_SLACK, max(1, self.max_events // 4))
+            self.compact_threshold = self.max_events + slack
         self._lock = _usage_lock_for(self.path)
         self._events: List[Dict[str, Any]] = []
+        self._disk_lines: int = 0
+        self._needs_rewrite: bool = False
         self.reload()
 
     @staticmethod
@@ -136,53 +147,130 @@ class UsageStore:
         }
 
     def reload(self) -> None:
-        """Reload persisted events from disk (resets to empty if missing or corrupt)."""
+        """Reload persisted events from disk (supports append-only JSONL and legacy JSON snapshots)."""
         with self._lock:
-            self._events = self._load_locked()
+            self._events, self._disk_lines, self._needs_rewrite = self._load_locked()
 
-    def _load_locked(self) -> List[Dict[str, Any]]:
+    def _load_locked(self) -> Tuple[List[Dict[str, Any]], int, bool]:
         if self.path is None or not self.path.is_file():
-            return []
+            return [], 0, False
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return []
-        raw_events = payload.get("events") if isinstance(payload, dict) else None
-        if not isinstance(raw_events, list):
-            return []
-        events: List[Dict[str, Any]] = []
-        for item in raw_events:
+            raw_text = self.path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return [], 0, False
+        if not raw_text.strip():
+            return [], 0, False
+
+        # Backward compatibility: migrate legacy JSON snapshot {"version": 1, "events": [...]}.
+        stripped = raw_text.lstrip()
+        if stripped.startswith("{") and '"events"' in stripped[:256]:
+            try:
+                payload = json.loads(stripped)
+            except (ValueError, TypeError):
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get("events"), list):
+                events: List[Dict[str, Any]] = []
+                for item in payload["events"]:
+                    norm = self._normalize_event(item)
+                    if norm is not None:
+                        events.append(norm)
+                if len(events) > self.max_events:
+                    events = events[-self.max_events:]
+                return events, len(events), True
+
+        # Primary format: append-only JSONL (one event JSON object per line).
+        events = []
+        line_count = 0
+        had_malformed = False
+        for raw_line in raw_text.splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            line_count += 1
+            try:
+                item = json.loads(s)
+            except (ValueError, TypeError):
+                had_malformed = True
+                continue
+            if isinstance(item, dict) and isinstance(item.get("events"), list):
+                had_malformed = True
+                for sub in item["events"]:
+                    norm = self._normalize_event(sub)
+                    if norm is not None:
+                        events.append(norm)
+                continue
             norm = self._normalize_event(item)
             if norm is not None:
                 events.append(norm)
+            else:
+                had_malformed = True
         if len(events) > self.max_events:
             events = events[-self.max_events:]
-        return events
+        needs_rewrite = had_malformed or (line_count >= self.compact_threshold)
+        return events, line_count, needs_rewrite
 
-    def _save_locked(self) -> None:
+    def _ensure_mode_locked(self, fd: Optional[int] = None) -> None:
+        if fd is not None and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+                return
+            except OSError:
+                pass
+        if self.path is not None:
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+
+    def _append_locked(self, event: Dict[str, Any]) -> None:
         if self.path is None:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".tmp-usage-", suffix=".json")
+        line = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        fd = os.open(str(self.path), flags, 0o600)
+        try:
+            self._ensure_mode_locked(fd)
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write appending usage event")
+                written += n
+        finally:
+            os.close(fd)
+
+    def _compact_locked(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".tmp-usage-", suffix=".jsonl")
         try:
             os.chmod(tmp, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(
-                    {"version": self.VERSION, "events": self._events},
-                    f,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
+                for ev in self._events:
+                    f.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
             os.chmod(self.path, 0o600)
+            self._disk_lines = len(self._events)
+            self._needs_rewrite = False
         except Exception:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
             raise
+
+    _save_locked = _compact_locked
+
+    def compact(self) -> int:
+        """Atomically compact the backing file to contain only the retained events."""
+        with self._lock:
+            self._compact_locked()
+            return len(self._events)
 
     def record(
         self,
@@ -201,7 +289,7 @@ class UsageStore:
         error: str = "",
         timestamp: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Record a single model-call telemetry event and persist atomically."""
+        """Record a single model-call telemetry event via O(1) append (compacting periodically)."""
         ts = float(time.time() if timestamp is None else timestamp)
         event = self._normalize_event(
             {
@@ -222,10 +310,28 @@ class UsageStore:
         )
         assert event is not None
         with self._lock:
-            self._events.append(event)
-            if len(self._events) > self.max_events:
-                self._events = self._events[-self.max_events:]
-            self._save_locked()
+            need_compact = self._needs_rewrite or (self._disk_lines + 1 >= self.compact_threshold)
+            if need_compact:
+                prev_events = self._events
+                prev_lines = self._disk_lines
+                prev_rewrite = self._needs_rewrite
+                updated = self._events + [event]
+                if len(updated) > self.max_events:
+                    updated = updated[-self.max_events:]
+                self._events = updated
+                try:
+                    self._compact_locked()
+                except Exception:
+                    self._events = prev_events
+                    self._disk_lines = prev_lines
+                    self._needs_rewrite = prev_rewrite
+                    raise
+            else:
+                self._append_locked(event)
+                self._events.append(event)
+                if len(self._events) > self.max_events:
+                    del self._events[: len(self._events) - self.max_events]
+                self._disk_lines += 1
             return dict(event)
 
     def recent(

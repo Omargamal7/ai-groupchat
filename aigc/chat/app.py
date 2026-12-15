@@ -20,7 +20,7 @@ from aigc import config
 from aigc.adapters import catalog
 from aigc.adapters.registry import AgentRegistry, FREE_ROLES
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
-from aigc.chat.team import clean_team, resume_team_board, run_team, validate_team
+from aigc.chat.team import clean_team, is_board_checkpoint, resume_team_board, run_team, validate_team
 from aigc.chat.memo_policy import MemoBackoffTracker, is_effort_rejected_error
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
 from aigc.execution.workspaces import WorktreeError, WorktreeManager, diff_snapshots, files_note, snapshot_dir
@@ -1051,13 +1051,19 @@ class App:
                 if skills_block:
                     context["active_skills"] = skills_block
 
+        last_saved_board = None
+
         def on_board_update(board_snap):
+            nonlocal last_saved_board
             with self.state_lock:
-                chat.team_board = copy.deepcopy(board_snap)
-                try:
-                    chat.save()
-                except OSError:
-                    pass
+                # board_snap is already a fresh detached copy from team.py emit().
+                chat.team_board = board_snap
+                if is_board_checkpoint(last_saved_board, board_snap):
+                    try:
+                        chat.save()
+                        last_saved_board = board_snap
+                    except OSError:
+                        pass
             self._bump_state("board", {"chat_id": chat.id, "status": board_snap.get("status")})
 
         def call(aid, role, rules, prompt):
