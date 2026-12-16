@@ -287,6 +287,11 @@ footer{flex:none;padding-top:8px}
 .act-block{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:10px 0;background:var(--bg)}
 .act-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:6px}
 .act-step{border-top:1px solid var(--line);padding:6px 0;font-size:12px}
+.act-step-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.act-step-st{font-size:10.5px;text-transform:uppercase;letter-spacing:.03em;padding:1px 6px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.act-step-st.st-running{color:var(--accent);border-color:var(--accent)}
+.act-step-st.st-done{color:var(--ok,#4ade80)}
+.act-step-st.st-failed{color:var(--err,#f87171);border-color:var(--err,#f87171)}
 .act-step pre,.act-think{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:6px 8px;border-radius:8px;font-size:11.5px;max-height:220px;overflow:auto;margin:4px 0 0}
 .act-pill{margin-top:6px;display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11.5px;color:var(--muted);background:transparent;cursor:pointer}
 .act-pill:hover{background:var(--soft);color:var(--ink)}
@@ -2302,22 +2307,26 @@ function renderActivity(drafts){
   const box = $("activityBody"); if (!box) return;
   const active = Object.entries(drafts || {}).filter(([,d]) => d && (d.thinking || (d.steps && d.steps.length) || d.status));
   let html = "";
+  const fmtSteps = (steps) => (steps || []).map(st => {
+    const sc = st.state === "running" ? "st-running" : (st.state === "failed" ? "st-failed" : "st-done");
+    return '<div class="act-step"><div class="act-step-row"><strong>' + esc(st.label) + '</strong>' +
+      (st.state ? '<span class="act-step-st ' + sc + '">' + esc(st.state) + '</span>' : '') + '</div>' +
+      (st.detail ? '<pre>' + esc(st.detail) + '</pre>' : '') + '</div>';
+  }).join("");
   if (active.length){
     for (const [aid, d] of active){
-      html += '<div class="act-block"><div class="act-head"><strong>' + esc(NAMES[aid] || aid) + ' · Live</strong><small>' + esc(d.status || "working") + (d.secs ? " · " + d.secs + "s" : "") + '</small></div>';
+      const scnt = (d.steps || []).length;
+      html += '<div class="act-block"><div class="act-head"><strong>' + esc(NAMES[aid] || aid) + ' · Live</strong><small>' + esc(d.status || "working") + (d.secs ? " · " + d.secs + "s" : "") + (scnt ? " · " + scnt + " steps" : "") + '</small></div>';
       if (d.thinking) html += '<div class="act-think">' + esc(d.thinking) + '</div>';
-      for (const st of (d.steps || [])){
-        html += '<div class="act-step"><strong>' + esc(st.label) + '</strong> <small>' + esc(st.state || "") + '</small>' + (st.detail ? '<pre>' + esc(st.detail) + '</pre>' : "") + '</div>';
-      }
+      html += fmtSteps(d.steps);
       html += '</div>';
     }
   } else if (selectedTraceMsg && selectedTraceMsg.meta){
     const m = selectedTraceMsg, mt = m.meta;
-    html += '<div class="act-block"><div class="act-head"><strong>' + esc(NAMES[m.role] || m.role) + '</strong><small>' + esc(fmtMeta(mt)) + '</small></div>';
+    const scnt = (mt.steps || []).length;
+    html += '<div class="act-block"><div class="act-head"><strong>' + esc(NAMES[m.role] || m.role) + '</strong><small>' + esc(fmtMeta(mt)) + (scnt ? " · " + scnt + " steps" : "") + '</small></div>';
     if (mt.thinking) html += '<div class="act-think">' + esc(mt.thinking) + '</div>';
-    for (const st of (mt.steps || [])){
-      html += '<div class="act-step"><strong>' + esc(st.label) + '</strong> <small>' + esc(st.state || "") + '</small>' + (st.detail ? '<pre>' + esc(st.detail) + '</pre>' : "") + '</div>';
-    }
+    html += fmtSteps(mt.steps);
     html += '</div>';
   } else {
     html = '<div class="hint">Live thinking, tool calls, and terminal output appear here while models work. Click any reply\'s Thinking/Steps chip to inspect it.</div>';

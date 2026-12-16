@@ -216,14 +216,16 @@ class Draft:
         lbl = str(label or "").strip()[:120]
         if not lbl:
             return
-        det = str(detail or "").strip()[:400]
+        det = str(detail or "").strip()[:600]
         st = state if state in ("running", "done", "failed") else "running"
-        if st in ("done", "failed") and self.steps and self.steps[-1]["label"] == lbl and self.steps[-1]["state"] == "running":
+        if self.steps and self.steps[-1]["label"] == lbl and self.steps[-1]["state"] == "running" and (
+            st in ("done", "failed") or (st == "running" and det and not self.steps[-1]["detail"])
+        ):
             self.steps[-1] = {"label": lbl, "detail": det or self.steps[-1]["detail"], "state": st, "ts": time.time()}
         else:
             self.steps.append({"label": lbl, "detail": det, "state": st, "ts": time.time()})
-            if len(self.steps) > 40:
-                self.steps = self.steps[-40:]
+            if len(self.steps) > 60:
+                self.steps = self.steps[-60:]
         self._set(status=lbl if st == "running" else "", steps=list(self.steps))
 
 

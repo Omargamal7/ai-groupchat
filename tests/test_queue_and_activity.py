@@ -436,6 +436,81 @@ class QueueAndActivityTests(_ServerTestBase):
         self.assertEqual(self.app.chat.cli_sessions.get("gpt"), "codex-thread-777")
         self.assertEqual(self.app.chat.cli_sessions.get("gemini"), "agy-conv-88888888")
 
+    def test_activity_steps_capture_agy_tool_info_and_claude_input_json(self):
+        from aigc.adapters.gemini import run_gemini
+        from aigc.adapters.claude import run_claude
+        from aigc.adapters.codex import run_gpt
+
+        class _RecDraft:
+            def __init__(self):
+                self.text = ""
+                self.steps = []
+                self.thinking = ""
+            def append(self, t): self.text += t
+            def replace(self, t): self.text = t
+            def status(self, s): pass
+            def think(self, t): self.thinking += t
+            def step(self, label, detail="", state="running"):
+                if self.steps and self.steps[-1]["label"] == label and self.steps[-1]["state"] == "running" and (
+                    state in ("done", "failed") or (state == "running" and detail and not self.steps[-1]["detail"])
+                ):
+                    self.steps[-1] = {"label": label, "detail": detail or self.steps[-1]["detail"], "state": state}
+                else:
+                    self.steps.append({"label": label, "detail": detail, "state": state})
+
+        class _FakeRunner:
+            def __init__(self, lines):
+                self._lines = lines
+            def call(self, aid, cmd, stdin_text, timeout, cwd, on_line):
+                for ln in self._lines:
+                    on_line(ln)
+                return {"rc": 0, "out": "", "err": "", "aborted": "", "timed_out": False}
+
+        # 1. agy 1.5.31 tool_info.parameters + output + duration_seconds + thinking_tokens
+        agy_lines = [
+            json.dumps({"event": "init", "init": {"agent": "groupchat-cli", "model": "gemini-4-neon-low"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "duration_seconds": 2.4, "usage": {"thinking_tokens": 120}}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/tools/sync.py", "StartLine": 1, "EndLine": 50}}}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file", "duration_seconds": 0.38, "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/tools/sync.py", "StartLine": 1, "EndLine": 50}, "output": "50 lines, 1800 bytes"}}}),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Done"}}),
+        ]
+        d_agy = _RecDraft()
+        res_agy = run_gemini(_FakeRunner(agy_lines), "agy", {"mode": "cli", "model": "", "effort": "", "web": False, "full": False}, "/repo", "rules", "convo", 30, d_agy, {"dirs": []})
+        self.assertTrue(res_agy["ok"])
+        self.assertEqual(len(d_agy.steps), 2)
+        self.assertEqual(d_agy.steps[0]["label"], "thinking")
+        self.assertIn("120 thinking tokens", d_agy.steps[0]["detail"])
+        self.assertEqual(d_agy.steps[1]["label"], "using read_file")
+        self.assertEqual(d_agy.steps[1]["state"], "done")
+        self.assertIn("tools/sync.py:1-50", d_agy.steps[1]["detail"])
+        self.assertIn("50 lines, 1800 bytes", d_agy.steps[1]["detail"])
+
+        # 2. Claude input_json_delta + content_block_stop + tool_result
+        claude_lines = [
+            json.dumps({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "Read"}}}),
+            json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": '{"file_path": "/repo/README.md"}'}}}),
+            json.dumps({"type": "stream_event", "event": {"type": "content_block_stop"}}),
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": False}]}}),
+            json.dumps({"type": "result", "result": "OK", "is_error": False}),
+        ]
+        d_cl = _RecDraft()
+        res_cl = run_claude(_FakeRunner(claude_lines), "claude", {"mode": "cli", "model": "", "effort": "", "web": False, "full": False}, "/repo", "rules", "convo", 30, d_cl, {"dirs": []})
+        self.assertTrue(res_cl["ok"])
+        self.assertEqual(len(d_cl.steps), 1)
+        self.assertEqual(d_cl.steps[0]["label"], "using Read")
+        self.assertEqual(d_cl.steps[0]["state"], "done")
+        self.assertIn("README.md", d_cl.steps[0]["detail"])
+
+        # 3. Codex file_change detail
+        codex_lines = [
+            json.dumps({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "aigc/adapters/gemini.py", "kind": "update"}]}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Updated"}}),
+        ]
+        d_cx = _RecDraft()
+        res_cx = run_gpt(_FakeRunner(codex_lines), "codex", {"mode": "cli", "model": "", "effort": "", "web": False, "full": False}, "/repo", "rules", "convo", 30, d_cx, {"images": []})
+        self.assertTrue(res_cx["ok"])
+        self.assertTrue(any("aigc/adapters/gemini.py" in s["detail"] for s in d_cx.steps))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,81 @@ def delete_agy_conversations(session_ids, binp=None, timeout=30):
     }
 
 
+def _short_path(path_val, cwd=None) -> str:
+    s = str(path_val or "").strip()
+    if not s:
+        return ""
+    if cwd:
+        c = str(cwd).rstrip("/") + "/"
+        if s.startswith(c):
+            return s[len(c):]
+    home = "/data/data/com.termux/files/home/"
+    if s.startswith(home):
+        return "~/" + s[len(home):]
+    return s
+
+
+def _format_agy_tool_detail(st: dict, cwd=None) -> str:
+    """Extract concise, human-readable tool parameters, output, and duration from an agy step_update."""
+    info = st.get("tool_info") if isinstance(st.get("tool_info"), dict) else {}
+    params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+    tool = str(st.get("tool_name") or info.get("name") or "").strip()
+    parts = []
+    if params:
+        path = params.get("Path") or params.get("AbsolutePath") or params.get("TargetFile") or params.get("path") or params.get("file_path")
+        if path:
+            sp = _short_path(path, cwd)
+            s_line = params.get("StartLine") or params.get("start_line")
+            e_line = params.get("EndLine") or params.get("end_line")
+            if s_line is not None and e_line is not None:
+                sp += f":{s_line}-{e_line}"
+            elif s_line is not None:
+                sp += f":{s_line}+"
+            parts.append(sp)
+        cmd = params.get("CommandLine") or params.get("command") or params.get("cmd")
+        if cmd:
+            parts.append(f"$ {str(cmd).strip()}")
+        query = params.get("Query") or params.get("query") or params.get("Pattern") or params.get("pattern")
+        if query:
+            q_str = str(query).strip()
+            search_dir = params.get("SearchPath") or params.get("SearchDirectory") or params.get("DirectoryPath") or params.get("dir")
+            if search_dir:
+                parts.append(f"{q_str}  in {_short_path(search_dir, cwd)}")
+            else:
+                parts.append(q_str)
+        elif not parts:
+            dir_p = params.get("DirectoryPath") or params.get("SearchDirectory") or params.get("SearchPath")
+            if dir_p:
+                parts.append(_short_path(dir_p, cwd))
+        url = params.get("Url") or params.get("url")
+        if url:
+            parts.append(str(url).strip())
+        if not parts:
+            kv = []
+            for k, v in list(params.items())[:4]:
+                sv = str(v).replace("\n", " ").strip()
+                if len(sv) > 80:
+                    sv = sv[:77] + "…"
+                kv.append(f"{k}={sv}")
+            if kv:
+                parts.append(", ".join(kv))
+    elif st.get("tool_input"):
+        parts.append(str(st.get("tool_input")).strip())
+
+    summary = " · ".join(p for p in parts if p)
+    out = str(info.get("output") or st.get("tool_output") or "").strip()
+    if out:
+        first_out = " ".join(out.splitlines()[:2]).strip()
+        if len(first_out) > 180:
+            first_out = first_out[:177] + "…"
+        summary = f"{summary}\n→ {first_out}" if summary else f"→ {first_out}"
+    dur = st.get("duration_seconds")
+    if isinstance(dur, (int, float)) and dur >= 0.05:
+        dur_tag = f"({dur:.1f}s)"
+        summary = f"{summary} {dur_tag}" if summary else dur_tag
+    return summary[:560]
+
+
 def _extract_agy_session_id(raw) -> str:
     if isinstance(raw, dict):
         raw = raw.get("id")
@@ -162,10 +237,18 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             if tool:
                 st_state = str(st.get("state") or "").lower()
                 st_status = "done" if st_state == "done" else ("failed" if st_state in ("error", "failed") else "running")
+                detail = _format_agy_tool_detail(st, cwd=cwd)
                 if hasattr(draft, "step"):
-                    draft.step(f"using {tool}", str(st.get("tool_input") or "")[:240], st_status)
+                    draft.step(f"using {tool}", detail, st_status)
                 else:
                     draft.status(f"using {tool}")
+            elif st.get("step_type") == "agent_response" and not st.get("text_delta"):
+                st_usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
+                think_toks = int(st_usage.get("thinking_tokens") or 0)
+                if think_toks > 0 and hasattr(draft, "step"):
+                    dur = st.get("duration_seconds")
+                    dur_s = f" · {dur:.1f}s" if isinstance(dur, (int, float)) and dur >= 0.05 else ""
+                    draft.step("thinking", f"{think_toks} thinking tokens{dur_s}", "done")
             if st.get("thought") and hasattr(draft, "think"):
                 draft.think(str(st["thought"]))
             if st.get("thinking_delta") and hasattr(draft, "think"):

@@ -1,11 +1,60 @@
 """Anthropic Claude Code CLI adapter."""
 
+import json
 import re
 
 from aigc import config
 from aigc.adapters.runner import _json_line, tail
 
 _SAFE_CLAUDE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _format_claude_tool_input(raw_input, cwd=None) -> str:
+    obj = raw_input
+    if isinstance(raw_input, str):
+        s = raw_input.strip()
+        if not s:
+            return ""
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return s[:360]
+    if not isinstance(obj, dict) or not obj:
+        return ""
+    c_prefix = (str(cwd).rstrip("/") + "/") if cwd else ""
+    def _sp(val):
+        p = str(val or "").strip()
+        if c_prefix and p.startswith(c_prefix):
+            return p[len(c_prefix):]
+        return p
+    parts = []
+    fp = obj.get("file_path") or obj.get("path")
+    if fp:
+        loc = _sp(fp)
+        if obj.get("offset") is not None or obj.get("limit") is not None:
+            loc += f" (offset={obj.get('offset', 0)}, limit={obj.get('limit', '')})"
+        parts.append(loc)
+    if obj.get("command"):
+        parts.append("$ " + str(obj["command"]).strip())
+    if obj.get("pattern"):
+        p_str = str(obj["pattern"]).strip()
+        if obj.get("path") and parts:
+            parts = [f"{p_str}  in {parts[0]}"]
+        else:
+            parts.append(p_str)
+    if obj.get("query"):
+        parts.append(str(obj["query"]).strip())
+    if obj.get("url"):
+        parts.append(str(obj["url"]).strip())
+    if not parts:
+        kv = []
+        for k, v in list(obj.items())[:4]:
+            sv = str(v).replace("\n", " ").strip()
+            if len(sv) > 80:
+                sv = sv[:77] + "…"
+            kv.append(f"{k}={sv}")
+        parts.append(", ".join(kv))
+    return " · ".join(p for p in parts if p)[:480]
 
 
 def _extract_session_id(raw) -> str:
@@ -61,6 +110,8 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         cmd += ["--effort", sel["effort"]]
     result = {}
     session_info = {"session_id": ""}
+    cur_block = {"type": "", "name": "", "input_buf": []}
+    last_tool = {"name": ""}
 
     def on_line(line):
         ev = _json_line(line)
@@ -80,17 +131,45 @@ def run_claude(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
                     draft.append(d.get("text", ""))
                 elif dt == "thinking_delta" and hasattr(draft, "think"):
                     draft.think(d.get("thinking", ""))
+                elif dt == "input_json_delta":
+                    part = d.get("partial_json", "")
+                    if part and len(cur_block["input_buf"]) < 200:
+                        cur_block["input_buf"].append(part)
             elif et == "content_block_start":
                 cb = e.get("content_block") or {}
                 cbt = cb.get("type")
+                cur_block["type"] = str(cbt or "")
+                cur_block["name"] = ""
+                cur_block["input_buf"] = []
                 if cbt in ("tool_use", "server_tool_use"):
                     tname = str(cb.get("name", "a tool"))
+                    cur_block["name"] = tname
+                    last_tool["name"] = tname
+                    detail = _format_claude_tool_input(cb.get("input"), cwd=cwd)
                     if hasattr(draft, "step"):
-                        draft.step("using " + tname, "", "running")
+                        draft.step("using " + tname, detail, "running")
                     else:
                         draft.status("using " + tname)
                 elif cbt == "thinking" and hasattr(draft, "step"):
                     draft.step("thinking", "", "running")
+            elif et == "content_block_stop":
+                cbt = cur_block["type"]
+                if cbt in ("tool_use", "server_tool_use") and cur_block["name"] and hasattr(draft, "step"):
+                    raw_in = "".join(cur_block["input_buf"])
+                    detail = _format_claude_tool_input(raw_in, cwd=cwd)
+                    if detail:
+                        draft.step("using " + cur_block["name"], detail, "running")
+                elif cbt == "thinking" and hasattr(draft, "step"):
+                    draft.step("thinking", "", "done")
+                cur_block["type"] = ""
+                cur_block["name"] = ""
+                cur_block["input_buf"] = []
+        elif t == "user":
+            msg = ev.get("message") or {}
+            for blk in (msg.get("content") or []):
+                if isinstance(blk, dict) and blk.get("type") == "tool_result" and last_tool["name"] and hasattr(draft, "step"):
+                    st_label = "failed" if blk.get("is_error") else "done"
+                    draft.step("using " + last_tool["name"], "", st_label)
         elif t == "result":
             result.update(ev)
         return None

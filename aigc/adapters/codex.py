@@ -74,8 +74,16 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         elif isinstance(ev.get("thread"), dict) and ev["thread"].get("model") and not model_info["model_version"]:
             model_info["model_version"] = str(ev["thread"]["model"])
         itype = item.get("type", "")
+        def _codex_detail(it):
+            d = str(it.get("command") or it.get("query") or it.get("name") or it.get("path") or it.get("file_path") or "").strip()
+            if not d and isinstance(it.get("changes"), list):
+                paths = [str(c.get("path") or "").strip() for c in it["changes"][:5] if isinstance(c, dict) and c.get("path")]
+                if paths:
+                    d = ", ".join(paths)
+            return d[:320]
+
         if t == "item.started" and itype in config.CODEX_STATUS:
-            detail = str(item.get("command") or item.get("query") or item.get("name") or "")[:240]
+            detail = _codex_detail(item)
             if hasattr(draft, "step"):
                 draft.step(config.CODEX_STATUS[itype], detail, "running")
             else:
@@ -86,10 +94,10 @@ def run_gpt(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
             elif itype == "reasoning" and item.get("text") and hasattr(draft, "think"):
                 draft.think(str(item["text"]) + "\n")
             elif itype in config.CODEX_STATUS and hasattr(draft, "step"):
-                detail = str(item.get("command") or item.get("query") or item.get("name") or "")[:240]
-                out_snip = str(item.get("aggregated_output") or "")[:300]
+                detail = _codex_detail(item)
+                out_snip = str(item.get("aggregated_output") or "").strip()[:300]
                 if out_snip:
-                    detail = (detail + "\n" + out_snip).strip()
+                    detail = (detail + "\n→ " + out_snip).strip()
                 st_label = "failed" if item.get("exit_code") not in (None, 0) else "done"
                 draft.step(config.CODEX_STATUS[itype], detail, st_label)
         elif t == "turn.completed" and isinstance(ev.get("usage"), dict):
