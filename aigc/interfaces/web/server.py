@@ -660,6 +660,9 @@ def main():
     if args.new_token:
         APP.cfg["token"] = secrets.token_urlsafe(18)
         APP.save_cfg()
+    started = APP.apply_startup_preset()
+    if started:
+        print(f"Startup preset: {started['name']} ({', '.join(started['participants'])})", flush=True)
     APP.check_health()
     APP.refresh_models()
 

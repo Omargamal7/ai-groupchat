@@ -265,6 +265,62 @@ class PresetsHttpE2ETests(_ServerTestBase):
                     self.assertEqual(ag["web"], exp_web)
                     self.assertIn("ONLY", self.app.cfg["seats"][sid]["role"])
 
+    def test_planners_executors_preset_group_chat_full_access_planners_first(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        planners = ["seat-gpt-astra", "seat-claude-opus", "seat-gemini-neon"]
+        executors = ["seat-gemini-hydrogen", "seat-gpt-sol", "seat-claude-sonnet"]
+        expected_models = {
+            "seat-gpt-astra": "gpt-6.3-astra",
+            "seat-claude-opus": "claude-opus-5-5",
+            "seat-gemini-neon": "gemini-pro-orchestrator-neon",
+            "seat-gemini-hydrogen": "gemini-4-hydrogen-high",
+            "seat-gpt-sol": "gpt-6.2-sol",
+            "seat-claude-sonnet": "claude-sonnet-5-5",
+        }
+        self.assertFalse(self.app.cfg.get("default_full"))   # Full access comes from the preset, not the global default
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "planners-executors", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        self.assertEqual(dep["conversation_mode"], "direct")
+        self.assertEqual(dep["participants"], planners + executors)
+        self.assertEqual(dep["skipped"], [])
+        self.assertEqual(dep["dispatch_mode"], "all")
+        panel = self.app.chat.panel
+        self.assertTrue(panel["full"])
+        self.assertEqual(panel["access_mode"], "full")
+        self.assertEqual(panel["leader"], "seat-gpt-astra")
+        self.assertEqual(panel["order"][:6], planners + executors)
+        enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+        self.assertEqual(enabled, planners + executors)
+        for sid, model in expected_models.items():
+            self.assertIn(sid, self.app.cfg["seats"])
+            self.assertEqual(panel["agents"][sid]["model"], model)
+            self.assertEqual(panel["agents"][sid]["mode"], "cli")
+        for sid in planners:
+            self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith("PLANNER"))
+        for sid in executors:
+            self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith("EXECUTOR"))
+
+    def test_startup_preset_opens_fresh_thread_and_rejects_unknown_ids(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        self.assertIsNone(self.app.apply_startup_preset())   # unset: reopen the last thread as before
+        st_bad, _hb, _ = self._post("/api/config", {"startup_preset": "no-such-preset"})
+        self.assertEqual(st_bad, 400)
+        st, _h, cfg = self._post("/api/config", {"startup_preset": "planners-executors"})
+        self.assertEqual(st, 200, cfg)
+        self.assertEqual(cfg["startup_preset"], "planners-executors")
+        before = self.app.chat.id
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            res = self.app.apply_startup_preset()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["new_chat"])
+        self.assertNotEqual(self.app.chat.id, before)
+        self.assertEqual(self.app.cfg["current_chat"], self.app.chat.id)
+        self.assertTrue(self.app.chat.panel["full"])
+        st_off, _ho, cfg_off = self._post("/api/config", {"startup_preset": ""})
+        self.assertEqual(st_off, 200)
+        self.assertEqual(cfg_off["startup_preset"], "")
+
     def test_skills_api_and_progressive_skill_injection_during_turn(self):
         cfg_mod = importlib.import_module("aigc.config")
         app_mod = importlib.import_module("aigc.chat.app")

@@ -10,6 +10,7 @@ import queue
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -2767,6 +2768,12 @@ class App:
                 candidate["orchestration_enabled"] = bool(body["orchestration_enabled"])
             if "domain_checks" in body:
                 candidate["domain_checks"] = config.normalize_domain_checks(body["domain_checks"])
+            if "startup_preset" in body:
+                raw_sp = str(body.get("startup_preset") or "").strip()
+                sp = config.clean_startup_preset(raw_sp, candidate.get("presets"))
+                if raw_sp and not sp:
+                    raise ValueError(f"Unknown preset {raw_sp!r}.")
+                candidate["startup_preset"] = sp
             if isinstance(body.get("bins"), dict):
                 for a in config.AGENT_IDS:
                     if a in body["bins"]:
@@ -3584,7 +3591,14 @@ class App:
             }
             if auto_handoff:
                 setup_body["dispatch_mode"] = "leader"
+            elif preset.get("dispatch_mode") in _DISPATCH_MODES:
+                setup_body["dispatch_mode"] = preset["dispatch_mode"]
+            preset_access = str(preset.get("access_mode") or "").strip().lower()
+            if preset_access in _ACCESS_MODES:
+                setup_body["access_mode"] = preset_access
             candidate = self._configure_conversation(base_panel, setup_body)
+            if preset.get("speak_order") == "participants":
+                candidate["order"] = list(avail) + [a for a in candidate["order"] if a not in avail]
 
             if self.models and not self.cfg.get("model_catalog"):
                 resolved_models = config.resolve_recipe_models(preset, self.cfg, catalog=self.models)
@@ -3653,6 +3667,21 @@ class App:
         return res
 
     apply_preset = deploy_preset
+
+    def apply_startup_preset(self):
+        """Deploy cfg['startup_preset'] into a fresh thread; called once when the server starts.
+
+        Returns the deploy result, or None when no startup preset is set or it cannot be deployed
+        (the last thread is then reopened as before, and the reason is printed).
+        """
+        pid = config.clean_startup_preset(self.cfg.get("startup_preset"), self.cfg.get("presets"))
+        if not pid:
+            return None
+        try:
+            return self.deploy_preset(pid, new_chat=True)
+        except (ValueError, RuntimeError) as exc:
+            print(f"[warn] startup preset {pid!r} not applied: {exc}", file=sys.stderr)
+            return None
 
     def export_md(self, chat_id):
         c = Chat.load(chat_id) if chat_id and chat_id != self.chat.id else self.chat
