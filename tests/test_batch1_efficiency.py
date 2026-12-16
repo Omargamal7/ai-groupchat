@@ -270,7 +270,13 @@ class GeminiPromptCeilingTests(unittest.TestCase):
                 pass
 
         sel = {"mode": "cli", "model": "gemini-4-neon-high", "effort": "", "full": False, "web": True}
-        ok_res = run_gemini(StreamRunner(["read_file", "update_steps", "search_web"]), "/fake/agy", sel, Path("."), "r", "c", 30, QuietDraft(), {"dirs": []})
+        from aigc import config as cfg_mod
+        for _mode, (_name, tools) in cfg_mod.GEMINI_AGENTS.items():
+            self.assertFalse(
+                {"read_file", "view_file"}.issubset(set(tools)),
+                f"{_mode} must not list both read_file and view_file (agy 1.5+ conflict)",
+            )
+        ok_res = run_gemini(StreamRunner(["read_file", "view_file", "update_steps", "search_web"]), "/fake/agy", sel, Path("."), "r", "c", 30, QuietDraft(), {"dirs": []})
         self.assertTrue(ok_res["ok"], ok_res)
 
         bad_res = run_gemini(StreamRunner(["write_file"]), "/fake/agy", sel, Path("."), "r", "c", 30, QuietDraft(), {"dirs": []})

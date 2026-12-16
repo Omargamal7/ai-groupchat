@@ -119,7 +119,7 @@ def _extract_agy_session_id(raw) -> str:
 
 def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     agent, allowed = config.GEMINI_AGENTS[sel["mode"]]
-    ok_tools = set(allowed) | config.GEMINI_BENIGN_TOOLS
+    ok_tools = set(allowed) | config.GEMINI_BENIGN_TOOLS | config.GEMINI_LEGACY_READONLY_ALIASES
     full = sel.get("full")
     cli_resume = bool(sel.get("cli_resume"))
     resume_id = _extract_agy_session_id(sel.get("cli_session")) if cli_resume else ""

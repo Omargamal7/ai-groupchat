@@ -12,11 +12,15 @@ from aigc.core.budget import Blocked, Cancelled
 from aigc.core.contracts import ProviderCallRequest, ProviderCallResult, ProviderCapabilities
 
 
-READ_ONLY_GEMINI_TOOLS = frozenset(
-    tool
-    for _name, tools in config.GEMINI_AGENTS.values()
-    for tool in tools
-) | frozenset(config.GEMINI_BENIGN_TOOLS)
+READ_ONLY_GEMINI_TOOLS = (
+    frozenset(
+        tool
+        for _name, tools in config.GEMINI_AGENTS.values()
+        for tool in tools
+    )
+    | frozenset(config.GEMINI_BENIGN_TOOLS)
+    | frozenset(config.GEMINI_LEGACY_READONLY_ALIASES)
+)
 
 _FORBIDDEN_GEMINI_TOOLS = frozenset(
     (

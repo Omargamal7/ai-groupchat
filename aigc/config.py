@@ -149,14 +149,15 @@ WEB_ON = "When a question depends on current or fast-changing information, searc
 WEB_OFF = "You have no web access in this chat; say so when a question needs up-to-date information."
 
 # Antigravity custom agents with an explicit tools whitelist. Your own agy settings may auto-approve everything
-# (toolPermission: always-proceed), so the whitelist is what keeps Gemini read-only. Includes both agy 1.5+
-# (`read_file`) and legacy agy 1.3 (`view_file`, `list_dir`, `grep_search`, `find_by_name`, `read_url_content`)
-# read-only tool names so stream-json guards and agent.md whitelists stay compatible across agy versions.
+# (toolPermission: always-proceed), so the whitelist is what keeps Gemini read-only. In agy 1.5+, `view_file`
+# resolves to `read_file`, so agent.md must list `read_file` ONLY (listing both triggers a tool-name conflict).
+# `GEMINI_LEGACY_READONLY_ALIASES` keeps `view_file` accepted in runtime stream-json / capability checks.
 AGY_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"     # documented global location
 GEMINI_AGENTS = {
-    "normal": ("groupchat-normal", ["search_web", "read_url_content", "read_file", "view_file"]),
-    "cli":    ("groupchat-cli", ["read_file", "view_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content"]),
+    "normal": ("groupchat-normal", ["search_web", "read_url_content", "read_file"]),
+    "cli":    ("groupchat-cli", ["read_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content"]),
 }
+GEMINI_LEGACY_READONLY_ALIASES = {"view_file"}
 GEMINI_BENIGN_TOOLS = {"manage_task", "update_steps", "finish", "ask_question", "wait", "wait_5_seconds", "list_permissions"}
 
 DEFAULT_PANEL = {
