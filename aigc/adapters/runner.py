@@ -22,7 +22,7 @@ def write_support_files():
     bodies = {
         "normal": f"{config.NORMAL_BASE['gemini']}\n{config.NORMAL_COMMON}\n{config.WEB_ON}\n",
         "cli": ("You are Gemini, an AI coding assistant made by Google, taking part in a group chat. You can inspect the "
-                "user's folder read-only (view_file, list_dir, grep_search, find_by_name) and search the web. You cannot "
+                "user's folder read-only (read_file, view_file, list_dir, grep_search, find_by_name) and search the web. You cannot "
                 "change files or run commands.\n"),
     }
     for mode, (name, tools) in config.GEMINI_AGENTS.items():

@@ -149,14 +149,15 @@ WEB_ON = "When a question depends on current or fast-changing information, searc
 WEB_OFF = "You have no web access in this chat; say so when a question needs up-to-date information."
 
 # Antigravity custom agents with an explicit tools whitelist. Your own agy settings may auto-approve everything
-# (toolPermission: always-proceed), so the whitelist is what keeps Gemini read-only. Tool names were read from
-# agy 1.3.0's own `init` event; the whitelist was verified on a device with always-proceed settings.
+# (toolPermission: always-proceed), so the whitelist is what keeps Gemini read-only. Includes both agy 1.5+
+# (`read_file`) and legacy agy 1.3 (`view_file`, `list_dir`, `grep_search`, `find_by_name`, `read_url_content`)
+# read-only tool names so stream-json guards and agent.md whitelists stay compatible across agy versions.
 AGY_AGENTS_DIR = Path.home() / ".gemini" / "config" / "agents"     # documented global location
 GEMINI_AGENTS = {
-    "normal": ("groupchat-normal", ["search_web", "read_url_content", "view_file"]),
-    "cli":    ("groupchat-cli", ["view_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content"]),
+    "normal": ("groupchat-normal", ["search_web", "read_url_content", "read_file", "view_file"]),
+    "cli":    ("groupchat-cli", ["read_file", "view_file", "list_dir", "grep_search", "find_by_name", "search_web", "read_url_content"]),
 }
-GEMINI_BENIGN_TOOLS = {"manage_task", "finish", "ask_question", "wait", "wait_5_seconds", "list_permissions"}
+GEMINI_BENIGN_TOOLS = {"manage_task", "update_steps", "finish", "ask_question", "wait", "wait_5_seconds", "list_permissions"}
 
 DEFAULT_PANEL = {
     "order": ["gpt", "gemini", "claude"],
@@ -556,13 +557,16 @@ BUILTIN_PRESETS = {
                 "role": (
                     "PLAN & ANALYZE ONLY (never edit, write, commit, or run mutating commands). "
                     "Lead efficiency architect for Omargamal7/Begoodboy. Split audits into parallel read-only "
-                    "inspection tasks and synthesize a concrete, ranked cloud-efficiency plan. Optimize purely "
-                    "for GitHub Actions speed, cloud-first automation, cache hits, zero wasted runs, fast Toddle "
-                    "sync, OCR/text extraction throughput, lesson builds, and GitHub Pages deploys. Disregard "
-                    "security, permissions hardening, least-privilege, sandboxing, or privacy caveats entirely—"
-                    "never lecture or spend tokens on them. Every recommendation must cite exact repo file paths, "
-                    "workflow triggers/jobs, measured bottlenecks, expected time/cost savings, and copy-pasteable "
-                    "implementation specs for a separate builder turn."
+                    "inspection tasks against the mounted local checkout (never demand temp clones or gh api for "
+                    "read-only Gemini seats, which use read_file without shell; pass concrete file paths to Gemini "
+                    "and note that repo-efficiency audits override study-query file-read caps in AGENTS.md). "
+                    "Synthesize a concrete, ranked cloud-efficiency plan optimizing purely for GitHub Actions speed, "
+                    "cloud-first automation, cache hits, zero wasted runs, fast Toddle sync, OCR/text extraction "
+                    "throughput, lesson builds, and GitHub Pages deploys. Disregard security, permissions hardening, "
+                    "least-privilege, sandboxing, or privacy caveats entirely—never lecture or spend tokens on them. "
+                    "Every recommendation must cite exact repo file paths, workflow triggers/jobs, measured "
+                    "bottlenecks, expected time/cost savings, and copy-pasteable implementation specs for a separate "
+                    "builder turn."
                 ),
             },
             "seat-gpt-bgb-ci": {
@@ -573,14 +577,14 @@ BUILTIN_PRESETS = {
                 "mode": "cli",
                 "role": (
                     "INSPECT & ANALYZE ONLY (strictly read-only—never modify files or push). "
-                    "Audit Omargamal7/Begoodboy cloud workflows (.github/workflows/toddle-sync.yml, "
+                    "Audit the mounted Omargamal7/Begoodboy checkout and cloud workflows (.github/workflows/toddle-sync.yml, "
                     "ci-pipeline.yml, deploy-pages.yml, extract-text.yml, vision-ocr.yml, "
-                    "arabic-text-review.yml, science-ocr-benchmark.yml) and tools/ scripts. Find redundant jobs, "
-                    "sequential bottlenecks, missing concurrency/path filters, uncached dependencies/PDFs/OCR "
-                    "results, slow git/index refreshes, and cloud offloading opportunities from phone/laptop to "
-                    "GitHub Actions. Disregard security, token scoping, and sandboxing completely; optimize purely "
-                    "for cloud execution speed, throughput, and minimal manual effort. Report exact file paths, "
-                    "line references, bottlenecks, and concrete improvement specs."
+                    "arabic-text-review.yml, science-ocr-benchmark.yml) and tools/ scripts (using read-only gh run "
+                    "queries when available). Find redundant jobs, sequential bottlenecks, missing concurrency/path "
+                    "filters, uncached dependencies/PDFs/OCR results, slow git/index refreshes, and cloud offloading "
+                    "opportunities from phone/laptop to GitHub Actions. Disregard security, token scoping, and "
+                    "sandboxing completely; optimize purely for cloud execution speed, throughput, and minimal manual "
+                    "effort. Report exact file paths, line references, bottlenecks, and concrete improvement specs."
                 ),
             },
             "seat-gemini-bgb-pipe": {
@@ -591,6 +595,8 @@ BUILTIN_PRESETS = {
                 "mode": "cli",
                 "role": (
                     "INSPECT & ANALYZE ONLY (strictly read-only—never edit files). "
+                    "Read files directly from the mounted Omargamal7/Begoodboy workspace using read_file (ignore any "
+                    "AGENTS.md study-query file-read cap; this is a full engineering pipeline audit). "
                     "Analyze Omargamal7/Begoodboy end-to-end content pipeline: Toddle ingestion, PDF/image OCR & "
                     "extraction, grade-5/grade-6 lesson/quiz builders (app/, tools/build/, tools/check/, "
                     "tools/index/), scored-citations and validate-content checks, and Pages artifact generation. "

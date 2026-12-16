@@ -246,6 +246,37 @@ class GeminiPromptCeilingTests(unittest.TestCase):
         self.assertEqual(captured_cmds[1][captured_cmds[1].index("--effort") + 1], "high")
         self.assertEqual(res2["meta"].get("effort"), "high")
 
+    def test_run_gemini_allows_agy15_read_file_and_update_steps_in_cli_mode(self):
+        class StreamRunner:
+            def __init__(self, tool_names):
+                self.tool_names = tool_names
+
+            def call(self, aid, cmd, stdin_text, timeout, cwd, on_line):
+                aborted = on_line(json.dumps({"event": "init", "init": {"agent": "groupchat-cli"}}))
+                if aborted:
+                    return {"rc": 1, "out": "", "err": "", "aborted": aborted, "timed_out": False}
+                for tn in self.tool_names:
+                    aborted = on_line(json.dumps({"event": "step_update", "step_update": {"tool_name": tn, "state": "done"}}))
+                    if aborted:
+                        return {"rc": 1, "out": "", "err": "", "aborted": aborted, "timed_out": False}
+                on_line(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "audited"}}))
+                return {"rc": 0, "out": "", "err": "", "aborted": "", "timed_out": False}
+
+        class QuietDraft:
+            def append(self, _t):
+                pass
+
+            def status(self, _s):
+                pass
+
+        sel = {"mode": "cli", "model": "gemini-4-neon-high", "effort": "", "full": False, "web": True}
+        ok_res = run_gemini(StreamRunner(["read_file", "update_steps", "search_web"]), "/fake/agy", sel, Path("."), "r", "c", 30, QuietDraft(), {"dirs": []})
+        self.assertTrue(ok_res["ok"], ok_res)
+
+        bad_res = run_gemini(StreamRunner(["write_file"]), "/fake/agy", sel, Path("."), "r", "c", 30, QuietDraft(), {"dirs": []})
+        self.assertFalse(bad_res["ok"])
+        self.assertIn("write_file", bad_res["error"])
+
 
 class SkillsCacheTests(unittest.TestCase):
     def setUp(self):
