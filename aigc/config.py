@@ -373,6 +373,40 @@ PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _PLANNER_ROLE = "PLANNER (speaks before the executors): turn the user's request into a concrete, numbered plan, name which executor (Hydrogen, Sol or Sonnet) takes each step, and settle open questions with the other planners. Keep it short; skip anything another planner already covered."
 _EXECUTOR_ROLE = 'EXECUTOR (speaks after the planners): carry out the steps the planners assigned to you with your tools, then report exactly what you changed or ran and how you checked it.'
 
+# Arabic transcriber pipeline (copy -> harakat audit -> final verdict). Each seat must read the page image itself:
+# group-chat turns pass the latest attachments to every seat, while orchestrated team turns are text-only.
+_AR_COPYIST_ROLE = (
+    "STEP 1 of 3 - COPYIST. Transcribe the attached page image exactly as printed; you are a copyist, not an "
+    "editor. If no page image reached you, reply NO IMAGE and stop. Use only the image: never web search, memory, "
+    "grammar, the Qur'an or a dictionary to add, drop or fix anything. Pass 1: every letter with no diacritics, "
+    "keeping ة/ه, ى/ي and each hamza/alef form as printed. Pass 2: add only the marks you can see on each letter "
+    "(fatha, damma, kasra, sukun, shadda, tanween, dagger alef); partial vowelling stays partial. Where marks are "
+    "tiny, crop or enlarge that part if you can; if still unclear, put [?] after the word. Keep blanks, numbering, "
+    "punctuation, line breaks and deliberate mistakes; never solve exercises. Two-column verse: right half ... left "
+    "half, one verse per line. Reply with === DRAFT === (lines L1:, L2: ...) and === UNCERTAIN === (L#, word, "
+    "issue). Always give the full text; never PASS."
+)
+_AR_HARAKAT_ROLE = (
+    "STEP 2 of 3 - HARAKAT AUDITOR. First open the attached page image with your file-reading tool; if you cannot, "
+    "reply IMAGE NOT OPENED and stop. Check the Copyist's DRAFT word by word against the image, diacritics only: "
+    "fatha, damma, kasra, sukun, shadda, tanween, dagger alef. Find ADDED marks the page does not print, MISSING "
+    "printed marks and WRONG marks. Judge only what is visibly printed, never what grammar, memory or the usual "
+    "vowelling suggests; never use web search or change files. Where marks are tiny or crowded, crop or enlarge "
+    "that part if your tools allow; if still unsure, mark it [?] rather than guess. Do not rewrite the text. Reply "
+    "with === HARAKAT CORRECTIONS ===, one line each: L# | draft word | corrected word | added/missing/wrong/[?] | "
+    "what you see. If there are none, write NO CORRECTIONS and how many marked words you checked. Never PASS."
+)
+_AR_FINAL_ROLE = (
+    "STEP 3 of 3 - FINAL VERIFIER. First open the attached page image with read_file; if you cannot, reply IMAGE "
+    "NOT OPENED and stop. Never use web search or change files. 1) For each Harakat Auditor correction, look at "
+    "that word in the image and rule ACCEPT, REJECT or [?]; decide from the image, not from who said it. 2) Check "
+    "letters (ة/ه, ى/ي, hamza and alef forms), reading order (two-column verse: right half ... left half), "
+    "numbering, blanks and punctuation against the image. 3) Copy the DRAFT exactly, changing only accepted "
+    "corrections and your own image-confirmed fixes; keep [?] on anything still in doubt. Never add marks from "
+    "grammar or memory. Reply with === TRANSCRIPTION === (keep the L# labels), === UNCERTAIN === (L#, word, issue) "
+    "and === CHANGES === (each change, its L# and who found it). Always give the full text; never PASS."
+)
+
 BUILTIN_PRESETS = {
     "free-only": {
         "id": "free-only",
@@ -774,6 +808,50 @@ BUILTIN_PRESETS = {
                 "effort": "",
                 "mode": "cli",
                 "role": _EXECUTOR_ROLE,
+            },
+        },
+    },
+    "arabic-transcriber": {
+        "id": "arabic-transcriber",
+        "name": "Arabic Transcriber (Harakat-Safe)",
+        "description": "Attach the page as an image. GPT 6.3 Astra copies it exactly, Claude Opus 5.5 checks every haraka against the image, Gemini 4 Neon (XHigh) rules on each fix and writes the final text. In turn, no leader, no web.",
+        # Group chat, not an orchestrated team: only group-chat turns hand the attached page image to every seat.
+        "conversation_mode": "direct",
+        "leader": "",
+        "participants": ["seat-gpt-ar-copyist", "seat-claude-ar-harakat", "seat-gemini-ar-final"],
+        "team": {},
+        "access_mode": "full",           # lets a seat crop/enlarge tiny marks with its own tools; roles forbid edits
+        "dispatch_mode": "all",          # all three answer every page
+        "speak_order": "participants",   # copy -> audit -> verdict, in turn even when the global mode is parallel
+        "agents": {
+            "seat-gpt-ar-copyist": {"model": "gpt-6.3-astra", "effort": "high", "mode": "normal", "web": False},
+            "seat-claude-ar-harakat": {"model": "claude-opus-5-5", "effort": "high", "mode": "normal", "web": False},
+            "seat-gemini-ar-final": {"model": "gemini-4-neon-xhigh", "effort": "", "mode": "normal", "web": False},
+        },
+        "seats": {
+            "seat-gpt-ar-copyist": {
+                "base": "gpt",
+                "name": "Arabic Copyist (Astra 6.3)",
+                "model": "gpt-6.3-astra",
+                "effort": "high",
+                "mode": "normal",
+                "role": _AR_COPYIST_ROLE,
+            },
+            "seat-claude-ar-harakat": {
+                "base": "claude",
+                "name": "Harakat Auditor (Opus 5.5)",
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "mode": "normal",
+                "role": _AR_HARAKAT_ROLE,
+            },
+            "seat-gemini-ar-final": {
+                "base": "gemini",
+                "name": "Final Verifier (Neon XHigh)",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "",
+                "mode": "normal",
+                "role": _AR_FINAL_ROLE,
             },
         },
     },

@@ -1,5 +1,6 @@
 """Reusable Team Presets: built-in starters, custom save/delete, cross-device fallback, and deploy."""
 import importlib
+import json
 import threading
 import time
 import unittest
@@ -339,6 +340,87 @@ class PresetsHttpE2ETests(_ServerTestBase):
             st2, _h2, dep2 = self._post("/api/presets/deploy", {"id": "heavy-trio", "new_chat": False})
         self.assertEqual(st2, 200, dep2)
         self.assertNotIn("speak_order", self.app.chat.panel)
+
+    AR_LINEUP = ["seat-gpt-ar-copyist", "seat-claude-ar-harakat", "seat-gemini-ar-final"]
+    AR_MODELS = {
+        "seat-gpt-ar-copyist": ("gpt-6.3-astra", "high"),
+        "seat-claude-ar-harakat": ("claude-opus-5-5", "high"),
+        "seat-gemini-ar-final": ("gemini-4-neon-xhigh", ""),
+    }
+
+    def test_arabic_transcriber_preset_is_leaderless_ordered_group_chat_without_web(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        # Group chat, not an orchestrated team: team turns refuse attachments and never pass images.
+        self.assertEqual(dep["conversation_mode"], "direct")
+        self.assertEqual(dep["participants"], self.AR_LINEUP)
+        self.assertEqual(dep["skipped"], [])
+        self.assertEqual(dep["leader"], "")
+        self.assertEqual(dep["dispatch_mode"], "all")
+        panel = self.app.chat.panel
+        self.assertFalse(panel.get("leader"))     # no leader: leader-only dispatch can never silence the auditors
+        self.assertEqual(panel.get("speak_order"), "participants")
+        self.assertTrue(panel["full"])
+        self.assertEqual(panel["access_mode"], "full")
+        enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+        self.assertEqual(enabled, self.AR_LINEUP)
+        for step, sid in enumerate(self.AR_LINEUP, start=1):
+            model, effort = self.AR_MODELS[sid]
+            ag = panel["agents"][sid]
+            self.assertEqual((ag["model"], ag["effort"], ag["mode"]), (model, effort, "normal"))
+            self.assertFalse(ag["web"])
+            self.assertFalse(ag.get("full_web", False))
+            role = self.app.cfg["seats"][sid]["role"]
+            self.assertTrue(role.startswith(f"STEP {step} of 3"), role[:40])
+            self.assertLessEqual(len(config.BUILTIN_PRESETS["arabic-transcriber"]["seats"][sid]["role"]), 1000)
+            self.assertIn("never PASS", role.replace("Never PASS", "never PASS"))
+
+    def test_arabic_transcriber_turn_sends_page_image_to_each_seat_in_turn(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        # Global settings that would otherwise break the pipeline: parallel turns and leader-only dispatch.
+        self.app.cfg["mode"] = "parallel"
+        self.app.cfg["dispatch_mode"] = "leader"
+        calls = []
+        lock = threading.Lock()
+
+        def runner(base):
+            def run(_runner, _binp, sel, _cwd, rules, _prompt, _timeout, _draft, att):
+                with lock:
+                    calls.append({"aid": sel.get("aid"), "base": base, "model": sel.get("model"),
+                                  "web": sel.get("web"), "rules": rules,
+                                  "images": list(att.get("images") or []), "dirs": list(att.get("dirs") or [])})
+                time.sleep(0.02)
+                return {"ok": True, "text": f"{sel.get('aid')} done"}
+            return run
+
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-page"
+        st_up, _hu, up = self._raw_req("POST", "/api/upload", body=png,
+                                       headers={"X-Token": self.token, "X-Filename": "grade5-page28.png"})
+        self.assertEqual(st_up, 200)
+        meta = json.loads(up.decode("utf-8"))
+        self.assertEqual(meta["kind"], "image")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {b: runner(b) for b in ("gpt", "claude", "gemini")}):
+            st_send, _hs, sent = self._post("/api/send", {"text": "Transcribe this page", "attachments": [meta["id"]]})
+            self.assertEqual(st_send, 200, sent)
+            self._wait_idle(timeout=10.0)
+
+        self.assertEqual([c["aid"] for c in calls], self.AR_LINEUP)
+        for step, c in enumerate(calls, start=1):
+            self.assertEqual(c["model"], self.AR_MODELS[c["aid"]][0])
+            self.assertFalse(c["web"])
+            self.assertEqual(len(c["images"]), 1, c)            # GPT gets it inline (codex -i)
+            self.assertTrue(c["images"][0].endswith(".png"), c["images"])
+            self.assertEqual(len(c["dirs"]), 1, c)              # Claude/Gemini open it from the upload folder
+            self.assertIn(f"STEP {step} of 3", c["rules"])
+        replies = [m for m in self.app.chat.messages if m["kind"] == "msg" and m["role"] != "user"]
+        self.assertEqual([m["role"] for m in replies], self.AR_LINEUP)
 
     def test_startup_preset_save_error_reopens_last_thread(self):
         before = self.app.chat.id
