@@ -1,5 +1,7 @@
 """Reusable Team Presets: built-in starters, custom save/delete, cross-device fallback, and deploy."""
 import importlib
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -300,6 +302,50 @@ class PresetsHttpE2ETests(_ServerTestBase):
             self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith("PLANNER"))
         for sid in executors:
             self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith("EXECUTOR"))
+        self.assertEqual(panel.get("speak_order"), "participants")
+
+    def test_planners_executors_preset_runs_in_turn_even_when_global_mode_is_parallel(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        chats_mod = importlib.import_module("aigc.storage.chats")
+        lineup = ["seat-gpt-astra", "seat-claude-opus", "seat-gemini-neon",
+                  "seat-gemini-hydrogen", "seat-gpt-sol", "seat-claude-sonnet"]
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "planners-executors", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        self.app.cfg["mode"] = "parallel"
+        events = []
+        lock = threading.Lock()
+
+        def fake_one(chat, aid, history, kind):
+            with lock:
+                events.append(("start", aid))
+            time.sleep(0.02)
+            with lock:
+                events.append(("end", aid))
+            return "ok"
+
+        with patch.object(self.app, "_one", side_effect=fake_one):
+            self.app._round_once(self.app.chat, lineup, "reply")
+        expected = []
+        for aid in lineup:
+            expected += [("start", aid), ("end", aid)]
+        self.assertEqual(events, expected)
+
+        # The flag survives a reload from disk, and deploying a preset without it clears it.
+        reloaded = chats_mod.Chat.load(self.app.chat.id)
+        self.app.set_current(reloaded)
+        self.assertEqual(self.app.chat.panel.get("speak_order"), "participants")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st2, _h2, dep2 = self._post("/api/presets/deploy", {"id": "heavy-trio", "new_chat": False})
+        self.assertEqual(st2, 200, dep2)
+        self.assertNotIn("speak_order", self.app.chat.panel)
+
+    def test_startup_preset_save_error_reopens_last_thread(self):
+        before = self.app.chat.id
+        self.app.cfg["startup_preset"] = "planners-executors"
+        with patch.object(self.app, "deploy_preset", side_effect=OSError("disk full")):
+            self.assertIsNone(self.app.apply_startup_preset())
+        self.assertEqual(self.app.chat.id, before)
 
     def test_startup_preset_opens_fresh_thread_and_rejects_unknown_ids(self):
         app_mod = importlib.import_module("aigc.chat.app")
