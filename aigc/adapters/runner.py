@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from aigc import config
@@ -151,7 +152,7 @@ class Runner:
         self.lock = threading.Lock()
         self.cancel = threading.Event()
 
-    def call(self, aid, cmd, stdin_text, timeout, cwd, on_line=None):
+    def call(self, aid, cmd, stdin_text, timeout, cwd, on_line=None, *, activity=None):
         kw = dict(stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(cwd), env=child_env(aid),
                   text=True, encoding="utf-8", errors="replace", bufsize=1)
@@ -190,9 +191,28 @@ class Runner:
         if stdin_text is not None:
             tf = threading.Thread(target=feed, daemon=True)
             tf.start()
-        timer = threading.Timer(timeout, lambda: (timed_out.set(), kill_tree(proc)))
-        timer.daemon = True
-        timer.start()
+        finished = threading.Event()
+        deadline = time.monotonic() + timeout
+        if activity:
+            activity.touch()
+
+        def watchdog():
+            while not finished.is_set():
+                limit = min(deadline, activity.expires) if activity else deadline
+                remaining = limit - time.monotonic()
+                if remaining > 0:
+                    finished.wait(remaining)
+                    continue
+                if activity and limit != min(deadline, activity.expires):
+                    continue  # progress raced the wakeup
+                if proc.poll() is None and not finished.is_set():
+                    if activity:
+                        activity.reason = "idle" if limit < deadline else "absolute"
+                    timed_out.set()
+                    kill_tree(proc)
+                return
+
+        threading.Thread(target=watchdog, daemon=True).start()
         try:
             for line in proc.stdout:
                 out_lines.append(line)
@@ -211,7 +231,7 @@ class Runner:
             except subprocess.TimeoutExpired:
                 kill_tree(proc)
                 proc.wait()
-            timer.cancel()
+            finished.set()
             if tf is not None:
                 tf.join(timeout=1)
             te.join(timeout=5)

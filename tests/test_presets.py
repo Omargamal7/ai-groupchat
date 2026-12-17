@@ -482,7 +482,7 @@ class PresetsHttpE2ETests(_ServerTestBase):
         "seat-claude-ar-judge": ("claude-opus-5-5", "high"),
     }
 
-    def _ar2_turn(self, judge_replies, out_dir):
+    def _ar2_turn(self, judge_replies, out_dir, failures=()):
         """Deploy the main Arabic preset, send one page and answer every round with fake CLIs.
         judge_replies[i] is the Judge's reply in round i + 1 (the last one repeats). Returns the calls."""
         app_mod = importlib.import_module("aigc.chat.app")
@@ -504,6 +504,9 @@ class PresetsHttpE2ETests(_ServerTestBase):
                 with lock:
                     calls.append((sel.get("aid"), sel.get("model"), bool(att.get("images") or att.get("dirs"))))
                     rnd = sum(1 for c in calls if c[0] == sel.get("aid"))
+                if base == "gemini" and rnd in failures:
+                    _draft.append("partial audit")
+                    return {"ok": False, "timed_out": True, "error": "timeout"}
                 pick = {"gpt": drafts, "gemini": audits, "claude": judge_replies}[base]
                 return {"ok": True, "text": pick[min(rnd, len(pick)) - 1]}
             return run
@@ -539,6 +542,23 @@ class PresetsHttpE2ETests(_ServerTestBase):
             self.assertEqual((ag["model"], ag["effort"], ag["mode"], ag["web"]), (*self.AR2_MODELS[sid], "normal", False))
             self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith(f"STEP {step} of 3"))
         self.assertIn("NEXT: ANOTHER ROUND", self.app.cfg["seats"]["seat-claude-ar-judge"]["role"])
+
+    def test_arabic_timeout_retries_once_and_recovers(self):
+        folder = self.tmp_path / "recovered"
+        calls = self._ar2_turn(["=== TRANSCRIPTION ===\nL1: recovered\nNEXT: DONE"], folder, (1,))
+        s, a, j = self.AR2_LINEUP
+        self.assertEqual([c[0] for c in calls], [s, a, a, j])
+        self.assertTrue((folder / "page.md").exists())
+        self.assertTrue(any("partial audit" in m["text"] and m["kind"] == "error"
+                            for m in self.app.chat.messages))
+
+    def test_arabic_failed_second_round_blocks_stale_export(self):
+        folder = self.tmp_path / "incomplete"
+        calls = self._ar2_turn(["=== TRANSCRIPTION ===\nL1: old\nNEXT: ANOTHER ROUND"], folder, (2, 3))
+        s, a, j = self.AR2_LINEUP
+        self.assertEqual([c[0] for c in calls], [s, a, j, s, a, a])
+        self.assertTrue(any("Audit incomplete" in n for n in self._notes()))
+        self.assertFalse(list(folder.glob("*.md")))
 
     def test_arabic_judge_another_round_then_done_saves_once(self):
         out_dir = self.tmp_path / "dl"

@@ -143,3 +143,31 @@ def save_lines(folder, stem, lines):
         config.atomic_write_text(path, body)
         return path, True
     raise OSError(f"no free file name for {stem}.md in {folder}")
+
+
+AR_AUDITOR = "seat-gemini-ar-auditor"
+AR_JUDGE = "seat-claude-ar-judge"
+AR_SCRIBE = "seat-gpt-ar-scribe"
+
+
+def audit_ready(messages):
+    """Require a successful audit after the latest draft, within this page and round."""
+    audited = False
+    for m in reversed(messages):
+        role = m.get("role")
+        if role in ("user", AR_JUDGE):
+            break
+        if role not in (AR_AUDITOR, AR_SCRIBE):
+            continue
+        if audited and role == AR_AUDITOR:
+            continue  # the newer successful retry supersedes this attempt
+        if m.get("kind") != "msg" or (m.get("meta") or {}).get("stopped"):
+            return False
+        text = m.get("text") or ""
+        if role == AR_SCRIBE:
+            return audited and bool(extract_section(text, "DRAFT"))
+        if not audited:
+            if "IMAGE NOT OPENED" in text.upper() or not extract_section(text, "CORRECTIONS"):
+                return False
+            audited = True
+    return False

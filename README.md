@@ -55,6 +55,20 @@ Other controls:
 - Settings → **Sequential** (each AI reads the replies before it) or **Parallel** (faster, independent answers).
 - Export a thread as Markdown. Threads are saved in `~/.ai-groupchat/chats/`.
 
+### Arabic Transcriber audit
+
+The Gemini Arabic Auditor uses a separate 120-second inactivity limit and a
+20-minute absolute cap per attempt. Streamed text, thinking and tool activity
+renew the inactivity deadline. Six consecutive identical completed tool calls
+with the same reported parameters stop the attempt. A timeout triggers one
+fresh retry per round using the same seat and model. Partial output stays in
+the error message. Stop, Skip and loop detection do not trigger a retry.
+
+The Judge needs a DRAFT and a completed CORRECTIONS section in the current
+round. An incomplete audit leaves the draft in chat and blocks automatic
+final export, including export of a previous round. Other seats keep the
+configured per-reply timeout.
+
 ## Setup (MacBook, Arch Linux)
 
 ```bash

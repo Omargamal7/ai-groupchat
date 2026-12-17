@@ -1467,6 +1467,9 @@ class App:
                         res = {"ok": False, "error": "cancelled", "aborted": "cancelled", "meta": {}}
                     else:
                         timeout_sec = int(cfg.get("timeout_sec") or 300)
+                        if aid == final_output.AR_AUDITOR and kind in ("reply", "discuss"):
+                            sel["audit_watchdog"] = True
+                            timeout_sec = 1200
                         t_call = time.monotonic()
                         res = catalog.RUNNERS[base](
                             self.runner, binp, sel, cwd, rules, convo, timeout_sec,
@@ -1557,7 +1560,13 @@ class App:
             meta["thinking"] = d_think
         if d_steps:
             meta["steps"] = d_steps
-        if not res.get("ok") and res.get("timed_out"):
+        if not res.get("ok") and sel.get("audit_watchdog"):
+            error = res.get("timeout_reason") or res.get("error") or "Audit failed."
+            partial = partial or str(res.get("partial") or "").strip()
+            if partial:
+                error += "\nIncomplete auditor output (unverified):\n" + partial
+            res = dict(res, error=error)
+        elif not res.get("ok") and res.get("timed_out"):
             res = dict(res, error=f"Timed out after {cfg.get('timeout_sec')} s.\n{res.get('error') or ''}".strip())
         return res, meta, partial
 
@@ -1650,6 +1659,9 @@ class App:
             with self.state_lock:
                 before = [m for m in chat.messages if (m.get("seq") or 0) < (final_msg.get("seq") or 0)]
                 meta = self._agent_meta()
+            if sf["seat"] == final_output.AR_JUDGE and not final_output.audit_ready(before):
+                self._note(chat, "Audit incomplete. No final transcription saved.")
+                return
             name = (meta.get(sf["seat"]) or {}).get("name") or sf["seat"]
             lines = final_output.extract_section(final_msg.get("text"), sf["section"])
             if not lines:
@@ -1693,9 +1705,12 @@ class App:
             except Exception:
                 pass
 
-    def _one(self, chat, aid, history, kind):
+    def _one(self, chat, aid, history, kind, *, audit_retry=False):
         """One AI's turn in a round. Returns 'ok', 'pass', 'error' or 'stopped'."""
-        res, meta, partial = self._run_agent(chat, aid, history, kind)
+        if audit_retry:
+            res, meta, partial = self._run_agent(chat, aid, history, kind, allow_resume=False)
+        else:
+            res, meta, partial = self._run_agent(chat, aid, history, kind)
         meta["turn"] = kind
         added_msg = None
         patch_artifact = res.get("patch_artifact") if isinstance(res.get("patch_artifact"), dict) else None
@@ -1743,12 +1758,18 @@ class App:
             and not (chat.panel or {}).get("full")
         ):
             self._auto_verify_message(chat, added_msg, history)
+        if (aid == final_output.AR_AUDITOR and kind in ("reply", "discuss")
+                and outcome == "error" and res.get("timed_out") and not res.get("aborted")
+                and not audit_retry and not self.runner.cancel.is_set()):
+            self._note(chat, "Arabic Auditor timed out. Retrying once in a fresh session.")
+            return self._one(chat, aid, history, kind, audit_retry=True)
         return outcome
 
     def _round_once(self, chat, responders, kind):
         # A thread whose preset fixes the speaking order (planners before executors) always runs in turn,
         # so later seats see the earlier replies even when the global mode is parallel.
-        ordered = (chat.panel or {}).get("speak_order") == "participants"
+        round_start = len(chat.messages)
+        ordered = (chat.panel or {}).get("speak_order") == "participants" or final_output.AR_JUDGE in responders
         if self.cfg.get("mode") == "parallel" and not ordered and not any(config.is_optional_agent(a) for a in responders):
             snapshot = list(chat.messages)
             out = {}
@@ -1766,6 +1787,11 @@ class App:
         for idx, a in enumerate(responders):
             if self.runner.cancel.is_set():
                 break
+            if a == final_output.AR_JUDGE and not final_output.audit_ready(chat.messages[round_start:]):
+                self._note(chat, "Audit incomplete. Judge skipped and no final transcription saved. "
+                                 "Check the Scribe and Auditor replies, then rerun the page.")
+                outs.append("error")
+                continue
             outs.append(self._one(chat, a, list(chat.messages), kind))
             if idx < len(responders) - 1 and not self.runner.cancel.is_set():
                 self._drain_queued(chat)
@@ -1842,6 +1868,12 @@ class App:
         with self.state_lock:
             msg = next((m for m in reversed(chat.messages) if (m.get("seq") or 0) > turn_start
                         and m.get("role") == sf["seat"] and m.get("kind") == "msg"), None)
+            if sf["seat"] == final_output.AR_JUDGE:
+                if self.runner.cancel.is_set() or not msg or any(
+                    m.get("role") in (final_output.AR_SCRIBE, final_output.AR_AUDITOR, final_output.AR_JUDGE, "user")
+                    and m["seq"] > msg["seq"] for m in chat.messages
+                ):
+                    return  # never export a previous round after an incomplete one
         if msg is not None:
             self._save_final_output(chat, msg)
 

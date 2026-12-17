@@ -1,6 +1,8 @@
 """Google Antigravity (agy) CLI adapter."""
 
+import json
 import re
+import time
 import subprocess
 
 from aigc import config
@@ -192,6 +194,41 @@ def _extract_agy_session_id(raw) -> str:
     return sid if sid and _SAFE_AGY_ID_RE.fullmatch(sid) else ""
 
 
+class AuditActivity:
+    """Track actual agy progress independently of the absolute process deadline."""
+    idle = 120
+
+    def __init__(self):
+        self.reason = ""
+        self.last_tool = None
+        self.repeats = 0
+        self.touch()
+
+    def touch(self):
+        self.expires = time.monotonic() + self.idle
+
+    def update(self, step):
+        tool = step.get("tool_name")
+        if step.get("text_delta") or step.get("thinking_delta") or step.get("thought"):
+            self.touch()
+        if not tool:
+            if step.get("step_type") == "agent_response" and step.get("usage"):
+                self.touch()
+            return
+        state = str(step.get("state") or "").lower()
+        info = step.get("tool_info") or {}
+        params = info.get("parameters") if isinstance(info, dict) else None
+        if state in ("running", "started", "done", "failed", "error"):
+            self.touch()
+        if not params or state not in ("done", "failed", "error"):
+            return
+        signature = (tool, json.dumps(params, sort_keys=True))
+        self.repeats = self.repeats + 1 if signature == self.last_tool else 1
+        self.last_tool = signature
+        if self.repeats >= 6:
+            return "Audit stopped after six consecutive identical tool calls."
+
+
 def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     agent, allowed = config.GEMINI_AGENTS[sel["mode"]]
     ok_tools = set(allowed) | config.GEMINI_BENIGN_TOOLS | config.GEMINI_LEGACY_READONLY_ALIASES
@@ -213,6 +250,7 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     cmd += ["-p", bound_gemini_prompt(rules, convo)]   # agy takes the prompt from -p; stdin stays closed
     result = {}
     init_meta = {}
+    activity = AuditActivity() if sel.get("audit_watchdog") else None
 
     def on_line(line):
         ev = _json_line(line)
@@ -234,6 +272,10 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
                 return "Gemini attempted web access without explicit Full-access web permission; stopped."
             if tool and not full and tool not in ok_tools:
                 return f"Gemini tried to use `{tool}`, which isn't on the read-only whitelist; stopped for safety."
+            if activity:
+                reason = activity.update(st)
+                if reason:
+                    return reason
             if tool:
                 st_state = str(st.get("state") or "").lower()
                 st_status = "done" if st_state == "done" else ("failed" if st_state in ("error", "failed") else "running")
@@ -262,7 +304,7 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
         return None
 
     runner_aid = str(sel.get("aid") or "").strip() or "gemini"
-    r = runner.call(runner_aid, cmd, None, timeout, cwd, on_line)
+    r = runner.call(runner_aid, cmd, None, timeout, cwd, on_line, **({"activity": activity} if activity else {}))
     meta = {}
     if sel.get("model"):
         meta["model"] = sel["model"]
@@ -277,6 +319,11 @@ def run_gemini(runner, binp, sel, cwd, rules, convo, timeout, draft, att):
     conv_id = str(result.get("conversation_id") or init_meta.get("conversation_id") or "").strip()
     if conv_id and _SAFE_AGY_ID_RE.fullmatch(conv_id):
         meta["cli_session"] = {"cli": "agy", "id": conv_id}
+    if activity and r["timed_out"] and not r["aborted"]:
+        reason = (f"No audit progress for {activity.idle} s." if activity.reason == "idle"
+                  else f"Audit reached its {timeout} s time limit.")
+        return {"ok": False, "timed_out": True, "timeout_reason": reason, "error": reason,
+                "partial": result.get("response") or "", "meta": meta}
     if r["aborted"]:
         return {"ok": False, "error": r["aborted"], "aborted": r["aborted"], "timed_out": False, "meta": meta}
     text = (result.get("response") or "").strip()
