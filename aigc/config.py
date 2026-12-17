@@ -187,6 +187,7 @@ DEFAULT_CONFIG = {
     "default_full_web": False,            # global default: Full network / live web on native CLIs
     "orchestration_enabled": True,        # runtime feature flag (also AIGC_ORCHESTRATION env)
     "domain_checks": [],                  # opt-in verification checks: py_compile | ast_valid | json_valid
+    "startup_preset": "",                 # preset deployed into a fresh thread each time the server starts ("" = reopen last thread)
     "token": "",
     "current_chat": "",
 }
@@ -313,6 +314,7 @@ def load_config() -> dict:
     cfg["domain_checks"] = normalize_domain_checks(cfg.get("domain_checks"))
     cfg["seats"] = clean_seats(cfg.get("seats"))
     cfg["presets"] = clean_presets(cfg.get("presets"))
+    cfg["startup_preset"] = clean_startup_preset(cfg.get("startup_preset"), cfg["presets"])
     if not cfg.get("token"):
         cfg["token"] = secrets.token_urlsafe(18)
     atomic_write_json(CONFIG_PATH, cfg)
@@ -367,6 +369,9 @@ def clean_seats(raw) -> dict:
     return out
 
 PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+_PLANNER_ROLE = "PLANNER (speaks before the executors): turn the user's request into a concrete, numbered plan, name which executor (Hydrogen, Sol or Sonnet) takes each step, and settle open questions with the other planners. Keep it short; skip anything another planner already covered."
+_EXECUTOR_ROLE = 'EXECUTOR (speaks after the planners): carry out the steps the planners assigned to you with your tools, then report exactly what you changed or ran and how you checked it.'
 
 BUILTIN_PRESETS = {
     "free-only": {
@@ -695,6 +700,83 @@ BUILTIN_PRESETS = {
             },
         },
     },
+    "planners-executors": {
+        "id": "planners-executors",
+        "name": "3 Planners + 3 Executors",
+        "description": "Group chat, full access: planners GPT 6.3 Astra, Claude Opus 5.5, Gemini Orchestrator (Neon) speak first; executors Gemini 4 Hydrogen (High), GPT 6.2 Sol, Claude Sonnet 5.5 follow.",
+        "conversation_mode": "direct",
+        "leader": "seat-gpt-astra",
+        "participants": [
+            "seat-gpt-astra",
+            "seat-claude-opus",
+            "seat-gemini-neon",
+            "seat-gemini-hydrogen",
+            "seat-gpt-sol",
+            "seat-claude-sonnet",
+        ],
+        "team": {},
+        "access_mode": "full",           # every member runs with Full access (explicit, not inherited)
+        "dispatch_mode": "all",          # every member answers each message, not just the leader
+        "speak_order": "participants",   # planners first, then executors, in the order listed above
+        "agents": {
+            "seat-gpt-astra": {"model": "gpt-6.3-astra", "effort": "", "mode": "cli", "web": True},
+            "seat-claude-opus": {"model": "claude-opus-5-5", "effort": "", "mode": "cli", "web": True},
+            "seat-gemini-neon": {"model": "gemini-pro-orchestrator-neon", "effort": "", "mode": "cli", "web": True},
+            "seat-gemini-hydrogen": {"model": "gemini-4-hydrogen-high", "effort": "", "mode": "cli", "web": True},
+            "seat-gpt-sol": {"model": "gpt-6.2-sol", "effort": "", "mode": "cli", "web": True},
+            "seat-claude-sonnet": {"model": "claude-sonnet-5-5", "effort": "", "mode": "cli", "web": True},
+        },
+        "seats": {
+            "seat-gpt-astra": {
+                "base": "gpt",
+                "name": "Astra 6.3 (Planner)",
+                "model": "gpt-6.3-astra",
+                "effort": "",
+                "mode": "cli",
+                "role": _PLANNER_ROLE,
+            },
+            "seat-claude-opus": {
+                "base": "claude",
+                "name": "Opus 5.5 (Planner)",
+                "model": "claude-opus-5-5",
+                "effort": "",
+                "mode": "cli",
+                "role": _PLANNER_ROLE,
+            },
+            "seat-gemini-neon": {
+                "base": "gemini",
+                "name": "Neon Orchestrator (Planner)",
+                "model": "gemini-pro-orchestrator-neon",
+                "effort": "",
+                "mode": "cli",
+                "role": _PLANNER_ROLE,
+            },
+            "seat-gemini-hydrogen": {
+                "base": "gemini",
+                "name": "Hydrogen High (Executor)",
+                "model": "gemini-4-hydrogen-high",
+                "effort": "",
+                "mode": "cli",
+                "role": _EXECUTOR_ROLE,
+            },
+            "seat-gpt-sol": {
+                "base": "gpt",
+                "name": "Sol 6.2 (Executor)",
+                "model": "gpt-6.2-sol",
+                "effort": "",
+                "mode": "cli",
+                "role": _EXECUTOR_ROLE,
+            },
+            "seat-claude-sonnet": {
+                "base": "claude",
+                "name": "Sonnet 5.5 (Executor)",
+                "model": "claude-sonnet-5-5",
+                "effort": "",
+                "mode": "cli",
+                "role": _EXECUTOR_ROLE,
+            },
+        },
+    },
 }
 
 
@@ -861,6 +943,14 @@ def resolve_recipe_models(preset: Any, cfg: Optional[Dict[str, Any]] = None, cat
 
 def is_valid_preset_id(pid) -> bool:
     return isinstance(pid, str) and bool(PRESET_ID_RE.fullmatch(pid))
+
+
+def clean_startup_preset(raw, presets=None) -> str:
+    """A known built-in or saved preset id, or "" (reopen the last thread on start)."""
+    pid = str(raw or "").strip()
+    if pid in BUILTIN_PRESETS or (isinstance(presets, dict) and pid in presets):
+        return pid
+    return ""
 
 
 def clean_presets(raw) -> dict:

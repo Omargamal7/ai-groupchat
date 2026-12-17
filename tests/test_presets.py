@@ -1,5 +1,7 @@
 """Reusable Team Presets: built-in starters, custom save/delete, cross-device fallback, and deploy."""
 import importlib
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -264,6 +266,106 @@ class PresetsHttpE2ETests(_ServerTestBase):
                     self.assertEqual(ag["mode"], "cli")
                     self.assertEqual(ag["web"], exp_web)
                     self.assertIn("ONLY", self.app.cfg["seats"][sid]["role"])
+
+    def test_planners_executors_preset_group_chat_full_access_planners_first(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        planners = ["seat-gpt-astra", "seat-claude-opus", "seat-gemini-neon"]
+        executors = ["seat-gemini-hydrogen", "seat-gpt-sol", "seat-claude-sonnet"]
+        expected_models = {
+            "seat-gpt-astra": "gpt-6.3-astra",
+            "seat-claude-opus": "claude-opus-5-5",
+            "seat-gemini-neon": "gemini-pro-orchestrator-neon",
+            "seat-gemini-hydrogen": "gemini-4-hydrogen-high",
+            "seat-gpt-sol": "gpt-6.2-sol",
+            "seat-claude-sonnet": "claude-sonnet-5-5",
+        }
+        self.assertFalse(self.app.cfg.get("default_full"))   # Full access comes from the preset, not the global default
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "planners-executors", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        self.assertEqual(dep["conversation_mode"], "direct")
+        self.assertEqual(dep["participants"], planners + executors)
+        self.assertEqual(dep["skipped"], [])
+        self.assertEqual(dep["dispatch_mode"], "all")
+        panel = self.app.chat.panel
+        self.assertTrue(panel["full"])
+        self.assertEqual(panel["access_mode"], "full")
+        self.assertEqual(panel["leader"], "seat-gpt-astra")
+        self.assertEqual(panel["order"][:6], planners + executors)
+        enabled = [a for a in panel["order"] if panel["agents"][a]["enabled"]]
+        self.assertEqual(enabled, planners + executors)
+        for sid, model in expected_models.items():
+            self.assertIn(sid, self.app.cfg["seats"])
+            self.assertEqual(panel["agents"][sid]["model"], model)
+            self.assertEqual(panel["agents"][sid]["mode"], "cli")
+        for sid in planners:
+            self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith("PLANNER"))
+        for sid in executors:
+            self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith("EXECUTOR"))
+        self.assertEqual(panel.get("speak_order"), "participants")
+
+    def test_planners_executors_preset_runs_in_turn_even_when_global_mode_is_parallel(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        chats_mod = importlib.import_module("aigc.storage.chats")
+        lineup = ["seat-gpt-astra", "seat-claude-opus", "seat-gemini-neon",
+                  "seat-gemini-hydrogen", "seat-gpt-sol", "seat-claude-sonnet"]
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "planners-executors", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        self.app.cfg["mode"] = "parallel"
+        events = []
+        lock = threading.Lock()
+
+        def fake_one(chat, aid, history, kind):
+            with lock:
+                events.append(("start", aid))
+            time.sleep(0.02)
+            with lock:
+                events.append(("end", aid))
+            return "ok"
+
+        with patch.object(self.app, "_one", side_effect=fake_one):
+            self.app._round_once(self.app.chat, lineup, "reply")
+        expected = []
+        for aid in lineup:
+            expected += [("start", aid), ("end", aid)]
+        self.assertEqual(events, expected)
+
+        # The flag survives a reload from disk, and deploying a preset without it clears it.
+        reloaded = chats_mod.Chat.load(self.app.chat.id)
+        self.app.set_current(reloaded)
+        self.assertEqual(self.app.chat.panel.get("speak_order"), "participants")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st2, _h2, dep2 = self._post("/api/presets/deploy", {"id": "heavy-trio", "new_chat": False})
+        self.assertEqual(st2, 200, dep2)
+        self.assertNotIn("speak_order", self.app.chat.panel)
+
+    def test_startup_preset_save_error_reopens_last_thread(self):
+        before = self.app.chat.id
+        self.app.cfg["startup_preset"] = "planners-executors"
+        with patch.object(self.app, "deploy_preset", side_effect=OSError("disk full")):
+            self.assertIsNone(self.app.apply_startup_preset())
+        self.assertEqual(self.app.chat.id, before)
+
+    def test_startup_preset_opens_fresh_thread_and_rejects_unknown_ids(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        self.assertIsNone(self.app.apply_startup_preset())   # unset: reopen the last thread as before
+        st_bad, _hb, _ = self._post("/api/config", {"startup_preset": "no-such-preset"})
+        self.assertEqual(st_bad, 400)
+        st, _h, cfg = self._post("/api/config", {"startup_preset": "planners-executors"})
+        self.assertEqual(st, 200, cfg)
+        self.assertEqual(cfg["startup_preset"], "planners-executors")
+        before = self.app.chat.id
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            res = self.app.apply_startup_preset()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["new_chat"])
+        self.assertNotEqual(self.app.chat.id, before)
+        self.assertEqual(self.app.cfg["current_chat"], self.app.chat.id)
+        self.assertTrue(self.app.chat.panel["full"])
+        st_off, _ho, cfg_off = self._post("/api/config", {"startup_preset": ""})
+        self.assertEqual(st_off, 200)
+        self.assertEqual(cfg_off["startup_preset"], "")
 
     def test_skills_api_and_progressive_skill_injection_during_turn(self):
         cfg_mod = importlib.import_module("aigc.config")

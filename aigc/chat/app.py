@@ -10,6 +10,7 @@ import queue
 import random
 import re
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -262,6 +263,8 @@ class App:
         am = src.get("access_mode")
         if am in _ACCESS_MODES:
             dst["access_mode"] = am
+        if src.get("speak_order") == "participants":
+            dst["speak_order"] = "participants"
         return dst
 
     @staticmethod
@@ -269,7 +272,7 @@ class App:
         """Restore per-chat panel settings (dispatch_mode, cli_resume, access_mode) stripped by config.clean_panel on Chat.load."""
         if not isinstance(getattr(chat, "panel", None), dict):
             return
-        if "dispatch_mode" in chat.panel and "cli_resume" in chat.panel and "access_mode" in chat.panel:
+        if "dispatch_mode" in chat.panel and "cli_resume" in chat.panel and "access_mode" in chat.panel and "speak_order" in chat.panel:
             return
         try:
             if not chat.path.exists():
@@ -284,6 +287,8 @@ class App:
             chat.panel["dispatch_mode"] = raw_panel["dispatch_mode"]
         if "cli_resume" not in chat.panel and "cli_resume" in raw_panel and raw_panel["cli_resume"] is not None:
             chat.panel["cli_resume"] = bool(raw_panel["cli_resume"])
+        if "speak_order" not in chat.panel and raw_panel.get("speak_order") == "participants":
+            chat.panel["speak_order"] = "participants"
         if "access_mode" not in chat.panel and raw_panel.get("access_mode") in _ACCESS_MODES:
             raw_am = raw_panel["access_mode"]
             if raw_am == "full" and chat.panel.get("full"):
@@ -1654,7 +1659,10 @@ class App:
         return outcome
 
     def _round_once(self, chat, responders, kind):
-        if self.cfg.get("mode") == "parallel" and not any(config.is_optional_agent(a) for a in responders):
+        # A thread whose preset fixes the speaking order (planners before executors) always runs in turn,
+        # so later seats see the earlier replies even when the global mode is parallel.
+        ordered = (chat.panel or {}).get("speak_order") == "participants"
+        if self.cfg.get("mode") == "parallel" and not ordered and not any(config.is_optional_agent(a) for a in responders):
             snapshot = list(chat.messages)
             out = {}
 
@@ -2767,6 +2775,12 @@ class App:
                 candidate["orchestration_enabled"] = bool(body["orchestration_enabled"])
             if "domain_checks" in body:
                 candidate["domain_checks"] = config.normalize_domain_checks(body["domain_checks"])
+            if "startup_preset" in body:
+                raw_sp = str(body.get("startup_preset") or "").strip()
+                sp = config.clean_startup_preset(raw_sp, candidate.get("presets"))
+                if raw_sp and not sp:
+                    raise ValueError(f"Unknown preset {raw_sp!r}.")
+                candidate["startup_preset"] = sp
             if isinstance(body.get("bins"), dict):
                 for a in config.AGENT_IDS:
                     if a in body["bins"]:
@@ -3584,7 +3598,17 @@ class App:
             }
             if auto_handoff:
                 setup_body["dispatch_mode"] = "leader"
+            elif preset.get("dispatch_mode") in _DISPATCH_MODES:
+                setup_body["dispatch_mode"] = preset["dispatch_mode"]
+            preset_access = str(preset.get("access_mode") or "").strip().lower()
+            if preset_access in _ACCESS_MODES:
+                setup_body["access_mode"] = preset_access
             candidate = self._configure_conversation(base_panel, setup_body)
+            if preset.get("speak_order") == "participants":
+                candidate["order"] = list(avail) + [a for a in candidate["order"] if a not in avail]
+                candidate["speak_order"] = "participants"
+            else:
+                candidate.pop("speak_order", None)
 
             if self.models and not self.cfg.get("model_catalog"):
                 resolved_models = config.resolve_recipe_models(preset, self.cfg, catalog=self.models)
@@ -3653,6 +3677,21 @@ class App:
         return res
 
     apply_preset = deploy_preset
+
+    def apply_startup_preset(self):
+        """Deploy cfg['startup_preset'] into a fresh thread; called once when the server starts.
+
+        Returns the deploy result, or None when no startup preset is set or it cannot be deployed
+        (the last thread is then reopened as before, and the reason is printed).
+        """
+        pid = config.clean_startup_preset(self.cfg.get("startup_preset"), self.cfg.get("presets"))
+        if not pid:
+            return None
+        try:
+            return self.deploy_preset(pid, new_chat=True)
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"[warn] startup preset {pid!r} not applied: {exc}", file=sys.stderr)
+            return None
 
     def export_md(self, chat_id):
         c = Chat.load(chat_id) if chat_id and chat_id != self.chat.id else self.chat
