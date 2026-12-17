@@ -147,12 +147,30 @@ def _parse_leader_delegations(text: str, eligible: List[str], agent_meta: Dict[s
     for m in _DELEGATE_LINE_RE.finditer(text):
         rhs = m.group(1)
         base_pos = m.start(1)
+        # Whole display names / IDs first (longest first): seat names may contain spaces, brackets or "and",
+        # which the token split below would break ("Arabic Copyist (Astra 6.3)", "UX and Accessibility QA").
+        low_rhs = rhs.lower()
+        masked = list(rhs)
+        for variant, aid in name_variants:
+            v = variant.lower()
+            pos = low_rhs.find(v)
+            while pos >= 0:
+                end = pos + len(v)
+                left_ok = pos == 0 or not (rhs[pos - 1].isalnum() or rhs[pos - 1] in "_-")
+                right_ok = end >= len(rhs) or not (rhs[end].isalnum() or rhs[end] in "_-")
+                if left_ok and right_ok and "\0" not in masked[pos:end]:
+                    hits.append((base_pos + pos, aid))
+                    masked[pos:end] = ["\0"] * (end - pos)
+                pos = low_rhs.find(v, pos + 1)
+        rest = "".join(masked)
         cursor = 0
-        for part in re.split(r"[,;|]+|\band\b", rhs, flags=re.I):
-            idx = rhs.find(part, cursor)
+        for part in re.split(r"[,;|]+|\band\b", rest, flags=re.I):
+            idx = rest.find(part, cursor)
             if idx < 0:
                 idx = cursor
             cursor = idx + len(part)
+            if not part.replace("\0", "").strip(" @.!?:;()[]{}\"'`"):
+                continue
             resolved = _resolve_delegate_token(part)
             if resolved:
                 hits.append((base_pos + idx, resolved))
@@ -1704,6 +1722,11 @@ class App:
             agent_meta = self._agent_meta()
         delegated = _parse_leader_delegations(leader_text, peers, agent_meta)
         if not delegated:
+            if peers and leader_msg is not None and not self.runner.cancel.is_set():
+                # Make the solo stop visible: otherwise the group looks stuck until Keep discussing.
+                lname = (agent_meta.get(leader) or {}).get("name") or leader
+                self._note(chat, f"Only {lname} (leader) replied: it @mentioned no one, so the others stayed quiet. "
+                                 "Keep discussing brings them in; Dispatch: All makes everyone reply.")
             return [leader_outcome]
         if not self.runner.cancel.is_set():
             self._drain_queued(chat)

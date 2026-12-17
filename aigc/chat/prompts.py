@@ -142,6 +142,29 @@ def brief_lines(goal, steering="", user_name="the user"):
     return f"Current goal (guidance only, {who} can change direction anytime): {clean_goal}"
 
 
+def leader_handoff_line(aid, cfg, panel, agent_meta, latest_text=""):
+    """Leader-directed dispatch: after the leader replies, only the teammates it @mentions get a turn.
+
+    The leader is told so, with the exact handles, so the group does not silently stop after the leader
+    when it addresses teammates by plain name. Empty unless `aid` leads a leader-directed thread with
+    enabled teammates and the user did not address agents directly (then dispatch does not apply)."""
+    if not aid or panel.get("leader") != aid:
+        return ""
+    dm = panel.get("dispatch_mode")
+    if dm not in ("all", "leader"):
+        dm = cfg.get("dispatch_mode") if cfg.get("dispatch_mode") in ("all", "leader") else "all"
+    if dm != "leader" or "@" in (latest_text or ""):
+        return ""
+    agents = panel.get("agents") or {}
+    peers = [a for a in panel.get("order") or [] if a != aid and (agents.get(a) or {}).get("enabled")]
+    if not peers:
+        return ""
+    handles = ", ".join("@" + str((agent_meta.get(a) or {}).get("name") or a) for a in peers)
+    return ("Teammates only get a turn after you if your reply @mentions them, and they go in the order you "
+            f"mention them: {handles}. Mention everyone who should act on this message; mention nobody if you "
+            "can answer alone.")
+
+
 def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=None, goal="", steering="", kids_mode=None, agent_meta=None, skills_block=""):
     agent_meta = agent_meta or config.AGENT_META
     me = agent_meta[aid]["name"]
@@ -230,6 +253,10 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
     else:
         instr = f"Write {me}'s reply to {user}'s latest message."
     latest = (latest_msg.get("text") or "") if latest_msg is not None else ""
+    if kind == "reply":
+        handoff = leader_handoff_line(aid, cfg, panel, agent_meta, latest)
+        if handoff:
+            instr += "\n" + handoff
     # Keep the exact current user request separate from older/possibly summarized data.
     if len(latest) > limit:
         latest = latest[:limit] + "\n[… current request truncated to context limit …]"

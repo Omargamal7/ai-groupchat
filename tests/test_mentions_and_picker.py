@@ -253,6 +253,77 @@ class LeaderDirectedDispatchTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual([c[1] for c in called], ["claude", "gpt", "gemini"])
 
+    def _run_until_idle(self, app):
+        import time
+        for _ in range(300):
+            if not app.busy:
+                break
+            time.sleep(0.01)
+        self.assertFalse(app.busy)
+
+    def test_leader_is_told_to_mention_teammates_and_solo_stop_leaves_a_visible_note(self):
+        app, app_mod, cat_mod = self._make_app()
+        seen = {}
+
+        def fake(name, text):
+            def _run(_runner, _binp, sel, _cwd, _rules, convo, _timeout, _draft, _att):
+                seen[sel.get("aid") or name] = convo
+                return {"ok": True, "text": text, "meta": {}}
+            return _run
+
+        runners = {
+            "claude": fake("claude", "**GPT**: draft it. **Gemini**: check it."),   # names without "@": no handoff
+            "gpt": fake("gpt", "GPT reply."),
+            "gemini": fake("gemini", "Gemini reply."),
+        }
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, runners):
+            ok, err = app.start_turn("Plan the release", "reply")
+            self.assertTrue(ok, err)
+            self._run_until_idle(app)
+        self.assertEqual(list(seen), ["claude"])
+        self.assertIn("only get a turn after you if your reply @mentions them", seen["claude"])
+        self.assertIn("@GPT, @Gemini", seen["claude"])
+        notes = [m["text"] for m in app.chat.messages if m["kind"] == "system"]
+        self.assertTrue(any("@mentioned no one" in n for n in notes), notes)
+        self.assertNotIn("system", config.HISTORY_KINDS)   # the note is for the user; assistants never see it
+
+        # Dispatch to all: no handoff instruction for the leader, and everyone answers in turn.
+        seen.clear()
+        app.update_chat_settings({"leader": "claude", "dispatch_mode": "all"})
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, runners):
+            ok, err = app.start_turn("Plan the release again", "reply")
+            self.assertTrue(ok, err)
+            self._run_until_idle(app)
+        panel = app.chat.panel   # seats saved by earlier tests in this data dir may also be enabled
+        expected = ["claude"] + [a for a in panel["order"] if a != "claude" and panel["agents"][a]["enabled"]]
+        self.assertEqual(list(seen), expected)
+        self.assertEqual(expected[:3], ["claude", "gpt", "gemini"])
+        self.assertNotIn("@mentions them", seen["claude"])
+
+    def test_delegate_directive_accepts_full_seat_names_with_brackets_and_and(self):
+        from aigc.chat.app import _parse_leader_delegations
+        peers = ["seat-gpt-ar-copyist", "seat-claude-ux", "gpt", "gemini"]
+        meta = {
+            "seat-gpt-ar-copyist": {"name": "Arabic Copyist (Astra 6.3)"},
+            "seat-claude-ux": {"name": "UX and Accessibility QA"},
+            "gpt": {"name": "GPT"},
+            "gemini": {"name": "Gemini"},
+        }
+        self.assertEqual(
+            _parse_leader_delegations(
+                "DELEGATE: UX and Accessibility QA, Arabic Copyist (Astra 6.3) and gemini", peers, meta),
+            ["seat-claude-ux", "seat-gpt-ar-copyist", "gemini"],
+        )
+        self.assertEqual(_parse_leader_delegations("DELEGATE: gpt", peers, meta), ["gpt"])
+        # Bold names alone are not a handoff; @names are, in mention order.
+        self.assertEqual(_parse_leader_delegations("**Arabic Copyist (Astra 6.3)**: start.", peers, meta), [])
+        self.assertEqual(
+            _parse_leader_delegations("@Arabic Copyist (Astra 6.3) starts, then @GPT checks.", peers, meta),
+            ["seat-gpt-ar-copyist", "gpt"],
+        )
+
 
 class MentionPickerUiTests(unittest.TestCase):
     def test_avatar_css_vars_and_mention_picker_hooks(self):
