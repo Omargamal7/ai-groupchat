@@ -287,6 +287,9 @@ class App:
         sf = final_output.clean_save_final(src.get("save_final"))
         if sf:
             dst["save_final"] = sf
+        ru = final_output.clean_repeat_until(src.get("repeat_until"))
+        if ru:
+            dst["repeat_until"] = ru
         return dst
 
     @staticmethod
@@ -295,7 +298,7 @@ class App:
         if not isinstance(getattr(chat, "panel", None), dict):
             return
         if ("dispatch_mode" in chat.panel and "cli_resume" in chat.panel and "access_mode" in chat.panel
-                and "speak_order" in chat.panel and "save_final" in chat.panel):
+                and "speak_order" in chat.panel and "save_final" in chat.panel and "repeat_until" in chat.panel):
             return
         try:
             if not chat.path.exists():
@@ -316,6 +319,10 @@ class App:
             sf = final_output.clean_save_final(raw_panel.get("save_final"))
             if sf:
                 chat.panel["save_final"] = sf
+        if "repeat_until" not in chat.panel:
+            ru = final_output.clean_repeat_until(raw_panel.get("repeat_until"))
+            if ru:
+                chat.panel["repeat_until"] = ru
         if "access_mode" not in chat.panel and raw_panel.get("access_mode") in _ACCESS_MODES:
             raw_am = raw_panel["access_mode"]
             if raw_am == "full" and chat.panel.get("full"):
@@ -1722,8 +1729,6 @@ class App:
                 chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
                 outcome = "error"
             self._files_note(chat, aid, res, outcome)
-        if outcome == "ok" and added_msg is not None:
-            self._save_final_output(chat, added_msg)
         if patch_attached is not None:
             self._bump_state("patch", {"chat_id": chat.id, "patch_id": patch_attached["id"], "status": patch_attached.get("status", "pending_approval")})
         self._bump_state("state", {"chat_id": chat.id})
@@ -1796,13 +1801,61 @@ class App:
             self._drain_queued(chat)
         return [leader_outcome] + self._round_once(chat, delegated, kind)
 
+    def _auto_rounds(self, chat, responders, turn_start):
+        """Thread `repeat_until` (set by a preset): after a reply round, run up to N more rounds while the deciding
+        seat's latest reply ends with `NEXT: ANOTHER ROUND`. Each decision, a missing NEXT: line and the cap are noted."""
+        rep = final_output.clean_repeat_until((chat.panel or {}).get("repeat_until"))
+        if not rep or rep["seat"] not in responders:
+            return
+        name = (self._agent_meta().get(rep["seat"]) or {}).get("name") or rep["seat"]
+        total = 1 + rep["max_extra_rounds"]
+        since = turn_start
+        for done in range(1, total + 1):
+            if self.runner.cancel.is_set():
+                return
+            with self.state_lock:
+                msg = next((m for m in reversed(chat.messages) if (m.get("seq") or 0) > since
+                            and m.get("role") == rep["seat"] and m.get("kind") == "msg"), None)
+                since = chat.seq
+            if msg is None:
+                self._note(chat, f"Stopped after round {done}: no reply from {name} to decide on another round.")
+                return
+            verdict = final_output.parse_next(msg.get("text"))
+            if verdict == "DONE":
+                return
+            if not verdict:
+                self._note(chat, f"Stopped after round {done}: {name} gave no NEXT: line.")
+                return
+            if done == total:
+                self._note(chat, f"Stopped after {total} rounds, the cap: {name} still asked for another round. "
+                                 "Anything unsettled stays marked [?].")
+                return
+            self._note(chat, f"{name} asked for another round: round {done + 1} of up to {total}.")
+            self._set_job(f"Round {done + 1} of up to {total}")
+            self._round_once(chat, responders, "discuss")
+
+    def _save_turn_final(self, chat, turn_start):
+        """Thread `save_final`: once a turn is over, save the final seat's latest reply from this turn."""
+        sf = final_output.clean_save_final((chat.panel or {}).get("save_final"))
+        if not sf:
+            return
+        with self.state_lock:
+            msg = next((m for m in reversed(chat.messages) if (m.get("seq") or 0) > turn_start
+                        and m.get("role") == sf["seat"] and m.get("kind") == "msg"), None)
+        if msg is not None:
+            self._save_final_output(chat, msg)
+
     def _turn(self, chat, responders, kind, rounds, leader_dispatch=False):
         """A reply round, or `rounds` rounds of discussion (0 = until Stop or until nobody has anything new)."""
+        with self.state_lock:
+            turn_start = chat.seq
         if kind != "discuss":
             if leader_dispatch and len(responders) > 1:
                 self._leader_directed_round(chat, responders, kind)
             else:
                 self._round_once(chat, responders, kind)
+                self._auto_rounds(chat, responders, turn_start)
+            self._save_turn_final(chat, turn_start)
             return
         n = 0
         while not self.runner.cancel.is_set() and (rounds == 0 or n < rounds):
@@ -1825,6 +1878,7 @@ class App:
                 break
             if has_next:
                 self._drain_queued(chat)
+        self._save_turn_final(chat, turn_start)
 
     # Sum up
     def start_summary(self, aid):
@@ -3703,6 +3757,11 @@ class App:
                 candidate["save_final"] = save_final
             else:
                 candidate.pop("save_final", None)
+            repeat_until = final_output.clean_repeat_until(preset.get("repeat_until"))
+            if repeat_until:
+                candidate["repeat_until"] = repeat_until
+            else:
+                candidate.pop("repeat_until", None)
 
             if self.models and not self.cfg.get("model_catalog"):
                 resolved_models = config.resolve_recipe_models(preset, self.cfg, catalog=self.models)

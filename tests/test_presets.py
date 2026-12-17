@@ -351,7 +351,7 @@ class PresetsHttpE2ETests(_ServerTestBase):
     def test_arabic_transcriber_preset_is_leaderless_ordered_group_chat_without_web(self):
         app_mod = importlib.import_module("aigc.chat.app")
         with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
-            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber-v1", "new_chat": True})
         self.assertEqual(st, 200, dep)
         # Group chat, not an orchestrated team: team turns refuse attachments and never pass images.
         self.assertEqual(dep["conversation_mode"], "direct")
@@ -374,14 +374,14 @@ class PresetsHttpE2ETests(_ServerTestBase):
             self.assertFalse(ag.get("full_web", False))
             role = self.app.cfg["seats"][sid]["role"]
             self.assertTrue(role.startswith(f"STEP {step} of 3"), role[:40])
-            self.assertLessEqual(len(config.BUILTIN_PRESETS["arabic-transcriber"]["seats"][sid]["role"]), 1000)
+            self.assertLessEqual(len(config.BUILTIN_PRESETS["arabic-transcriber-v1"]["seats"][sid]["role"]), 1000)
             self.assertIn("never PASS", role.replace("Never PASS", "never PASS"))
 
     def test_arabic_transcriber_turn_sends_page_image_to_each_seat_in_turn(self):
         app_mod = importlib.import_module("aigc.chat.app")
         cat_mod = importlib.import_module("aigc.adapters.catalog")
         with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
-            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber-v1", "new_chat": True})
         self.assertEqual(st, 200, dep)
         # Global settings that would otherwise break the pipeline: parallel turns and leader-only dispatch.
         self.app.cfg["mode"] = "parallel"
@@ -427,7 +427,7 @@ class PresetsHttpE2ETests(_ServerTestBase):
         cat_mod = importlib.import_module("aigc.adapters.catalog")
         chats_mod = importlib.import_module("aigc.storage.chats")
         with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
-            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber-v1", "new_chat": True})
         self.assertEqual(st, 200, dep)
         sf = self.app.chat.panel["save_final"]
         self.assertEqual((sf["seat"], sf["section"], sf["draft_seat"], sf["draft_section"], sf["dir"]),
@@ -474,6 +474,102 @@ class PresetsHttpE2ETests(_ServerTestBase):
             st2, _h2, dep2 = self._post("/api/presets/deploy", {"id": "heavy-trio", "new_chat": False})
         self.assertEqual(st2, 200, dep2)
         self.assertNotIn("save_final", self.app.chat.panel)
+
+    AR2_LINEUP = ["seat-gpt-ar-scribe", "seat-gemini-ar-auditor", "seat-claude-ar-judge"]
+    AR2_MODELS = {
+        "seat-gpt-ar-scribe": ("gpt-6.3-astra", "high"),
+        "seat-gemini-ar-auditor": ("gemini-4-neon-xhigh", ""),
+        "seat-claude-ar-judge": ("claude-opus-5-5", "high"),
+    }
+
+    def _ar2_turn(self, judge_replies, out_dir):
+        """Deploy the main Arabic preset, send one page and answer every round with fake CLIs.
+        judge_replies[i] is the Judge's reply in round i + 1 (the last one repeats). Returns the calls."""
+        app_mod = importlib.import_module("aigc.chat.app")
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        self.app.chat.panel["save_final"]["dir"] = str(out_dir)   # never touch a real Downloads folder
+        self.app.cfg["mode"] = "parallel"                         # the rounds must still run in turn
+        drafts = ["=== DRAFT ===\nL1: مهما اختلَفَتْ.\n=== UNCERTAIN ===\nNONE",
+                  "=== DRAFT ===\nL1: مهما اختلفَتْ.\n=== UNCERTAIN ===\nNONE"]
+        audits = ["=== CORRECTIONS ===\nL1 | اختلَفَتْ | اختلفَتْ | added | bare lam",
+                  "=== CORRECTIONS ===\nNO CORRECTIONS (1 word checked)"]
+        calls = []
+        lock = threading.Lock()
+
+        def runner(base):
+            def run(_runner, _binp, sel, _cwd, _rules, _prompt, _timeout, _draft, att):
+                with lock:
+                    calls.append((sel.get("aid"), sel.get("model"), bool(att.get("images") or att.get("dirs"))))
+                    rnd = sum(1 for c in calls if c[0] == sel.get("aid"))
+                pick = {"gpt": drafts, "gemini": audits, "claude": judge_replies}[base]
+                return {"ok": True, "text": pick[min(rnd, len(pick)) - 1]}
+            return run
+
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-page"
+        st_up, _hu, up = self._raw_req("POST", "/api/upload", body=png,
+                                       headers={"X-Token": self.token, "X-Filename": "page.png"})
+        self.assertEqual(st_up, 200)
+        meta = json.loads(up.decode("utf-8"))
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {b: runner(b) for b in ("gpt", "claude", "gemini")}):
+            st_send, _hs, sent = self._post("/api/send", {"text": "Transcribe", "attachments": [meta["id"]]})
+            self.assertEqual(st_send, 200, sent)
+            self._wait_idle(timeout=15.0)
+        return calls
+
+    def _notes(self):
+        return [m["text"] for m in self.app.chat.messages if m["kind"] == "system"]
+
+    def test_arabic_transcriber_is_gpt_then_gemini_then_claude_judge_with_rounds(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        self.assertEqual(dep["participants"], self.AR2_LINEUP)
+        self.assertEqual((dep["leader"], dep["dispatch_mode"], dep["conversation_mode"]), ("", "all", "direct"))
+        panel = self.app.chat.panel
+        self.assertEqual(panel["repeat_until"], {"seat": "seat-claude-ar-judge", "max_extra_rounds": 2})
+        self.assertEqual((panel["save_final"]["seat"], panel["save_final"]["draft_seat"]),
+                         ("seat-claude-ar-judge", "seat-gpt-ar-scribe"))
+        for step, sid in enumerate(self.AR2_LINEUP, start=1):
+            ag = panel["agents"][sid]
+            self.assertEqual((ag["model"], ag["effort"], ag["mode"], ag["web"]), (*self.AR2_MODELS[sid], "normal", False))
+            self.assertTrue(self.app.cfg["seats"][sid]["role"].startswith(f"STEP {step} of 3"))
+        self.assertIn("NEXT: ANOTHER ROUND", self.app.cfg["seats"]["seat-claude-ar-judge"]["role"])
+
+    def test_arabic_judge_another_round_then_done_saves_once(self):
+        out_dir = self.tmp_path / "dl"
+        calls = self._ar2_turn([
+            "ACCEPT.\n=== TRANSCRIPTION ===\nL1: مهما اختلفَتْ.\n=== UNCERTAIN ===\nNONE\n"
+            "=== CHANGES ===\nL1 by the Auditor\nNEXT: ANOTHER ROUND",
+            "=== TRANSCRIPTION ===\nL1: مهما اختلفَتْ.\n=== UNCERTAIN ===\nNONE\n=== CHANGES ===\nnone\nNEXT: DONE",
+        ], out_dir)
+        self.assertEqual([c[0] for c in calls], self.AR2_LINEUP * 2)
+        self.assertTrue(all(c[2] for c in calls))                            # every seat got the page, both rounds
+        self.assertEqual({c[0]: c[1] for c in calls}, {k: v[0] for k, v in self.AR2_MODELS.items()})
+        notes = self._notes()
+        self.assertIn("Arabic Judge (Opus 5.5) asked for another round: round 2 of up to 3.", notes)
+        saves = [n for n in notes if "final text to" in n]
+        self.assertEqual(len(saves), 1, notes)                               # saved once, after the last round
+        self.assertIn("Identical to Arabic Scribe (Astra 6.3)'s draft: no changes.", saves[0])
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["page.md"])
+        self.assertEqual((out_dir / "page.md").read_text("utf-8"), "مهما اختلفَتْ.\n")
+
+    def test_arabic_judge_rounds_stop_at_the_cap_and_without_a_next_line(self):
+        always_more = ("=== TRANSCRIPTION ===\nL1: مهما اختلفَتْ [?].\n=== UNCERTAIN ===\nL1 mark\n"
+                       "=== CHANGES ===\nnone\nNEXT: ANOTHER ROUND")
+        calls = self._ar2_turn([always_more], self.tmp_path / "cap")
+        self.assertEqual([c[0] for c in calls], self.AR2_LINEUP * 3)            # 1 + 2 extra rounds, never more
+        self.assertTrue(any(n.startswith("Stopped after 3 rounds, the cap") for n in self._notes()))
+        self.assertEqual((self.tmp_path / "cap" / "page.md").read_text("utf-8"), "مهما اختلفَتْ [?].\n")
+
+        no_next = "=== TRANSCRIPTION ===\nL1: مهما اختلفَتْ.\n=== UNCERTAIN ===\nNONE"
+        calls = self._ar2_turn([no_next], self.tmp_path / "nonext")
+        self.assertEqual([c[0] for c in calls], self.AR2_LINEUP)                # one round only
+        self.assertIn("Stopped after round 1: Arabic Judge (Opus 5.5) gave no NEXT: line.", self._notes())
 
     def test_startup_preset_save_error_reopens_last_thread(self):
         before = self.app.chat.id

@@ -408,6 +408,41 @@ _AR_FINAL_ROLE = (
     "and === CHANGES === (each change, its L# and who found it). Always give the full text; never PASS."
 )
 
+# Arabic transcriber, Omar's order: GPT copies -> Gemini audits -> Claude judges and decides on another round.
+_AR_SCRIBE_ROLE = (
+    "STEP 1 of 3 - SCRIBE. You are a copyist, not an editor. If no page image reached you, reply NO IMAGE and "
+    "stop. Use only the image: never web search, memory, grammar, the Qur'an or a dictionary to add, drop or fix "
+    "anything. Round 1: Pass 1, every letter with no diacritics, keeping ة/ه, ى/ي and each hamza/alef form as "
+    "printed; Pass 2, add only the marks you can see on each letter (fatha, damma, kasra, sukun, shadda, tanween, "
+    "dagger alef); partial vowelling stays partial. Later rounds: start from the Judge's last TRANSCRIPTION and "
+    "re-check every changed word and every [?] in the image. Where marks are tiny, crop or enlarge that part if "
+    "you can; if still unclear, put [?] after the word. Keep blanks, numbering, punctuation, line breaks and "
+    "deliberate mistakes; never solve exercises. Two-column verse: right half *** left half, one verse per line. "
+    "Reply with === DRAFT === (lines L1:, L2: ...) and === UNCERTAIN ===. Always give the full text; never PASS."
+)
+_AR_AUDITOR_ROLE = (
+    "STEP 2 of 3 - AUDITOR. First open the attached page image with read_file; if you cannot, reply IMAGE NOT "
+    "OPENED and stop. Never use web search or write files. Check the Scribe's latest DRAFT against the image, "
+    "word by word: every diacritic (fatha, damma, kasra, sukun, shadda, tanween, dagger alef) that is ADDED, "
+    "MISSING or WRONG; every letter (ة/ه, ى/ي, hamza and alef forms); reading order (two-column verse: right half "
+    "*** left half); numbering, blanks and punctuation. Judge only what is visibly printed, never what grammar or "
+    "memory suggests. Where marks are tiny or crowded, crop or enlarge that part if your tools allow; if still "
+    "unsure, mark it [?] rather than guess. Do not rewrite the text. Reply with === CORRECTIONS ===, one line "
+    "each: L# | draft word | corrected word | type | what you see. If there are none, write NO CORRECTIONS and "
+    "how many words you checked. Never PASS."
+)
+_AR_JUDGE_ROLE = (
+    "STEP 3 of 3 - JUDGE. First open the attached page image with your file-reading tool; if you cannot, reply "
+    "IMAGE NOT OPENED and stop. Never use web search or write files: the app saves your TRANSCRIPTION exactly as "
+    "written. 1) For each Auditor correction, look at that word in the image and rule ACCEPT, REJECT or [?]; "
+    "decide from the image, not from who said it. 2) Check every marked word yourself, cropping or enlarging "
+    "tiny marks if your tools allow. 3) Copy the Scribe's DRAFT exactly, changing only accepted fixes and your "
+    "own image-confirmed ones; keep [?] where still in doubt; never add marks from grammar or memory. Reply with "
+    "=== TRANSCRIPTION === (keep the L# labels), === UNCERTAIN === and === CHANGES === (each change, its L# and "
+    "who found it). End with one line: NEXT: ANOTHER ROUND if you changed anything this round or a closer look "
+    "could settle a [?]; otherwise NEXT: DONE. Never PASS."
+)
+
 BUILTIN_PRESETS = {
     "free-only": {
         "id": "free-only",
@@ -815,7 +850,61 @@ BUILTIN_PRESETS = {
     "arabic-transcriber": {
         "id": "arabic-transcriber",
         "name": "Arabic Transcriber (Harakat-Safe)",
-        "description": "Attach the page as an image. GPT 6.3 Astra copies it exactly, Claude Opus 5.5 checks every haraka against the image, Gemini 4 Neon (XHigh) rules on each fix and writes the final text, which the app saves to ~/Downloads. In turn, no leader, no web.",
+        "description": "Attach the page as an image. GPT 6.3 Astra copies it, Gemini 4 Neon (XHigh) audits every mark and letter against the image, Claude Opus 5.5 judges each fix, writes the final text and decides on another round (up to 2 more). The app saves the final text to ~/Downloads. No leader, no web.",
+        # Group chat, not an orchestrated team: only group-chat turns hand the attached page image to every seat.
+        "conversation_mode": "direct",
+        "leader": "",
+        "participants": ["seat-gpt-ar-scribe", "seat-gemini-ar-auditor", "seat-claude-ar-judge"],
+        "team": {},
+        "access_mode": "full",           # lets a seat crop/enlarge tiny marks with its own tools; roles forbid edits
+        "dispatch_mode": "all",          # all three answer every page
+        "speak_order": "participants",   # scribe -> auditor -> judge, in turn even when the global mode is parallel
+        # The judge's last line (NEXT: DONE / NEXT: ANOTHER ROUND) decides on another round, at most 2 more.
+        "repeat_until": {"seat": "seat-claude-ar-judge", "max_extra_rounds": 2},
+        # The app (not a model) saves the judge's TRANSCRIPTION exactly as written and diffs it against the DRAFT.
+        "save_final": {
+            "seat": "seat-claude-ar-judge",
+            "section": "TRANSCRIPTION",
+            "draft_seat": "seat-gpt-ar-scribe",
+            "draft_section": "DRAFT",
+            "dir": "~/Downloads",
+        },
+        "agents": {
+            "seat-gpt-ar-scribe": {"model": "gpt-6.3-astra", "effort": "high", "mode": "normal", "web": False},
+            "seat-gemini-ar-auditor": {"model": "gemini-4-neon-xhigh", "effort": "", "mode": "normal", "web": False},
+            "seat-claude-ar-judge": {"model": "claude-opus-5-5", "effort": "high", "mode": "normal", "web": False},
+        },
+        "seats": {
+            "seat-gpt-ar-scribe": {
+                "base": "gpt",
+                "name": "Arabic Scribe (Astra 6.3)",
+                "model": "gpt-6.3-astra",
+                "effort": "high",
+                "mode": "normal",
+                "role": _AR_SCRIBE_ROLE,
+            },
+            "seat-gemini-ar-auditor": {
+                "base": "gemini",
+                "name": "Arabic Auditor (Neon XHigh)",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "",
+                "mode": "normal",
+                "role": _AR_AUDITOR_ROLE,
+            },
+            "seat-claude-ar-judge": {
+                "base": "claude",
+                "name": "Arabic Judge (Opus 5.5)",
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "mode": "normal",
+                "role": _AR_JUDGE_ROLE,
+            },
+        },
+    },
+    "arabic-transcriber-v1": {
+        "id": "arabic-transcriber-v1",
+        "name": "Arabic Transcriber v1 (Gemini final)",
+        "description": "Previous order, kept for comparison: GPT 6.3 Astra copies, Claude Opus 5.5 checks every haraka, Gemini 4 Neon (XHigh) rules on each fix and writes the final text, which the app saves to ~/Downloads. One round, no leader, no web.",
         # Group chat, not an orchestrated team: only group-chat turns hand the attached page image to every seat.
         "conversation_mode": "direct",
         "leader": "",

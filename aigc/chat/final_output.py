@@ -16,7 +16,9 @@ _LABEL_RE = re.compile(r"^\s*L\d{1,4}\s*[:：]\s?")
 _FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _SECTION_NAME_RE = re.compile(r"[^A-Za-z ]+")
 _UNSAFE_NAME_RE = re.compile(r"[^\w .-]+")
+_NEXT_RE = re.compile(r"^\s*(?:[*_`>#-]+\s*)?NEXT\s*:\s*(?:[*_`]+\s*)?(DONE|ANOTHER\s+ROUND)\b", re.I | re.M)
 MAX_CHANGES_SHOWN = 8
+MAX_EXTRA_ROUNDS = 3
 
 
 def _section_name(raw) -> str:
@@ -42,6 +44,27 @@ def clean_save_final(raw) -> dict:
     return out
 
 
+def clean_repeat_until(raw) -> dict:
+    """Validated `repeat_until` settings: whose `NEXT:` line decides on another round, and the extra-round cap."""
+    if not isinstance(raw, dict):
+        return {}
+    seat = _agent_id(raw.get("seat"))
+    try:
+        cap = int(raw.get("max_extra_rounds") or 0)
+    except (TypeError, ValueError):
+        cap = 0
+    cap = max(0, min(cap, MAX_EXTRA_ROUNDS))
+    return {"seat": seat, "max_extra_rounds": cap} if (seat and cap) else {}
+
+
+def parse_next(text) -> str:
+    """'ANOTHER ROUND' or 'DONE' from the reply's last `NEXT:` line, or '' when it has none."""
+    found = _NEXT_RE.findall(str(text or ""))
+    if not found:
+        return ""
+    return "ANOTHER ROUND" if found[-1].upper().startswith("ANOTHER") else "DONE"
+
+
 def extract_section(text, name):
     """Lines of the `=== NAME ===` section up to the next `=== HEADER ===` line, code fences dropped and
     blank edge lines trimmed. None when the reply has no such section or it is empty."""
@@ -55,6 +78,8 @@ def extract_section(text, name):
             inside = m.group(1).strip().upper() == want
             found = found or inside
             continue
+        if inside and _NEXT_RE.match(line):
+            break                                  # a NEXT: decision line is never part of the text
         if inside and not _FENCE_RE.match(line):
             out.append(line.rstrip())
     while out and not out[0].strip():

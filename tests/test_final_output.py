@@ -89,5 +89,27 @@ class SaveAndSettingsTests(unittest.TestCase):
         self.assertEqual(fo.safe_stem(""), "transcription")
 
 
+class RoundDecisionTests(unittest.TestCase):
+    def test_parse_next_reads_the_last_next_line_only(self):
+        self.assertEqual(fo.parse_next("text\nNEXT: DONE"), "DONE")
+        self.assertEqual(fo.parse_next("**NEXT: ANOTHER ROUND**"), "ANOTHER ROUND")
+        self.assertEqual(fo.parse_next("NEXT: ANOTHER ROUND\nwait, rechecked\nnext: done"), "DONE")
+        self.assertEqual(fo.parse_next("I will write NEXT: DONE at the end"), "")   # not a line of its own
+        self.assertEqual(fo.parse_next(""), "")
+
+    def test_repeat_until_is_capped_and_validated(self):
+        self.assertEqual(fo.clean_repeat_until({"seat": "seat-claude-ar-judge", "max_extra_rounds": 2}),
+                         {"seat": "seat-claude-ar-judge", "max_extra_rounds": 2})
+        self.assertEqual(fo.clean_repeat_until({"seat": "seat-claude-ar-judge", "max_extra_rounds": 99}),
+                         {"seat": "seat-claude-ar-judge", "max_extra_rounds": fo.MAX_EXTRA_ROUNDS})
+        self.assertEqual(fo.clean_repeat_until({"seat": "seat-claude-ar-judge", "max_extra_rounds": 0}), {})
+        self.assertEqual(fo.clean_repeat_until({"seat": "nobody", "max_extra_rounds": 2}), {})
+        self.assertEqual(fo.clean_repeat_until({"seat": "seat-claude-ar-judge", "max_extra_rounds": "x"}), {})
+
+    def test_next_line_is_never_part_of_the_saved_text(self):
+        self.assertEqual(fo.extract_section("=== TRANSCRIPTION ===\nL1: سطر\nNEXT: DONE", "TRANSCRIPTION"),
+                         ["L1: سطر"])
+
+
 if __name__ == "__main__":
     unittest.main()
