@@ -422,6 +422,59 @@ class PresetsHttpE2ETests(_ServerTestBase):
         replies = [m for m in self.app.chat.messages if m["kind"] == "msg" and m["role"] != "user"]
         self.assertEqual([m["role"] for m in replies], self.AR_LINEUP)
 
+    def test_arabic_transcriber_saves_final_text_exactly_and_notes_draft_diff(self):
+        app_mod = importlib.import_module("aigc.chat.app")
+        cat_mod = importlib.import_module("aigc.adapters.catalog")
+        chats_mod = importlib.import_module("aigc.storage.chats")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st, _h, dep = self._post("/api/presets/deploy", {"id": "arabic-transcriber", "new_chat": True})
+        self.assertEqual(st, 200, dep)
+        sf = self.app.chat.panel["save_final"]
+        self.assertEqual((sf["seat"], sf["section"], sf["draft_seat"], sf["draft_section"], sf["dir"]),
+                         ("seat-gemini-ar-final", "TRANSCRIPTION", "seat-gpt-ar-copyist", "DRAFT", "~/Downloads"))
+        out_dir = self.tmp_path / "dl"
+        sf["dir"] = str(out_dir)                      # never touch a real Downloads folder in tests
+        replies = {
+            "gpt": "=== DRAFT ===\nL1: جميع الزهور جميلة مهما اختلَفَتْ.\nL2: الفصل الدراسي الأول    ٢٨\n"
+                   "=== UNCERTAIN ===\nNONE",
+            "claude": "=== HARAKAT CORRECTIONS ===\nL1 | اختلَفَتْ | اختلفَتْ | added | bare lam",
+            "gemini": "ACCEPT the auditor.\n=== TRANSCRIPTION ===\nL1: جميع الزهور جميلة مهما اختلفَتْ.\n"
+                      "L2: الفصل الدراسي الأول    ٢٨\n=== UNCERTAIN ===\nNONE\n=== CHANGES ===\nL1 by the auditor",
+        }
+
+        def runner(base):
+            def run(_runner, _binp, _sel, _cwd, _rules, _prompt, _timeout, _draft, _att):
+                return {"ok": True, "text": replies[base]}
+            return run
+
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-page"
+        st_up, _hu, up = self._raw_req("POST", "/api/upload", body=png,
+                                       headers={"X-Token": self.token, "X-Filename": "page28%20scan.png"})
+        self.assertEqual(st_up, 200)
+        meta = json.loads(up.decode("utf-8"))
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"), \
+             patch.dict(cat_mod.RUNNERS, {b: runner(b) for b in ("gpt", "claude", "gemini")}):
+            st_send, _hs, sent = self._post("/api/send", {"text": "Transcribe", "attachments": [meta["id"]]})
+            self.assertEqual(st_send, 200, sent)
+            self._wait_idle(timeout=10.0)
+
+        saved = out_dir / "page28 scan.md"
+        # Exactly the verifier's characters (labels dropped), spacing kept, nothing retyped.
+        self.assertEqual(saved.read_text("utf-8"), "جميع الزهور جميلة مهما اختلفَتْ.\nالفصل الدراسي الأول    ٢٨\n")
+        notes = [m["text"] for m in self.app.chat.messages if m["kind"] == "system"]
+        note = next((n for n in notes if "final text to" in n), "")
+        self.assertIn("page28 scan.md", note)
+        self.assertIn("(2 lines, 0 [?])", note)
+        self.assertIn("1 change(s) from Arabic Copyist (Astra 6.3)'s draft: L1: اختلَفَتْ. → اختلفَتْ.", note)
+
+        # The setting survives a reload, and a preset without it clears it.
+        self.app.set_current(chats_mod.Chat.load(self.app.chat.id))
+        self.assertEqual(self.app.chat.panel.get("save_final", {}).get("seat"), "seat-gemini-ar-final")
+        with patch.object(app_mod, "resolve_bin", side_effect=lambda aid, cfg: f"/fake/{aid}"):
+            st2, _h2, dep2 = self._post("/api/presets/deploy", {"id": "heavy-trio", "new_chat": False})
+        self.assertEqual(st2, 200, dep2)
+        self.assertNotIn("save_final", self.app.chat.panel)
+
     def test_startup_preset_save_error_reopens_last_thread(self):
         before = self.app.chat.id
         self.app.cfg["startup_preset"] = "planners-executors"

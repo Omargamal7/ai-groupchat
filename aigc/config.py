@@ -398,7 +398,8 @@ _AR_HARAKAT_ROLE = (
 )
 _AR_FINAL_ROLE = (
     "STEP 3 of 3 - FINAL VERIFIER. First open the attached page image with read_file; if you cannot, reply IMAGE "
-    "NOT OPENED and stop. Never use web search or change files. 1) For each Harakat Auditor correction, look at "
+    "NOT OPENED and stop. Never use web search or write files: the app saves your TRANSCRIPTION section exactly "
+    "as written. 1) For each Harakat Auditor correction, look at "
     "that word in the image and rule ACCEPT, REJECT or [?]; decide from the image, not from who said it. 2) Check "
     "letters (ة/ه, ى/ي, hamza and alef forms), reading order (two-column verse: right half ... left half), "
     "numbering, blanks and punctuation against the image. 3) Copy the DRAFT exactly, changing only accepted "
@@ -814,7 +815,7 @@ BUILTIN_PRESETS = {
     "arabic-transcriber": {
         "id": "arabic-transcriber",
         "name": "Arabic Transcriber (Harakat-Safe)",
-        "description": "Attach the page as an image. GPT 6.3 Astra copies it exactly, Claude Opus 5.5 checks every haraka against the image, Gemini 4 Neon (XHigh) rules on each fix and writes the final text. In turn, no leader, no web.",
+        "description": "Attach the page as an image. GPT 6.3 Astra copies it exactly, Claude Opus 5.5 checks every haraka against the image, Gemini 4 Neon (XHigh) rules on each fix and writes the final text, which the app saves to ~/Downloads. In turn, no leader, no web.",
         # Group chat, not an orchestrated team: only group-chat turns hand the attached page image to every seat.
         "conversation_mode": "direct",
         "leader": "",
@@ -823,6 +824,14 @@ BUILTIN_PRESETS = {
         "access_mode": "full",           # lets a seat crop/enlarge tiny marks with its own tools; roles forbid edits
         "dispatch_mode": "all",          # all three answer every page
         "speak_order": "participants",   # copy -> audit -> verdict, in turn even when the global mode is parallel
+        # The app (not a model) saves the verifier's TRANSCRIPTION exactly as written and diffs it against the DRAFT.
+        "save_final": {
+            "seat": "seat-gemini-ar-final",
+            "section": "TRANSCRIPTION",
+            "draft_seat": "seat-gpt-ar-copyist",
+            "draft_section": "DRAFT",
+            "dir": "~/Downloads",
+        },
         "agents": {
             "seat-gpt-ar-copyist": {"model": "gpt-6.3-astra", "effort": "high", "mode": "normal", "web": False},
             "seat-claude-ar-harakat": {"model": "claude-opus-5-5", "effort": "high", "mode": "normal", "web": False},

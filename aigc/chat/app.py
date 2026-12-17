@@ -21,6 +21,7 @@ from aigc import config
 from aigc.adapters import catalog
 from aigc.adapters.registry import AgentRegistry, FREE_ROLES
 from aigc.adapters.runner import QuietDraft, Runner, quick_run, resolve_bin, tail, write_support_files
+from aigc.chat import final_output
 from aigc.chat.team import clean_team, is_board_checkpoint, resume_team_board, run_team, validate_team
 from aigc.chat.memo_policy import MemoBackoffTracker, is_effort_rejected_error
 from aigc.chat.prompts import _hist_block, build_prompt, is_pass, memo_backlog, memo_prompt, parse_targets
@@ -283,6 +284,9 @@ class App:
             dst["access_mode"] = am
         if src.get("speak_order") == "participants":
             dst["speak_order"] = "participants"
+        sf = final_output.clean_save_final(src.get("save_final"))
+        if sf:
+            dst["save_final"] = sf
         return dst
 
     @staticmethod
@@ -290,7 +294,8 @@ class App:
         """Restore per-chat panel settings (dispatch_mode, cli_resume, access_mode) stripped by config.clean_panel on Chat.load."""
         if not isinstance(getattr(chat, "panel", None), dict):
             return
-        if "dispatch_mode" in chat.panel and "cli_resume" in chat.panel and "access_mode" in chat.panel and "speak_order" in chat.panel:
+        if ("dispatch_mode" in chat.panel and "cli_resume" in chat.panel and "access_mode" in chat.panel
+                and "speak_order" in chat.panel and "save_final" in chat.panel):
             return
         try:
             if not chat.path.exists():
@@ -307,6 +312,10 @@ class App:
             chat.panel["cli_resume"] = bool(raw_panel["cli_resume"])
         if "speak_order" not in chat.panel and raw_panel.get("speak_order") == "participants":
             chat.panel["speak_order"] = "participants"
+        if "save_final" not in chat.panel:
+            sf = final_output.clean_save_final(raw_panel.get("save_final"))
+            if sf:
+                chat.panel["save_final"] = sf
         if "access_mode" not in chat.panel and raw_panel.get("access_mode") in _ACCESS_MODES:
             raw_am = raw_panel["access_mode"]
             if raw_am == "full" and chat.panel.get("full"):
@@ -1624,6 +1633,59 @@ class App:
         if text:
             chat.add("system", text, kind="files", meta={"after": aid})
 
+    def _save_final_output(self, chat, final_msg):
+        """Thread `save_final` (set by a preset): write the final seat's section to a file exactly as written,
+        then note the word-level diff against the draft seat's section for the same page. Never fails the turn."""
+        try:
+            sf = final_output.clean_save_final((chat.panel or {}).get("save_final"))
+            if not sf or final_msg.get("role") != sf["seat"] or final_msg.get("kind") != "msg":
+                return
+            with self.state_lock:
+                before = [m for m in chat.messages if (m.get("seq") or 0) < (final_msg.get("seq") or 0)]
+                meta = self._agent_meta()
+            name = (meta.get(sf["seat"]) or {}).get("name") or sf["seat"]
+            lines = final_output.extract_section(final_msg.get("text"), sf["section"])
+            if not lines:
+                self._note(chat, f"Not saved: {name}'s reply has no === {sf['section']} === section.")
+                return
+            lines = final_output.strip_line_labels(lines)
+            page = next((m for m in reversed(before)
+                         if m.get("role") == "user" and m.get("kind") == "msg" and m.get("attachments")), None)
+            atts = (page or {}).get("attachments") or []
+            att_name = next((a.get("name") for a in atts if a.get("kind") == "image"), "") or (
+                atts[0].get("name") if atts else "")
+            stem = final_output.safe_stem(att_name or chat.title)
+            path, written = final_output.save_lines(Path(os.path.expanduser(sf["dir"])), stem, lines)
+            home = str(Path.home())
+            shown = "~" + str(path)[len(home):] if str(path).startswith(home + os.sep) else str(path)
+            unsure = sum(line.count("[?]") for line in lines)
+            text = (f"{'Saved' if written else 'Already saved'} {name}'s final text to {shown} "
+                    f"({len(lines)} lines, {unsure} [?]).")
+            if sf.get("draft_seat"):
+                dname = (meta.get(sf["draft_seat"]) or {}).get("name") or sf["draft_seat"]
+                floor = (page or {}).get("seq") or 0
+                draft_msg = next((m for m in reversed(before) if (m.get("seq") or 0) > floor
+                                  and m.get("role") == sf["draft_seat"] and m.get("kind") == "msg"), None)
+                draft = final_output.extract_section((draft_msg or {}).get("text"), sf["draft_section"])
+                label = sf["draft_section"].lower()
+                if not draft:
+                    text += f" Not compared: no {label} from {dname} for this page."
+                else:
+                    changes = final_output.line_changes(final_output.strip_line_labels(draft), lines)
+                    if not changes:
+                        text += f" Identical to {dname}'s {label}: no changes."
+                    else:
+                        head = changes[:final_output.MAX_CHANGES_SHOWN]
+                        more = len(changes) - len(head)
+                        text += (f" {len(changes)} change(s) from {dname}'s {label}: " + " | ".join(head)
+                                 + (f" | and {more} more" if more else ""))
+            self._note(chat, text)
+        except Exception as exc:   # saving must never break the turn
+            try:
+                self._note(chat, f"Final text not saved: {exc}")
+            except Exception:
+                pass
+
     def _one(self, chat, aid, history, kind):
         """One AI's turn in a round. Returns 'ok', 'pass', 'error' or 'stopped'."""
         res, meta, partial = self._run_agent(chat, aid, history, kind)
@@ -1660,6 +1722,8 @@ class App:
                 chat.add(aid, res.get("error") or "Unknown error", kind="error", meta=meta)
                 outcome = "error"
             self._files_note(chat, aid, res, outcome)
+        if outcome == "ok" and added_msg is not None:
+            self._save_final_output(chat, added_msg)
         if patch_attached is not None:
             self._bump_state("patch", {"chat_id": chat.id, "patch_id": patch_attached["id"], "status": patch_attached.get("status", "pending_approval")})
         self._bump_state("state", {"chat_id": chat.id})
@@ -1881,6 +1945,8 @@ class App:
             chat.rev += 1
             chat.save()
             self._files_note(chat, aid, res, "ok" if res.get("ok") else "error")
+        if res.get("ok") and m.get("kind") == "msg":
+            self._save_final_output(chat, m)
         if patch_attached is not None:
             self._bump_state("patch", {"chat_id": chat.id, "patch_id": patch_attached["id"], "status": patch_attached.get("status", "pending_approval")})
         self._bump_state("state", {"chat_id": chat.id})
@@ -3632,6 +3698,11 @@ class App:
                 candidate["speak_order"] = "participants"
             else:
                 candidate.pop("speak_order", None)
+            save_final = final_output.clean_save_final(preset.get("save_final"))
+            if save_final:
+                candidate["save_final"] = save_final
+            else:
+                candidate.pop("save_final", None)
 
             if self.models and not self.cfg.get("model_catalog"):
                 resolved_models = config.resolve_recipe_models(preset, self.cfg, catalog=self.models)
