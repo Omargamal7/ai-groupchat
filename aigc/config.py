@@ -27,6 +27,7 @@ MEMORY_DECISIONS_PATH = APP_DIR / "memory_decisions.json"   # accepted/dismissed
 COOLDOWNS_PATH = APP_DIR / "cooldowns.json"
 USAGE_PATH = APP_DIR / "usage.json"
 SKILLS_DIR = APP_DIR / "skills"
+SERVER_PATH = APP_DIR / "server.json"   # where the running server listens, so `aigc-room` can find it
 
 MEMO_MIN_BACKLOG = 3000           # characters of dropped history before the thread summary is updated
 MEMO_MAX_INPUT = 30000            # most characters of dropped history folded into one summary update
@@ -190,6 +191,7 @@ DEFAULT_CONFIG = {
     "startup_preset": "",                 # preset deployed into a fresh thread each time the server starts ("" = reopen last thread)
     "token": "",
     "current_chat": "",
+    "room_chat": "",                      # id of the shared Room thread ("" until an AI or the user first opens it)
 }
 
 VERIFY_POLICIES = ("auto", "manual", "always")

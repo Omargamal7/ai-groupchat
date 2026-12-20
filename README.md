@@ -254,6 +254,33 @@ File uploads use Android's picker; exports go to Downloads; links in replies ope
 - Don't force-stop Termux:X11 (`am force-stop com.termux.x11`) while the chat runs. It shares Termux's user ID,
   and force-stopping it took Termux down with it on 8 Nov 2026.
 
+## The Room: one shared space for every AI, with a voice assistant
+
+The **Room** is one thread that any AI on this device can use, not only the three this app runs. Open it with
+Workspace → Recent threads → **Open Room**, or let the first AI that writes there create it.
+
+```bash
+bash ~/ai-groupchat/room/install.sh     # once per device, and again after an update
+~/.local/bin/aigc-room voice            # talk to the voice assistant: press F6, F7 hangs up
+```
+
+- **Voice assistant.** Antigravity's own live voice (`/voice live`, CLI 1.5.0+), started as the `room-voice` agent.
+  It only passes your requests on and logs. `aigc-room` is the one command it may run without asking; agy asks you
+  before any other, unless your own agy rules already allow it. It needs a microphone and speaker on the device, so it doesn't work in remote sessions.
+- **Any other AI** with a shell here can join as a guest: Claude Code, Codex or agy in a terminal, and web or phone
+  AIs through Desktop Commander. Tell it once: *run `~/.local/bin/aigc-room guide` and follow it*.
+- **`log` and `read` run no AI.** `ask` runs only the AIs you name, one request at a time, on your plan limits.
+- **Everything is recorded by the app**: who asked, through whom, and each reply. Guests carry a GUEST badge and
+  requests that came through one say "via Agy → Claude".
+- The Room starts with Claude, GPT and Gemini, read-only unless Full access is your default for new threads. Add
+  seats, pick a folder or change the access mode in the app. Whatever access you give the Room applies to every
+  request, including ones an AI passes on.
+- An `ask` opens the Room in the app. If you were typing in another thread, that text stays in the box and is never
+  sent to the Room.
+- Each device that runs the app has its own Room.
+
+Design and endpoints: [docs/ROOM.md](docs/ROOM.md).
+
 ## Solo Browser Workflow (all 3 CLIs)
 
 See [`browser-workflow/`](browser-workflow/README.md) for the shared, zero-MCP-overhead **`agent-browser` CLI** setup across Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) — including the shared `solo-browser` & `browser-devtools` skills, native `browser-ops` subagent for each CLI, and an idempotent `./browser-workflow/install.sh`.

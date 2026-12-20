@@ -67,6 +67,12 @@ The HTTP handler rejects incomplete JSON bodies and uploads, invalid attachment
 containers, and numeric overflow in round and message fields with HTTP 400.
 Client disconnects during request handling and SSE streams exit quietly.
 
+**2026-12-20, the Room (branch `shared-room`):** one shared thread for this app's participants and outside AIs, the
+`aigc-room` command, and an Antigravity voice assistant that only delegates and logs. See [ROOM.md](ROOM.md).
+`start_turn` gained `targets`, `meta` and `expect_chat`. Isolated suite: 470 tests ran, 469 passed, 1 skipped (the
+optional live-ACP handshake), on Python 3.9 and 3.13. No live voice call or real inference was run, and no device has
+been updated: after pulling, restart the idle server and run `bash room/install.sh`.
+
 ## What is implemented
 
 | Area | Current state |

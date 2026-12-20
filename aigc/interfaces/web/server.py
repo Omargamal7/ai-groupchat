@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import math
+import os
 import queue
 import re
 import secrets
@@ -20,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from aigc import config
+from aigc.chat import room
 from aigc.chat.app import App
 from aigc.intelligence.memory import proposals as memory_proposals
 from aigc.intelligence.memory.shared import read_memory
@@ -246,6 +248,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"skills": app.list_skills()})
         if u.path == "/api/team/board":
             return self._send(200, {"board": app.get_team_board()})
+        if u.path in ("/api/room", "/api/room/answer"):
+            try:
+                since, last, seq = (int((q.get(k) or ["0"])[0]) for k in ("since", "last", "seq"))
+            except ValueError:
+                return self._send(400, {"error": "since, last and seq must be numbers"})
+            if u.path == "/api/room":
+                return self._send(200, room.view(app, since=max(0, since), last=max(0, last)))
+            try:
+                return self._send(200, room.answer(app, seq))
+            except LookupError as e:
+                return self._send(404, {"error": str(e.args[0])})
         if u.path == "/api/patches":
             return self._send(200, {"patches": app.list_patches()})
         if u.path == "/api/memory":
@@ -261,7 +274,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/blindtests":
             return self._send(200, {"groups": blindtest_stats()})
         if u.path == "/api/chats":
-            return self._send(200, {"chats": list_chats(), "current": app.chat.id})
+            return self._send(200, {"chats": list_chats(), "current": app.chat.id,
+                                    "room": str(app.cfg.get("room_chat") or "")})
         if u.path == "/api/file":
             chat_id, uid = (q.get("chat") or [""])[0], (q.get("id") or [""])[0]
             a = app.find_attachment(chat_id, uid) if re.fullmatch(r"[\w-]+", chat_id or "") else None
@@ -361,8 +375,27 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("text") or "").strip()
             if not text and not ids:
                 return self._send(400, {"error": "Empty message."})
-            ok, err, queued = app.send_or_queue(text, ids, "off" if remote else str(body.get("kids") or "auto"), remote=remote, allow_queue=bool(body.get("queue")))
+            # An AI asking in the Room can open it while you type in another thread: don't send that text to the Room.
+            seen = str(body.get("chat") or "")
+            expect = seen if seen and app.chat.id == app.cfg.get("room_chat") else None
+            ok, err, queued = app.send_or_queue(text, ids, "off" if remote else str(body.get("kids") or "auto"), remote=remote, allow_queue=bool(body.get("queue")), expect_chat=expect)
             return self._send(200 if ok else 409, {"ok": ok, "error": err, "queued": queued})
+        if u.path.startswith("/api/room/"):
+            try:
+                if u.path == "/api/room/ask":
+                    return self._send(200, room.ask(app, body.get("from"), body.get("to"), body.get("text")))
+                if u.path == "/api/room/log":
+                    return self._send(200, room.log(app, body.get("from"), body.get("text")))
+                if u.path == "/api/room/open":
+                    return self._send(200, room.open_room(app))
+                if u.path == "/api/room/stop":
+                    return self._send(200, room.stop(app))
+            except room.RoomBusy as e:
+                return self._send(409, {"error": str(e), "busy": True})
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            except OSError:
+                return self._send(503, {"error": "Could not save to the Room. Check available storage and retry."})
         if u.path == "/api/queue/clear":
             remaining = app.clear_queued(body.get("id"))
             return self._send(200, {"ok": True, "remaining": remaining})
@@ -669,6 +702,10 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     srv.lan_chat = args.lan_chat
+    try:      # lets `aigc-room` find this server; holds no secret
+        config.atomic_write_json(config.SERVER_PATH, {"port": args.port, "host": args.host, "pid": os.getpid()})
+    except OSError as e:
+        print(f"[warn] could not write {config.SERVER_PATH.name}: {e}", file=sys.stderr)
     tok = APP.cfg["token"]
     if args.host in ("127.0.0.1", "localhost"):
         hosts = ["127.0.0.1"]

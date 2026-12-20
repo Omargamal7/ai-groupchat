@@ -31,6 +31,7 @@ from aigc.storage.blindtests import setting_label
 from aigc.storage.chats import Chat, delete_chat, extract_chat_artifacts, list_chats
 from aigc.storage.uploads import chat_upload_dir, extract_pdf_text, sniff
 
+_THREAD_CHANGED = "Another thread was opened in the meantime, so this wasn't sent. Check the thread and send it again."
 _DISPATCH_MODES = ("all", "leader")
 _ACCESS_MODES = ("read_only", "approve_writes", "full")
 _OPT_MENTION_RE = re.compile(r"(?<![\w@])@((?:acp|rpc|seat)-[a-z0-9._-]*[a-z0-9_-])(?![\w-])", re.I)
@@ -864,9 +865,11 @@ class App:
         self._bump_state("state", {"chat_id": cid})
         return rem
 
-    def send_or_queue(self, text, attachment_ids=None, kids="auto", remote=False, allow_queue=False):
+    def send_or_queue(self, text, attachment_ids=None, kids="auto", remote=False, allow_queue=False, expect_chat=None):
         queued_cid = ""
         with self.state_lock:
+            if expect_chat and self.chat.id != expect_chat:
+                return False, _THREAD_CHANGED, False
             if self.busy and allow_queue and not remote:
                 if self.chat.panel.get("conversation_mode") == "team" and attachment_ids:
                     return False, "Orchestrated preview supports local text-only requests.", False
@@ -887,13 +890,18 @@ class App:
         if queued_cid:
             self._bump_state("state", {"chat_id": queued_cid})
             return True, "", True
-        ok, err = self.start_turn(text, "reply", attachment_ids, kids, remote=remote)
+        ok, err = self.start_turn(text, "reply", attachment_ids, kids, remote=remote, expect_chat=expect_chat)
         return ok, err, False
 
-    def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1, remote=False):
-        if self.chat.panel.get("conversation_mode") == "team":
+    def start_turn(self, text, kind, attachment_ids=None, kids="auto", rounds=1, remote=False,
+                   targets=None, meta=None, expect_chat=None):
+        """Start a turn in the open thread. `targets` names who replies, instead of the @mentions in `text`;
+        `meta` is stored with the user message; `expect_chat` refuses if another thread is open by now."""
+        if self.chat.panel.get("conversation_mode") == "team" and targets is None:
             return self._start_team(text, kind, attachment_ids, remote)
         with self.state_lock:
+            if expect_chat and self.chat.id != expect_chat:
+                return False, _THREAD_CHANGED
             if self.chat.panel.get("conversation_mode") == "team":
                 return False, "Conversation mode changed; retry."
             if self.busy:
@@ -908,7 +916,11 @@ class App:
                 return False, "Turn on at least one AI in this thread's lineup."
             mentioned = []
             broadcast = False
-            if kind == "reply":
+            if targets is not None:
+                if not targets or any(a not in enabled for a in targets):
+                    return False, "That AI is switched off in this thread."
+                mentioned = list(targets)
+            elif kind == "reply":
                 explicit_native = []
                 for m in config.MENTION_RE.finditer(text or ""):
                     t = config.MENTION_ALIASES[m.group(1).lower()]
@@ -956,7 +968,7 @@ class App:
                 return False, "Empty message."
             if kind == "reply":
                 try:
-                    self._add_user(text, atts, meta={"kids_mode": kids if kids in ("auto", "on", "off") else "auto"})
+                    self._add_user(text, atts, meta=dict(meta or {}, kids_mode=kids if kids in ("auto", "on", "off") else "auto"))
                 except OSError:
                     return False, "Could not save the message. Check available storage and retry."
             self._claim()
@@ -3438,6 +3450,13 @@ class App:
         self._bump_state("state", {"chat_id": new_cid})
         return True
 
+    def _show_chat(self, c):
+        """Make `c` the open thread. Needs state_lock and no running job."""
+        if not self.chat.messages and self.chat.path.exists() and self.chat.id != c.id:
+            self.chat.path.unlink()
+        c.recover_interrupted_retry()
+        self.set_current(c)
+
     def open_chat(self, chat_id):
         with self.state_lock:
             if self.busy:
@@ -3445,10 +3464,7 @@ class App:
             c = Chat.load(chat_id)
             if not c:
                 return False
-            if not self.chat.messages and self.chat.path.exists() and self.chat.id != c.id:
-                self.chat.path.unlink()
-            c.recover_interrupted_retry()
-            self.set_current(c)
+            self._show_chat(c)
             cid = self.chat.id
         self._bump_state("state", {"chat_id": cid})
         return True
@@ -3887,7 +3903,10 @@ class App:
         for m in c.messages:
             if m["kind"] in ("system", "files"):
                 continue
-            who = user if m["role"] == "user" else self._agent_meta().get(m["role"], {}).get("name", m["role"])
+            who = user if m["role"] == "user" else self._agent_meta().get(m["role"], {}).get(
+                "name", (m.get("meta") or {}).get("agent_name") or m["role"])
+            if (m.get("meta") or {}).get("via"):
+                who += f" via {m['meta']['via']} to {', '.join(m['meta'].get('to_names') or [])}"
             tag = " · ".join(str(m.get("meta", {}).get(k)) for k in ("model", "effort") if m.get("meta", {}).get(k))
             if m.get("meta", {}).get("mode") == "cli":
                 tag = ("CLI · " + tag) if tag else "CLI"

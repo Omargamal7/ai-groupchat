@@ -58,6 +58,8 @@ main{flex:1;overflow-y:auto;padding:16px 12px 8px}
 .who{font-size:12px;font-weight:650;margin-bottom:2px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding-right:64px}
 .who.gpt{color:var(--gpt)} .who.gemini{color:var(--gemini)} .who.claude{color:var(--claude)}
 .who .m{color:var(--muted);font-weight:400}
+.av[class*="guest-"]{background:#7c5cbf}
+.via{font-size:11.5px;opacity:.75;margin-top:4px}
 .bubble.error{border-color:color-mix(in srgb,var(--err) 45%,var(--line));background:color-mix(in srgb,var(--err) 7%,var(--panel))}
 .bubble.error .body{color:var(--err);white-space:pre-wrap;font-size:13.5px}
 .note{color:var(--muted);font-size:12.5px;text-align:center;margin:8px 0}
@@ -488,6 +490,7 @@ footer .wrap{position:relative}
         </details>
         <div class="sec chats-head">
           <span>Recent threads</span>
+          <button class="mini" id="roomBtn" type="button" title="One shared thread for every AI on this device, including the voice assistant" style="margin-left:auto">Open Room</button>
           <button class="mini" id="chatsSelectBtn" type="button" title="Select threads for batch delete">Select</button>
         </div>
         <div class="chats-bar" id="chatsBar" hidden>
@@ -678,6 +681,8 @@ let REV = null, JUMP = null;   // thread revision (redraw when a message changes
 let VERIFIABLE_SEQS = [];
 const NAMES = {gpt:"GPT", gemini:"Gemini", claude:"Claude"};
 const INIT = {gpt:"GP", gemini:"Ge", claude:"Cl"};
+function isGuest(role){ return String(role||"").startsWith("guest-"); }   // an outside AI writing in the Room
+function roleName(role, meta){ return NAMES[role] || (meta && meta.agent_name) || (isGuest(role) ? role.slice(6).replace(/-/g," ").replace(/\b[a-z]/g,c=>c.toUpperCase()) : role); }
 function baseCli(a){ if (["gpt","gemini","claude"].includes(a)) return a; const m=/^seat-(gpt|gemini|claude)-/.exec(a||""); return m?m[1]:""; }
 function syncAgentNames(){
   for (const [a,m] of Object.entries((CFG && CFG.meta) || {})){
@@ -755,14 +760,14 @@ function addMsg(m){
     list.appendChild(d); return;
   }
   if (m.kind === "compare"){ list.appendChild(compareRow(m)); return; }
-  const row = document.createElement("div"); const isUser = m.role === "user";
+  const row = document.createElement("div"); const isUser = m.role === "user", guest = isGuest(m.role), name = roleName(m.role, meta);
   row.className = "row " + (isUser ? "user" : "ai"); row.dataset.seq = m.seq;
   const b = document.createElement("div");
   b.className = "bubble" + (m.kind === "error" ? " error" : "") + (m.kind === "summary" ? " summary" : "") + (meta.retrying ? " retrying" : "");
   if (!isUser){
-    const av = document.createElement("div"); av.className = "av " + m.role; av.textContent = INIT[m.role] || "?"; row.appendChild(av);
+    const av = document.createElement("div"); av.className = "av " + m.role; av.textContent = INIT[m.role] || (guest ? name.slice(0,2) : "?"); row.appendChild(av);
     const who = document.createElement("div"); who.className = "who " + m.role;
-    who.innerHTML = esc(NAMES[m.role] || m.role) + (m.kind==="summary" ? ' <span class="badge" title="Sum up">SUM UP</span>' : "") + (meta.mode === "cli" ? ' <span class="badge" title="CLI agent mode">CLI</span>' : "") + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(meta.retrying ? "answering again…" : fmtMeta(meta))+'</span>';
+    who.innerHTML = esc(name) + (guest ? ' <span class="badge" title="An AI from outside this app, writing in the Room">GUEST</span>' : "") + (m.kind==="summary" ? ' <span class="badge" title="Sum up">SUM UP</span>' : "") + (meta.mode === "cli" ? ' <span class="badge" title="CLI agent mode">CLI</span>' : "") + (m.kind==="error" ? " · couldn't reply" : "") + ' <span class="m">'+esc(meta.retrying ? "answering again…" : fmtMeta(meta))+'</span>';
     b.appendChild(who);
   }
   const body = document.createElement("div"); body.className = "body";
@@ -797,6 +802,7 @@ function addMsg(m){
     pBadge.onclick = () => openPatchCard(String(patchId));
     b.appendChild(pBadge);
   }
+  if (isUser && meta.via){ const t=document.createElement("div"); t.className="via"; t.textContent="via " + meta.via + " → " + (meta.to_names||[]).join(", "); b.appendChild(t); }
   if (isUser && meta.queued){ const t=document.createElement("div"); t.style.cssText="font-size:11px;opacity:.65;margin-top:3px"; t.textContent="Sent mid-turn"; b.appendChild(t); }
   if (isUser && meta.blind_test){ const t=document.createElement("div"); t.style.cssText="font-size:11.5px;opacity:.7;margin-top:4px"; t.textContent="Blind test · " + (NAMES[meta.blind_test]||meta.blind_test); b.appendChild(t); }
   if ((m.attachments||[]).length){
@@ -812,12 +818,12 @@ function addMsg(m){
   }
   const tools = document.createElement("div"); tools.className = "tools";
   const multiProvider = /^(?:acp|rpc)-/.test(m.role) && ((CFG && CFG.agent_inventory) || []).some(a=>a.id===m.role && !a.family);
-  if (!isUser && !meta.retrying && !multiProvider && ["msg","summary"].includes(m.kind)){
+  if (!isUser && !guest && !meta.retrying && !multiProvider && ["msg","summary"].includes(m.kind)){
     VERIFIABLE_SEQS.push(m.seq);
     const vbtn = document.createElement("button"); vbtn.textContent = "verify"; vbtn.title = "Independently verify this reply";
     vbtn.onclick = ()=>verifyMessage(m.seq, null); tools.appendChild(vbtn);
   }
-  if (!isUser && !meta.retrying && !meta.team_run && ["msg","error","summary"].includes(m.kind)){
+  if (!isUser && !guest && !meta.retrying && !meta.team_run && ["msg","error","summary"].includes(m.kind)){
     const r = document.createElement("button"); r.textContent = "↻"; r.title = "Retry: ask " + (NAMES[m.role]||m.role) + " again, optionally with another model or effort";
     r.onclick = ()=>openRetry(m); tools.appendChild(r);
   }
@@ -1929,7 +1935,7 @@ async function send(){
   if (!text && !PENDING.length) return;
   if (PENDING.some(f=>f.uploading)){ toast("Still uploading…"); return; }
   try{
-    const r = await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id), kids: KIDS, queue: busy});
+    const r = await api("POST", "/api/send", {text, attachments: PENDING.map(f=>f.id), kids: KIDS, queue: busy, chat: chatId});
     clearComposer();
     if (r && r.queued) toast("Queued — will send right after the current AI finishes.");
     else notifyTurnStarted();
@@ -2147,7 +2153,7 @@ async function runSearch(){
     $("hits").innerHTML = "";
     for (const h of d.hits){
       const li = document.createElement("li");
-      const who = h.role === "user" ? (CFG.user_name || "You") : h.role === "title" ? "Thread title" : (NAMES[h.role] || h.role);
+      const who = h.role === "user" ? (CFG.user_name || "You") : h.role === "title" ? "Thread title" : roleName(h.role);
       const when = h.ts ? new Date(h.ts*1000).toLocaleDateString() : "";
       li.innerHTML = '<b>'+esc(h.title)+'</b><span>'+esc(who)+(when ? " · " + esc(when) : "")+': '+esc(h.snippet).replace(re, s=>'<mark>'+s+'</mark>')+'</span>';
       li.onclick = ()=>jumpTo(h);
@@ -2447,7 +2453,7 @@ async function checkHealth(){
   }
   renderLineup(); if ($("sheetRoot").classList.contains("open")) renderSettings();
 }
-let chatsSelectMode = false, chatsListCache = [], chatsCurrentId = "";
+let chatsSelectMode = false, chatsListCache = [], chatsCurrentId = "", roomChatId = "";
 const chatsSelected = new Set();
 function syncChatsBar(){
   const bar = $("chatsBar"), btn = $("chatsSelectBtn"), del = $("chatsDelBtn"), all = $("chatsSelectAll");
@@ -2481,6 +2487,7 @@ function renderChatsList(){
       li.appendChild(chk);
     }
     const sp = document.createElement("span"); sp.textContent = c.title;
+    if (c.id === roomChatId){ const tag = document.createElement("b"); tag.className = "badge"; tag.textContent = "SHARED"; sp.append(" ", tag); }
     const sm = document.createElement("small"); sm.textContent = when + " · " + c.count;
     li.append(sp, sm);
     if (!chatsSelectMode){
@@ -2546,6 +2553,9 @@ function confirmDeleteChats(ids, label, defaultDelCli){
     }
   };
 }
+if ($("roomBtn")) $("roomBtn").onclick = async ()=>{
+  try{ await api("POST", "/api/room/open", {}); closeSheet(); closeWorkspace(); kick(); }catch(e){ if (e.message!=="auth") toast(e.message); }
+};
 if ($("chatsSelectBtn")){
   $("chatsSelectBtn").onclick = ()=>{
     chatsSelectMode = !chatsSelectMode;
@@ -2566,7 +2576,8 @@ if ($("chatsSelectBtn")){
 async function loadChats(){
   try{
     const d = await api("GET", "/api/chats");
-    chatsListCache = d.chats || [];
+    roomChatId = d.room || "";
+    chatsListCache = (d.chats || []).slice().sort((a,b)=>(b.id === roomChatId) - (a.id === roomChatId));
     chatsCurrentId = d.current || "";
     renderChatsList();
   }catch(e){}
