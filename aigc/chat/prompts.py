@@ -45,8 +45,17 @@ def history_text(m):
     return m.get("text") or ""
 
 
+def is_guest(role) -> bool:
+    """An AI outside this app's lineup that writes in the Room (see aigc/chat/room.py)."""
+    return str(role or "").startswith("guest-")
+
+
 def _hist_block(m, user_name, chat_id, pointer_only=False):
     who = user_name if m["role"] == "user" else config.AGENT_META.get(m["role"], {}).get("name", (m.get("meta") or {}).get("agent_name", m["role"]))
+    if is_guest(m["role"]):
+        who += " (guest AI)"
+    elif m["role"] == "user" and (m.get("meta") or {}).get("via"):
+        who += f" (via {m['meta']['via']}, to {', '.join(m['meta'].get('to_names') or ['everyone'])})"
     if m.get("kind") == "files":
         who = "App note"
     if m.get("kind") == "summary":
@@ -252,6 +261,10 @@ def build_prompt(aid, cfg, panel, history, kind, cwd=None, chat_id=None, memo=No
                  "Stick to what was said in the chat; if you add something of your own, say so.")
     else:
         instr = f"Write {me}'s reply to {user}'s latest message."
+        via = ((latest_msg or {}).get("meta") or {}).get("via")
+        if via:
+            instr += (f" {via}, another AI, passed it on for {user}, possibly from speech, so the wording may be off. "
+                      "If something that matters is unclear, say what you need instead of guessing.")
     latest = (latest_msg.get("text") or "") if latest_msg is not None else ""
     if kind == "reply":
         handoff = leader_handoff_line(aid, cfg, panel, agent_meta, latest)

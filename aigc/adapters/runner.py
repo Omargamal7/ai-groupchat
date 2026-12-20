@@ -90,6 +90,7 @@ def child_env(aid: str, extra_env=None) -> dict:
             else:
                 env[str(k)] = str(v)
     env["NO_COLOR"] = "1"
+    env["AIGC_IN_TURN"] = "1"      # `aigc-room ask` refuses here: this AI's own turn is what it would wait for
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = env.get("PATH", "") + os.pathsep + local_bin
